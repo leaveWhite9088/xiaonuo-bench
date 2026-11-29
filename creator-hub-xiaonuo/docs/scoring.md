@@ -58,3 +58,7 @@ $$\text{cap\_factor} = \min\left(1.0,\ \frac{A}{30.0 \times \text{cap\_a\_ratio}
 - **D1 视觉设计质感与信息层级（0–10 分）**；
 - **D2 开放痛点的自发交互巧思与体贴度（0–10 分）**；
 - **D3 代码简洁度、高内聚架构与异步防竞态状态机质量（0–10 分）**。
+
+**盲评提交与聚合口径**：
+- 提交入口按 `(pack_id, case_id, judge_id)` 默认拒绝同评委重复提交（退出码 `2`）；若需降低主观波动，应引入其他模型家族的新评委独立盲评取均值。
+- `leaderboard/reviews.jsonl` 坚持只追加不改写历史行，仅维护/汇总侧在人工确认纠错并同时提供 `--allow-overwrite` 与非空 `--overwrite-reason` 时才放行追加带 `supersedes_review_id` 追溯链的更正记录；`finalize.py` 汇总时实时读取盲评日志并按同评委最新一条生效，不对盲评结果做缓存（客观分缓存指纹 `env_commit` / `code_sha256` 独立复用不受影响）。

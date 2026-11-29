@@ -137,6 +137,15 @@ try {
     python tools/timing_audit.py $RunsDir --strict
     if ($LASTEXITCODE -ne 0) { throw "timing_audit 严格审计未通过" }
 
+    # 验证 SUBMIT.md 不向普通评委暴露维护侧覆盖开关，且 --missing 查缺模式可正常工作
+    $submitDoc = Get-Content (Join-Path $goldPackDir "SUBMIT.md") -Raw -Encoding UTF8
+    if ($submitDoc -match "--allow-overwrite|--overwrite-reason") { throw "SUBMIT.md 不应向普通评委暴露覆盖纠错开关" }
+
+    $missBefore = python src/scoring/judge_submit.py --missing --json --pack-dir $goldPackDir --judge-id judge-alpha --review-log $ReviewLog | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $missBefore.missing_cases.Count -ne 1 -or $missBefore.missing_cases[0] -ne "case-01") {
+        throw "提交前 --missing 查缺结果异常"
+    }
+
     # 两位独立评委盲评提交 + 验证同一评委重复提交被退出码 2 拒绝
     python src/scoring/judge_submit.py `
         --pack-dir $goldPackDir --case-id case-01 `
@@ -146,6 +155,11 @@ try {
         --note "手机窄屏下目录位于正文上方，超多小节长文时可增加折叠收起开关" `
         --review-log $ReviewLog
     if ($LASTEXITCODE -ne 0) { throw "GoldenModel 评委1 提交失败" }
+
+    $missAfter = python src/scoring/judge_submit.py --missing --json --pack-dir $goldPackDir --judge-id judge-alpha --review-log $ReviewLog | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $missAfter.submitted_cases.Count -ne 1 -or $missAfter.missing_cases.Count -ne 0) {
+        throw "提交后 --missing 查缺结果异常"
+    }
 
     $ErrorActionPreference = "Continue"
     python src/scoring/judge_submit.py `

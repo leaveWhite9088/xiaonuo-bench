@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -225,22 +226,178 @@ class TestScoringAndInfra(unittest.TestCase):
             ok_code, _, _ = finalize.can_reuse_objective_cache(rdir, "env_hash_v1", "code_hash_v2")
             self.assertFalse(ok_code)
 
-            # 3. 盲评支持重评更新（reject_duplicate=False）且聚合实时取最新打分
+            # 3. 盲评显式纠错必须带非空更正原因，落盘保留追溯链并在聚合时实时取最新打分
             log_p = tmp / "reviews.jsonl"
-            review_log.append_review(
+            first = review_log.append_review(
                 log_p,
                 {"judge_id": "j1", "judge_model": "m", "pack_id": "p1", "case_id": "case-01", "D1": 7.0, "D2": 7.0, "D3": 7.0},
                 reject_duplicate=True,
             )
-            review_log.append_review(
+            with self.assertRaises(review_log.ReviewLogError):
+                review_log.append_review(
+                    log_p,
+                    {"judge_id": "j1", "judge_model": "m", "pack_id": "p1", "case_id": "case-01", "D1": 9.0, "D2": 9.5, "D3": 9.0},
+                    allow_overwrite=True,
+                )
+            second = review_log.append_review(
                 log_p,
                 {"judge_id": "j1", "judge_model": "m", "pack_id": "p1", "case_id": "case-01", "D1": 9.0, "D2": 9.5, "D3": 9.0},
-                reject_duplicate=False,
+                allow_overwrite=True,
+                overwrite_reason="复核连环画截图后修正硬事实漏判",
             )
-            used, dups = review_log.dedupe_latest(review_log.read_reviews(log_p))
+            self.assertEqual(second["supersedes_review_id"], first["review_id"])
+            self.assertEqual(second["overwrite_reason"], "复核连环画截图后修正硬事实漏判")
+            all_rows = review_log.read_reviews(log_p)
+            self.assertEqual(len(all_rows), 2)
+            self.assertEqual(all_rows[0]["review_id"], first["review_id"])
+            used, dups = review_log.dedupe_latest(all_rows)
             self.assertEqual(dups, 1)
             agg = review_log.aggregate_reviews(used, mode="mean")
             self.assertEqual(agg[0]["D"], 27.5)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_judge_submit_cli_anti_duplicate_correction_and_missing_query(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ch_submit_cli_"))
+        try:
+            pack_dir = tmp / "blind" / "pack7788"
+            pack_dir.mkdir(parents=True)
+            manifest = {
+                "schema_version": 2,
+                "benchmark_version": "xiaonuo-v4.0",
+                "pack_id": "pack7788",
+                "blind": True,
+                "rubric": "RUBRIC.md",
+                "cases": [
+                    {"case_id": "case-01"},
+                    {"case_id": "case-02"},
+                    {"case_id": "case-03"},
+                ],
+            }
+            (pack_dir / "pack.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            log_p = tmp / "reviews.jsonl"
+            submit_py = str(ROOT / "src" / "scoring" / "judge_submit.py")
+
+            def run_submit(*extra_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, submit_py, "--pack-dir", str(pack_dir), "--review-log", str(log_p), *extra_args],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+
+            # 0) 其他评委先提交 case-01 / case-02（包含特征分数与评语，用于后续查缺防泄密校验）
+            r_other1 = run_submit(
+                "--case-id", "case-01", "--judge-id", "judge-other-secret", "--judge-model", "other-family-x",
+                "--D1", "8.7", "--D2", "8.4", "--D3", "7.9",
+                "--evidence", "[S01][S03] OTHER_SECRET_EVIDENCE_TOKEN",
+                "--note", "OTHER_SECRET_NOTE_TOKEN",
+            )
+            self.assertEqual(r_other1.returncode, 0, r_other1.stdout + r_other1.stderr)
+            r_other2 = run_submit(
+                "--case-id", "case-02", "--judge-id", "judge-other-secret", "--judge-model", "other-family-x",
+                "--D1", "6.3", "--D2", "6.2", "--D3", "6.1",
+                "--evidence", "[S02][S05] OTHER_SECRET_EVIDENCE_2",
+                "--note", "OTHER_SECRET_NOTE_2",
+            )
+            self.assertEqual(r_other2.returncode, 0, r_other2.stdout + r_other2.stderr)
+
+            # 1) 目标评委首次提交 case-01 成功
+            r1 = run_submit(
+                "--case-id", "case-01", "--judge-id", "judge-alpha", "--judge-model", "model-a",
+                "--D1", "7.5", "--D2", "7.2", "--D3", "7.1",
+                "--evidence", "[S01][S07] ALPHA_EVIDENCE_FIRST",
+                "--note", "ALPHA_NOTE_FIRST",
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            rows_after_first = review_log.read_reviews(log_p)
+            first_alpha = [x for x in rows_after_first if x["judge_id"] == "judge-alpha"][0]
+
+            # 2) 默认重复提交被退出码 2 拒绝，且不追加新行
+            r_dup = run_submit(
+                "--case-id", "case-01", "--judge-id", "judge-alpha", "--judge-model", "model-a",
+                "--D1", "9.0", "--D2", "9.0", "--D3", "9.0",
+                "--evidence", "[S01][S07] ALPHA_EVIDENCE_DUP",
+                "--note", "ALPHA_NOTE_DUP",
+            )
+            self.assertEqual(r_dup.returncode, 2)
+            self.assertIn("重复拒绝", r_dup.stdout)
+            self.assertEqual(len(review_log.read_reviews(log_p)), 3)
+
+            # 3) 仅开启 --allow-overwrite 但缺少或空白 --overwrite-reason 必须被拒绝
+            r_no_reason = run_submit(
+                "--case-id", "case-01", "--judge-id", "judge-alpha", "--judge-model", "model-a",
+                "--D1", "9.0", "--D2", "9.0", "--D3", "9.0",
+                "--evidence", "[S01][S07] ALPHA_EVIDENCE_NOREASON",
+                "--note", "ALPHA_NOTE_NOREASON",
+                "--allow-overwrite",
+            )
+            self.assertEqual(r_no_reason.returncode, 1)
+            r_blank_reason = run_submit(
+                "--case-id", "case-01", "--judge-id", "judge-alpha", "--judge-model", "model-a",
+                "--D1", "9.0", "--D2", "9.0", "--D3", "9.0",
+                "--evidence", "[S01][S07] ALPHA_EVIDENCE_BLANK",
+                "--note", "ALPHA_NOTE_BLANK",
+                "--allow-overwrite", "--overwrite-reason", "   ",
+            )
+            self.assertEqual(r_blank_reason.returncode, 1)
+            self.assertEqual(len(review_log.read_reviews(log_p)), 3)
+
+            # 4) 带非空更正原因显式纠错成功落盘、保留历史行与追溯字段，并在汇总时实时生效
+            r_fix = run_submit(
+                "--case-id", "case-01", "--judge-id", "judge-alpha", "--judge-model", "model-a",
+                "--D1", "9.3", "--D2", "9.1", "--D3", "8.9",
+                "--evidence", "[S01][S03][S10] ALPHA_EVIDENCE_FIXED",
+                "--note", "ALPHA_NOTE_FIXED",
+                "--allow-overwrite", "--overwrite-reason", "人工复核确认 S03 图表清晰渲染，修正漏判",
+            )
+            self.assertEqual(r_fix.returncode, 0, r_fix.stdout + r_fix.stderr)
+            all_rows = review_log.read_reviews(log_p)
+            self.assertEqual(len(all_rows), 4)
+            alpha_rows = [x for x in all_rows if x["judge_id"] == "judge-alpha"]
+            self.assertEqual(len(alpha_rows), 2)
+            self.assertEqual(alpha_rows[0]["review_id"], first_alpha["review_id"])
+            self.assertEqual(alpha_rows[0]["D1"], 7.5)
+            self.assertEqual(alpha_rows[1]["supersedes_review_id"], first_alpha["review_id"])
+            self.assertEqual(alpha_rows[1]["overwrite_reason"], "人工复核确认 S03 图表清晰渲染，修正漏判")
+
+            used, dups = review_log.dedupe_latest(all_rows)
+            self.assertEqual(dups, 1)
+            agg = review_log.aggregate_reviews(used, mode="mean")
+            case1_agg = [g for g in agg if g["case_id"] == "case-01"][0]
+            # mean(8.7, 9.3)=9.0, mean(8.4, 9.1)=8.75, mean(7.9, 8.9)=8.4 => total 26.15
+            self.assertEqual(case1_agg["D1"], 9.0)
+            self.assertEqual(case1_agg["D2"], 8.75)
+            self.assertEqual(case1_agg["D3"], 8.4)
+            self.assertEqual(case1_agg["D"], 26.15)
+
+            # 5) 查缺模式返回准确清单且零分数、零评语、零其他评委泄露（文本与 JSON 均验证）
+            r_miss_txt = run_submit("--missing", "--judge-id", "judge-alpha")
+            self.assertEqual(r_miss_txt.returncode, 0, r_miss_txt.stdout + r_miss_txt.stderr)
+            self.assertIn("case-01", r_miss_txt.stdout)
+            self.assertIn("case-02", r_miss_txt.stdout)
+            self.assertIn("case-03", r_miss_txt.stdout)
+            for forbidden in (
+                "judge-other-secret", "other-family-x", "OTHER_SECRET", "ALPHA_EVIDENCE",
+                "ALPHA_NOTE", "8.7", "9.3", "26.15", "25.0", "overwrite_reason",
+            ):
+                self.assertNotIn(forbidden, r_miss_txt.stdout)
+
+            r_miss_json = run_submit("--missing", "--judge-id", "judge-alpha", "--json")
+            self.assertEqual(r_miss_json.returncode, 0, r_miss_json.stdout + r_miss_json.stderr)
+            payload = json.loads(r_miss_json.stdout)
+            self.assertEqual(
+                set(payload.keys()),
+                {"pack_id", "judge_id", "total_cases", "submitted_cases", "missing_cases"},
+            )
+            self.assertEqual(payload["pack_id"], "pack7788")
+            self.assertEqual(payload["judge_id"], "judge-alpha")
+            self.assertEqual(payload["total_cases"], 3)
+            self.assertEqual(payload["submitted_cases"], ["case-01"])
+            self.assertEqual(payload["missing_cases"], ["case-02", "case-03"])
+            for forbidden in ("judge-other-secret", "OTHER_SECRET", "ALPHA_NOTE", "9.3", "8.7"):
+                self.assertNotIn(forbidden, r_miss_json.stdout)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

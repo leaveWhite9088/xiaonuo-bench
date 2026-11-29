@@ -124,10 +124,11 @@ def main() -> int:
      ```
    - 完成取证后，按 [`SUBMIT.md`](SUBMIT.md) 的命令将评分原子追加写入中心日志。
 
-## 隔离红线（严禁触碰）
+## 隔离与一案一评防重红线（严禁触碰）
 - **严禁**访问上级 `leaderboard/blind-maps/`、`leaderboard/reviews.jsonl`、`leaderboard/scores.md`、`runs/` 或仓库评测脚本；
 - **严禁**运行 `score_run.py` 或 `finalize.py` 打探客观分（A/B/C 共 70 分由汇总阶段无头浏览器连环剧本独立算分）；
-- **严禁**查看其他评委分数或猜测被测模型名称。
+- **严禁**查看其他评委分数或猜测被测模型名称；
+- **一评委一案仅可提交一次**：正常流程按「盲评包 + 案例 + 评委标识」默认拒绝重复提交；若需降低主观波动，应引入其他模型家族的新评委独立盲评取均值，而非同一评委对同一案例反复重评。
 """
     (pack_dir / "README.md").write_text(readme_md, encoding="utf-8")
 
@@ -357,7 +358,13 @@ python src/scoring/judge_submit.py \\
   --note "<指出该作品的最强反证/核心视觉、异步交互或代码工程短板>"
 ```
 
-若使用过 `tools/judge_probe.py` 进行靶向补测，提交前请确保清空 `draft/` 目录。同一 `judge-id` 对同一 case 的重复提交将被拒绝。
+## 提交纪律与幂等补交说明
+- **一评委一案仅可提交一次**：提交入口按「盲评包 + 案例 + 评委标识」默认拒绝重复评分（返回退出码 `2`）。若需降低主观波动，应引入其他模型家族的新评委独立盲评取均值，切勿使用同一评委对同一案例重复提交。
+- **中断后无泄密查缺补交**：若盲评过程发生异常中断或超时，调度侧或评委可先执行只读查缺命令确认尚未提交的案例编号（仅输出本评委已提交/待补交案例清单，绝不回显任何分数、评语或其他评委信息），再仅对缺失案例补交：
+  ```sh
+  python src/scoring/judge_submit.py --missing --pack-dir "{pack_dir}" --judge-id <你的评委唯一ID>
+  ```
+- 若使用过 `tools/judge_probe.py` 进行靶向补测，提交前请确保清空 `draft/` 目录。
 """
     (pack_dir / "SUBMIT.md").write_text(submit_md, encoding="utf-8")
 

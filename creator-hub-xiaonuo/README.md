@@ -44,7 +44,8 @@ python runs/Demo/workspace/smoke_public.py
 python src/scoring/judge_pack.py --model Demo
 # -> 校验 mock_backend.js 原件哈希，冻结 t1 与代码 SHA-256 承诺，自动抓拍 12 张连环画（S01..S12）生成 leaderboard/blind/<pack_id>/
 
-# 阶段二：独立评委盲评（只读 leaderboard/blind/<pack_id>/，按三步取证法与反端水铁律追加评分）
+# 阶段二：独立评委盲评（只读 leaderboard/blind/<pack_id>/，默认一评委一案仅可提交一次；中断补交可先 --missing 无泄密查缺）
+python src/scoring/judge_submit.py --missing --pack-dir leaderboard/blind/<pack_id> --judge-id judge-01
 python src/scoring/judge_submit.py \
   --pack-dir leaderboard/blind/<pack_id> --case-id case-01 \
   --judge-id judge-01 --judge-model claude-opus-4 \

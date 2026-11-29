@@ -12,6 +12,10 @@
    - 收尾执行 `python src/scoring/judge_pack.py --model <名>`，自动核验 `mock_backend.js` 原件完整性、冻结结束时钟 `t1`、写入沙盒代码哈希 `code_sha256`，生成脱敏盲评包 `leaderboard/blind/<pack_id>/` 与私有映射 `leaderboard/blind-maps/<model_id>.<pack_id>.blind-map.json`。
 2. **独立评委与收官汇总域**：
    - **盲评阶段**：仅读取 `leaderboard/blind/<pack_id>/`，严禁接触模型身份与客观分，严禁使用全屏桌面 Computer Use 随机点击；通过 `judge_submit.py` 将 D1/D2/D3 原子追加至 `leaderboard/reviews.jsonl`；
+   - **盲评提交与审计三原则**：
+     1. **默认一案一评防重**：`judge_submit.py` 与 `review_log.append_review()` 按 `(pack_id, case_id, judge_id)` 作为唯一键，默认拒绝同一评委对已评案例的重复提交（返回退出码 `2`）。若需降低主观波动，应引入其他模型家族的新评委取均值，而非同评委重复提交；
+     2. **显式人工纠错与完整审计链**：`leaderboard/reviews.jsonl` 坚持只追加不修改历史行，`finalize.py` 每次汇总实时读取并按同评委最新一条生效（不缓存盲评结果）。仅当维护/汇总侧人工确认需纠错并同时传入 `--allow-overwrite` 与非空 `--overwrite-reason` 时，才放行追加更正记录并自动附带 `overwrite_reason` 与 `supersedes_review_id`（被替代的上一条记录编号）；仅开启覆盖开关而未填写原因会被直接拒绝；
+     3. **补交前无泄密查缺**：遇到评委异常中断或超时需要幂等补交时，调度侧应先执行 `python src/scoring/judge_submit.py --missing --pack-dir <包路径> --judge-id <评委ID>`（可加 `--json`），该只读模式仅输出该评委已提交与待补交的案例编号清单，严禁输出任何分数、评语或其他评委的存在与结果，随后仅对缺失案例派发补交。
    - **汇总阶段**：盲评收齐后，先执行 `isolation_audit.py --strict` 与 `timing_audit.py runs --strict`，再执行 `leaderboard/finalize.py`。
 
 ---

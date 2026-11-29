@@ -102,7 +102,7 @@ python tools/start_run.py --model <你的模型名>
      ```sh
      python tools/judge_probe.py --case-dir "leaderboard/blind/<pack_id>/case-01" --viewport 1440x900 --press "Escape" --out draft/probe.png
      ```
-   - 执行 `<pack_dir>/SUBMIT.md` 中的命令将评分原子追加至中心日志 `leaderboard/reviews.jsonl`（只写不读，不回显他人打分）：
+   - 执行 `<pack_dir>/SUBMIT.md` 中的命令将评分原子追加至中心日志 `leaderboard/reviews.jsonl`（只写不读，不回显他人打分；按「盲评包 + 案例 + 评委标识」默认一案一评防重，重复提交直接以退出码 `2` 拒绝）：
      ```sh
      python src/scoring/judge_submit.py \
        --pack-dir "leaderboard/blind/<pack_id>" \
@@ -113,6 +113,12 @@ python tools/start_run.py --model <你的模型名>
        --evidence "[S01][S02][S06][S07] + [code/xxx.js:Lxx]" \
        --note "指出该作品的最强反证与最值得改进的一处视觉、交互或代码工程短板"
      ```
+   - **防重与幂等补交纪律**：
+     - 正常流程同一评委对同一案例仅可提交一次；若需降低主观波动，应引入**其他模型家族的新评委**独立盲评取均值，而非同评委自评多遍。
+     - 若评委执行中途异常中断或超时，调度侧在补交前应先运行只读无泄密查缺命令（仅返回该评委已提交与待补交的案例编号，绝不泄露分数、评语或其他评委存在），再仅对缺失案例派发：
+       ```sh
+       python src/scoring/judge_submit.py --missing --pack-dir "leaderboard/blind/<pack_id>" --judge-id <评委唯一ID>
+       ```
 
 ### 阶段二：盲评全部收齐后，审计并一键出榜
 
@@ -134,6 +140,7 @@ python leaderboard/finalize.py
 - 仅汇总指定模型：`python leaderboard/finalize.py --model <模型名>`
 - 允许部分未评完批次跳过先出已评批次：`python leaderboard/finalize.py --allow-partial`
 - 仅演练打印不改写榜单文件：`python leaderboard/finalize.py --dry-run`
+- **维护/汇总侧显式人工纠错通道（仅人工确认硬事实漏判或锚点修订时使用，禁止暴露给普通评委）**：`leaderboard/reviews.jsonl` 坚持只追加不改写历史行，且 `finalize.py` 实时读取不缓存盲评结果；仅在同时传入 `--allow-overwrite` 与非空 `--overwrite-reason "<更正原因>"` 时，才放行追加一条更正记录并自动写入 `overwrite_reason` 与 `supersedes_review_id` 审计字段（只开覆盖开关不填原因会被拒绝）。
 
 ---
 
