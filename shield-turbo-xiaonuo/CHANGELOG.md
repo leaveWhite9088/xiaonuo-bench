@@ -4,7 +4,8 @@
 
 - **盲评提交默认一案一评防重**：升级 `src/scoring/review_log.py` 与 `src/scoring/judge_submit.py`，按 `(pack_id, case_id, judge_id)` 作为唯一键默认拒绝同一评委对已评案例的重复提交（返回明确退出码 `2` 与提示）；同步更新 `judge_pack.py` 自动生成的 `README.md` / `SUBMIT.md` 与操作手册，移除“同评委可随时重评覆盖”的引导，明确降低主观波动应引入其他模型家族新评委取均值。
 - **收紧为维护侧显式纠错通道并留存完整审计链**：`leaderboard/reviews.jsonl` 保持只追加、不修改历史行，`finalize.py` 继续实时读取按同评委最新一条生效且不缓存盲评结果；仅当维护/汇总侧同时显式传入 `--allow-overwrite` 与非空 `--overwrite-reason` 时才放行追加更正记录（只开开关缺原因拒绝，退出码 `3`），并自动记录 `overwrite_reason` 与被替代的上一条 `supersedes_review_id` 供审计追溯，且不在普通评委指引中暴露覆盖参数。
-- **新增无泄密缺案查询模式（`--check-missing`）**：支持传入 `--pack-dir` 与 `--judge-id`（可选 `--json`）只读查询该评委在包内已提交和未提交的 `case_id` 清单，严禁输出任何分数、评语或其他评委的存在与结果，便于调度侧在评委中断或超时后执行幂等补交。
+- **新增无泄密缺案查询模式（`--check-missing`）**：支持传入 `--pack-dir` 与 `--judge-id`（可选 `--judge-model` 与 `--json`）只读查询该评委在包内已提交和未提交的 `case_id` 清单，严禁输出任何分数、评语或其他评委的存在与结果，便于调度侧在评委中断或超时后执行幂等补交。
+- **宽容评委身份归一化与防换名重评**：在 `review_log.py` 中新增 `normalize_judge_identity` 与 `judge_identity_keys`，自动转小写、剥离常见角色词与 8 位日期戳、以字母骨架与排序后的完整版本号/数字段生成指纹（兼容 `judge-gemini-4-argon`/`gemini4-argon`/`geminiargon4`/`Gemini_4_Argon`/`gemini-4-argon-20261129` 等变体归一，同时严格区分不同模型与 `5.3` vs `3.5`）；提交防重、缺案查询与汇总去重同步比对归一化评委标识与非人工归一化模型名，命中任一即视为同一评委，避免换名绕过或重复计分。
 - **兼容性与自动化验证**：完全不改动客观分计算逻辑与 `scoring_hash` 缓存指纹，已有客观分缓存 100% 复用；在 `tests/test_scoring_units.py` 中新增默认防重、无原因覆盖被拒、带原因纠错落盘留痕与实时汇总生效、无泄密查缺 4 项自动化单元测试，并同步更新 `AGENTS.md`、`README.md`、`docs/protocol.md`、`docs/design.md` 与 `docs/scoring.md`。
 
 ## xiaonuo-v3.0 (2026-11-26)

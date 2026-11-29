@@ -327,6 +327,176 @@ class TestScoringAndIsolationUnits(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_judge_identity_normalization_positive_and_negative(self) -> None:
+        # 正例：同一评委的多种写法（大小写、角色前后缀、8位日期戳、分隔符与数字位置）全部归一
+        argon_variants = [
+            "judge-gemini-4-argon",
+            "gemini-4-argon",
+            "gemini4-argon",
+            "geminiargon4",
+            "Gemini_4_Argon",
+            "gemini-4-argon-20261129",
+            "blind-reviewer-Gemini-4-Argon-20261129",
+            "评委-gemini-4-argon",
+            "gemini-4-argon-评审",
+        ]
+        fps = {review_log.normalize_judge_identity(v) for v in argon_variants}
+        self.assertEqual(len(fps), 1, f"期望全部归一为同一指纹，实际: {fps}")
+
+        # 反例：不同模型与不同版本号必须严格区分
+        self.assertNotEqual(
+            review_log.normalize_judge_identity("gemini-4-argon"),
+            review_log.normalize_judge_identity("gemini-4-carbon"),
+        )
+        self.assertNotEqual(
+            review_log.normalize_judge_identity("glm-5.3"),
+            review_log.normalize_judge_identity("glm-3.5"),
+        )
+        self.assertNotEqual(
+            review_log.normalize_judge_identity("glm-5.3-flash"),
+            review_log.normalize_judge_identity("glm-5.3"),
+        )
+        self.assertNotEqual(
+            review_log.normalize_judge_identity("kimi-k3.1-pro"),
+            review_log.normalize_judge_identity("kimi-k1.3-pro"),
+        )
+
+    def test_judge_rename_dedup_check_missing_and_human_distinction(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="st_ut_norm_"))
+        try:
+            log_file = tmp / "reviews.jsonl"
+            pack_dir = self._make_dummy_pack(tmp, "ffeeddccbbaa", ["case-01", "case-02"])
+
+            # 首次提交：judge-gemini-4-argon / gemini-4-argon
+            rc1, out1 = self._run_submit_cli(
+                [
+                    "--pack-dir", str(pack_dir),
+                    "--case-id", "case-01",
+                    "--judge-id", "judge-gemini-4-argon",
+                    "--judge-model", "gemini-4-argon",
+                    "--D1", "8.5", "--D2", "8.0", "--D3", "6.5",
+                    "--evidence", "first submission evidence for normalization test",
+                    "--note", "first submission note",
+                    "--review-log", str(log_file),
+                ]
+            )
+            self.assertEqual(rc1, judge_submit.EXIT_OK, out1)
+
+            # 1) 换壳 judge_id（Gemini_4_Argon + 日期戳）必须被默认防重拦截
+            rc_alias, out_alias = self._run_submit_cli(
+                [
+                    "--pack-dir", str(pack_dir),
+                    "--case-id", "case-01",
+                    "--judge-id", "Gemini_4_Argon-20261129",
+                    "--judge-model", "gemini4-argon",
+                    "--D1", "9.5", "--D2", "9.0", "--D3", "7.5",
+                    "--evidence", "alias duplicate submission should be blocked",
+                    "--note", "alias duplicate",
+                    "--review-log", str(log_file),
+                ]
+            )
+            self.assertEqual(rc_alias, judge_submit.EXIT_DUPLICATE, out_alias)
+
+            # 2) 完全换一个无关 judge_id，但非人工 judge_model 归一化命中同一模型，也必须拦截
+            rc_model_dup, out_model_dup = self._run_submit_cli(
+                [
+                    "--pack-dir", str(pack_dir),
+                    "--case-id", "case-01",
+                    "--judge-id", "reviewer-slot-99",
+                    "--judge-model", "geminiargon4",
+                    "--D1", "9.5", "--D2", "9.0", "--D3", "7.5",
+                    "--evidence", "renamed judge with same AI model should be blocked",
+                    "--note", "same model alias",
+                    "--review-log", str(log_file),
+                ]
+            )
+            self.assertEqual(rc_model_dup, judge_submit.EXIT_DUPLICATE, out_model_dup)
+
+            # 3) 查缺模式：用变体 judge_id 或用新 judge_id + 同模型名查缺，均能识别 case-01 已提交
+            rc_chk1, out_chk1 = self._run_submit_cli(
+                [
+                    "--pack-dir", str(pack_dir),
+                    "--judge-id", "gemini4-argon",
+                    "--check-missing", "--json",
+                    "--review-log", str(log_file),
+                ]
+            )
+            self.assertEqual(rc_chk1, judge_submit.EXIT_OK, out_chk1)
+            self.assertEqual(json.loads(out_chk1)["submitted"], ["case-01"])
+            self.assertEqual(json.loads(out_chk1)["missing"], ["case-02"])
+
+            rc_chk2, out_chk2 = self._run_submit_cli(
+                [
+                    "--pack-dir", str(pack_dir),
+                    "--judge-id", "reviewer-slot-99",
+                    "--judge-model", "Gemini_4_Argon",
+                    "--check-missing", "--json",
+                    "--review-log", str(log_file),
+                ]
+            )
+            self.assertEqual(rc_chk2, judge_submit.EXIT_OK, out_chk2)
+            self.assertEqual(json.loads(out_chk2)["submitted"], ["case-01"])
+            self.assertEqual(json.loads(out_chk2)["missing"], ["case-02"])
+
+            # 4) 不同模型（gemini-4-carbon）正常放行，且与 argon 独立计入均值
+            rc_carbon, out_carbon = self._run_submit_cli(
+                [
+                    "--pack-dir", str(pack_dir),
+                    "--case-id", "case-01",
+                    "--judge-id", "judge-gemini-4-carbon",
+                    "--judge-model", "gemini-4-carbon",
+                    "--D1", "10.5", "--D2", "9.6", "--D3", "8.5",
+                    "--evidence", "independent carbon review evidence",
+                    "--note", "carbon review",
+                    "--review-log", str(log_file),
+                ]
+            )
+            self.assertEqual(rc_carbon, judge_submit.EXIT_OK, out_carbon)
+
+            # 5) 两位不同的人工评委均填写 judge_model=human，不得误合并
+            for hid in ("alice", "bob"):
+                rc_h, out_h = self._run_submit_cli(
+                    [
+                        "--pack-dir", str(pack_dir),
+                        "--case-id", "case-02",
+                        "--judge-id", hid,
+                        "--judge-model", "human",
+                        "--D1", "9.0", "--D2", "8.5", "--D3", "7.5",
+                        "--evidence", f"human reviewer {hid} verification evidence",
+                        "--note", f"human note {hid}",
+                        "--review-log", str(log_file),
+                    ]
+                )
+                self.assertEqual(rc_h, judge_submit.EXIT_OK, out_h)
+
+            # 6) 汇总去重：即使历史上存在不同写法的同评委两条记录，dedupe_latest 也会归并取最新一条
+            review_log.append_review(
+                log_file,
+                {
+                    "judge_id": "blind-geminiargon4-20261129",
+                    "judge_model": "Gemini_4_Argon",
+                    "pack_id": "ffeeddccbbaa",
+                    "case_id": "case-01",
+                    "D1": 9.5,
+                    "D2": 9.0,
+                    "D3": 7.5,
+                    "evidence": "audited correction under normalized alias",
+                    "note": "corrected score",
+                },
+                allow_overwrite=True,
+                overwrite_reason="人工复核纠错：验证别名归并去重",
+            )
+            by_key, dup_cnt = finalize_mod._load_realtime_review_groups(str(log_file), "mean")
+            self.assertEqual(dup_cnt, 1)
+            g1 = by_key[("ffeeddccbbaa", "case-01")]
+            # case-01 只有 argon(最新 26.0) 与 carbon(28.6) 两位独立评委，均值 27.3
+            self.assertEqual(g1["judge_count"], 2)
+            self.assertAlmostEqual(g1["D"], 27.3)
+            # case-02 两位人工评委 alice 与 bob 均独立保留
+            self.assertEqual(by_key[("ffeeddccbbaa", "case-02")]["judge_count"], 2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_objective_cache_tamper_and_blind_isolation(self) -> None:
         raw = {
             "A_performance": 30.5,

@@ -15,6 +15,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import time
 import uuid
@@ -48,6 +49,77 @@ class DuplicateReviewError(ReviewLogError):
 
 class OverwriteReasonRequiredError(ReviewLogError):
     pass
+
+
+_DATE8_RE = re.compile(r"(?<!\d)(?:19|20)\d{6}(?!\d)")
+_DATE_DASH_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}[-_/](?:0[1-9]|1[0-2])[-_/](?:0[1-9]|[12]\d|3[01])(?!\d)")
+_ROLE_TOKEN_RE = re.compile(r"(?:blind|judge|reviewer|evaluator|评委|评审|盲评)", re.IGNORECASE)
+_HUMAN_MODEL_TOKENS = {"human", "manual", "person", "expert", "人工", "人类", "人工评委", "人类评委"}
+
+
+def is_human_judge_model(judge_model: str | None) -> bool:
+    """判断评委模型标识是否代表人工评委（人工评委不按模型名跨 judge_id 合并）。"""
+    raw = str(judge_model or "").strip().lower()
+    if not raw:
+        return True
+    compact = re.sub(r"[\s_\-./:()（）]+", "", raw)
+    if compact in _HUMAN_MODEL_TOKENS:
+        return True
+    parts = [p for p in re.split(r"[\s_\-./:()（）]+", raw) if p]
+    return bool(parts) and all(p in _HUMAN_MODEL_TOKENS for p in parts)
+
+
+def normalize_judge_identity(raw: str | None) -> str:
+    """宽容评委身份归一化：
+    1. 转小写并剥离 8 位日期戳（及 YYYY-MM-DD 形式日期）；
+    2. 剥离常见角色前后缀/词元（judge、reviewer、blind、评委、评审等）；
+    3. 保留带小数点的完整版本号/数字段并排序，与去分隔符后的字母骨架拼接为指纹。
+       保证 judge-gemini-4-argon / gemini-4-argon / gemini4-argon / geminiargon4 /
+       Gemini_4_Argon / gemini-4-argon-20261129 全部归一；同时保持 argon vs carbon、
+       5.3 vs 3.5 的严格区分。
+    """
+    text = str(raw or "").strip().lower()
+    if not text:
+        return ""
+
+    cleaned = _DATE_DASH_RE.sub(" ", text)
+    cleaned = _DATE8_RE.sub(" ", cleaned)
+    cleaned = _ROLE_TOKEN_RE.sub(" ", cleaned)
+
+    # 提取完整版本号/数字段（保留小数点顺序，确保 5.3 与 3.5 不混淆），再排序
+    nums = sorted(re.findall(r"\d+(?:\.\d+)*", cleaned))
+    # 去掉数字与分隔符，仅保留字母与汉字骨架
+    alpha = "".join(re.findall(r"[a-z\u4e00-\u9fff]+", cleaned))
+
+    if not alpha and not nums:
+        # 极端情况（如原值仅为 "judge"）退回原始去分隔符小写串，避免空键冲突
+        fallback = "".join(re.findall(r"[a-z0-9\u4e00-\u9fff]+", text))
+        return fallback
+    return f"{alpha}|{'+'.join(nums)}"
+
+
+def judge_identity_keys(judge_id: str | None, judge_model: str | None = None) -> set[str]:
+    """提取用于防重、查缺与去重的评委身份指纹集合（含归一化 judge_id 及非人工归一化 judge_model）。"""
+    keys: set[str] = set()
+    id_key = normalize_judge_identity(judge_id)
+    if id_key:
+        keys.add(id_key)
+    if judge_model and not is_human_judge_model(judge_model):
+        model_key = normalize_judge_identity(judge_model)
+        if model_key:
+            keys.add(model_key)
+    return keys
+
+
+def _is_same_judge(
+    judge_id_a: str | None,
+    judge_model_a: str | None,
+    judge_id_b: str | None,
+    judge_model_b: str | None,
+) -> bool:
+    keys_a = judge_identity_keys(judge_id_a, judge_model_a)
+    keys_b = judge_identity_keys(judge_id_b, judge_model_b)
+    return bool(keys_a and keys_b and (keys_a & keys_b))
 
 
 def validate_review(rec: dict) -> bool:
@@ -140,14 +212,31 @@ def _is_newer_or_same(curr: dict, curr_idx: int, prev: dict, prev_idx: int) -> b
 
 
 def dedupe_latest(reviews: list[dict]) -> tuple[list[dict], int]:
-    """同一 (pack_id, case_id, judge_id) 只保留最新一条记录。"""
-    by_key: dict[tuple[str, str, str], tuple[dict, int]] = {}
+    """同一 (pack_id, case_id) 下按宽容归一化评委身份（含非人工模型名）归并，只保留最新一条记录。"""
+    # 每个 (pack_id, case_id) 维护若干评委簇: [identity_keys_set, latest_rec, latest_idx]
+    clusters_by_case: dict[tuple[str, str], list[list]] = {}
     for idx, rec in enumerate(reviews):
-        key = (rec["pack_id"], rec["case_id"], rec["judge_id"])
-        prev_pair = by_key.get(key)
-        if prev_pair is None or _is_newer_or_same(rec, idx, prev_pair[0], prev_pair[1]):
-            by_key[key] = (rec, idx)
-    return [pair[0] for pair in by_key.values()], len(reviews) - len(by_key)
+        case_key = (rec["pack_id"], rec["case_id"])
+        rec_keys = judge_identity_keys(rec.get("judge_id"), rec.get("judge_model"))
+        clusters = clusters_by_case.setdefault(case_key, [])
+        matched_indices = [i for i, cl in enumerate(clusters) if cl[0] & rec_keys]
+        if not matched_indices:
+            clusters.append([set(rec_keys), rec, idx])
+            continue
+        # 合并所有命中的簇（处理传递别名），保留时间戳/行号最新的记录
+        merged_keys = set(rec_keys)
+        best_rec, best_idx = rec, idx
+        for mi in matched_indices:
+            cl_keys, cl_rec, cl_idx = clusters[mi]
+            merged_keys |= cl_keys
+            if not _is_newer_or_same(best_rec, best_idx, cl_rec, cl_idx):
+                best_rec, best_idx = cl_rec, cl_idx
+        for mi in reversed(matched_indices[1:]):
+            clusters.pop(mi)
+        clusters[matched_indices[0]] = [merged_keys, best_rec, best_idx]
+
+    kept = [cl[1] for clusters in clusters_by_case.values() for cl in clusters]
+    return kept, len(reviews) - len(kept)
 
 
 def aggregate_reviews(reviews: list[dict], mode: str = "mean") -> list[dict]:
@@ -194,9 +283,11 @@ def list_judge_case_status(
     pack_id: str,
     case_ids: list[str],
     judge_id: str,
+    judge_model: str | None = None,
 ) -> dict[str, object]:
     """只读查缺：仅返回指定评委在指定盲评包下的已提交与未提交 case_id 清单。
 
+    比对时同步采用宽容评委身份归一化（judge_id 与非人工 judge_model 命中任一即视为同一评委）。
     安全红线：严禁返回任何分数、评语、时间戳或其他评委的存在与结果。
     """
     pid = str(pack_id or "").strip()
@@ -208,7 +299,8 @@ def list_judge_case_status(
     submitted_set = {
         rec["case_id"]
         for rec in reviews
-        if rec.get("pack_id") == pid and rec.get("judge_id") == jid
+        if rec.get("pack_id") == pid
+        and _is_same_judge(jid, judge_model, rec.get("judge_id"), rec.get("judge_model"))
     }
     ordered_cases = list(dict.fromkeys(str(c).strip() for c in case_ids if str(c).strip()))
     submitted = [cid for cid in ordered_cases if cid in submitted_set]
@@ -256,9 +348,12 @@ def append_review(
 
     with _file_lock(path):
         existing = read_reviews(path)
-        key = (rec["pack_id"], rec["case_id"], rec["judge_id"])
         prior_matches: list[tuple[dict, int]] = [
-            (x, idx) for idx, x in enumerate(existing) if (x["pack_id"], x["case_id"], x["judge_id"]) == key
+            (x, idx)
+            for idx, x in enumerate(existing)
+            if x["pack_id"] == rec["pack_id"]
+            and x["case_id"] == rec["case_id"]
+            and _is_same_judge(rec["judge_id"], rec.get("judge_model"), x.get("judge_id"), x.get("judge_model"))
         ]
         prior_count = len(prior_matches)
         if prior_count > 0:
