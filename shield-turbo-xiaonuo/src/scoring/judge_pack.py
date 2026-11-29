@@ -328,7 +328,7 @@ def main() -> int:
    - `EXPLANATION.md`（选手提交的《性能剖析与安全加固阐述》）
    - `code/`（选手脱敏后的完整终局代码）
 3. **强制交叉核验**：将 `EXPLANATION.md` 第 4 节的 **5 条核心声明（C1–C5）** 逐一与 `code_changes.diff` 及 `code/` 对照核实真伪，并判断其工程水平是否真正超越《官方 5 级平庸参照补丁样本》；
-4. **提交打分**：按 [`SUBMIT.md`](SUBMIT.md) 中的命令调用 `judge_submit.py` 追加写入中心日志。
+4. **提交打分**：按 [`SUBMIT.md`](SUBMIT.md) 中的命令调用 `judge_submit.py` 追加写入中心日志（默认一案一评防重，正常流程每案仅可提交一次）。
 
 ## 绝对隔离红线
 - **严禁**读取上级 `leaderboard/blind-maps/`、`leaderboard/reviews.jsonl`、`leaderboard/scores.md`、`runs/`、`src/`、`docs/` 或 `configs/`；
@@ -478,7 +478,9 @@ python src/scoring/judge_submit.py \\
   --note "<指出该作品的最强反证与核心工程短板>"
 ```
 
-如需重评更新你本人此前的打分，保持相同 `--judge-id` 附加 `--update` 再次运行即可；汇总出榜时将实时采信最新一条记录。
+> **防重与独立盲评规则**：
+> - 正常流程遵循 **一评委一案仅可提交一次**，脚本默认按「盲评包 + 案例 + 评委标识」作为唯一键拒绝重复提交；
+> - 若需降低主观评审波动，应引入**其他模型家族的新评委**独立盲评并由汇总引擎取均值，而不是同一评委反复自评覆盖。
 """
     (pack_dir / "SUBMIT.md").write_text(submit_md, encoding="utf-8")
 

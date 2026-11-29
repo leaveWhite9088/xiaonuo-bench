@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
 """中心化追加式盲评日志读写与聚合（对齐 silicon-rider-xiaonuo）。
 
-支持同一评委随时重评：所有打分记录仅以追加方式写入 JSONL，
-聚合与出榜时按 (pack_id, case_id, judge_id) 自动保留最新一条实时生效。
+核心原则：
+1. 默认一案一评防重：按 (pack_id, case_id, judge_id) 作为唯一键，默认拒绝同一评委重复提交；
+2. 仅人工显式纠错放行：日志只追加、不修改历史行，仅当显式开启 allow_overwrite 并提供非空
+   overwrite_reason 时才允许追加更正记录，并自动附带 supersedes_review_id 审计追溯字段；
+3. 实时汇总生效：聚合与出榜时实时读取 JSONL，按 (pack_id, case_id, judge_id) 取最新一条生效；
+4. 无泄密查缺：提供只读查缺接口，仅返回指定评委在指定盲评包下的已提交与缺失 case_id 清单。
 """
 from __future__ import annotations
 
@@ -39,6 +43,10 @@ class ReviewLogError(Exception):
 
 
 class DuplicateReviewError(ReviewLogError):
+    pass
+
+
+class OverwriteReasonRequiredError(ReviewLogError):
     pass
 
 
@@ -180,11 +188,46 @@ def aggregate_reviews(reviews: list[dict], mode: str = "mean") -> list[dict]:
     return out
 
 
+def list_judge_case_status(
+    log_path: str | Path | None,
+    *,
+    pack_id: str,
+    case_ids: list[str],
+    judge_id: str,
+) -> dict[str, object]:
+    """只读查缺：仅返回指定评委在指定盲评包下的已提交与未提交 case_id 清单。
+
+    安全红线：严禁返回任何分数、评语、时间戳或其他评委的存在与结果。
+    """
+    pid = str(pack_id or "").strip()
+    jid = str(judge_id or "").strip()
+    if not pid or not jid:
+        raise ReviewLogError("pack_id 与 judge_id 均不能为空")
+
+    reviews = read_reviews(log_path)
+    submitted_set = {
+        rec["case_id"]
+        for rec in reviews
+        if rec.get("pack_id") == pid and rec.get("judge_id") == jid
+    }
+    ordered_cases = list(dict.fromkeys(str(c).strip() for c in case_ids if str(c).strip()))
+    submitted = [cid for cid in ordered_cases if cid in submitted_set]
+    missing = [cid for cid in ordered_cases if cid not in submitted_set]
+    return {
+        "pack_id": pid,
+        "judge_id": jid,
+        "submitted": submitted,
+        "missing": missing,
+    }
+
+
 def append_review(
     log_path: str | Path | None,
     record: dict,
     *,
-    reject_duplicate: bool = False,
+    allow_overwrite: bool = False,
+    overwrite_reason: str | None = None,
+    reject_duplicate: bool | None = None,
     return_prior_count: bool = False,
 ):
     path = Path(log_path or DEFAULT_LOG)
@@ -198,15 +241,42 @@ def append_review(
     rec["total"] = round(rec["D1"] + rec["D2"] + rec["D3"], 2)
     validate_review(rec)
 
+    if reject_duplicate is None:
+        effective_allow_overwrite = bool(allow_overwrite)
+    else:
+        effective_allow_overwrite = bool(allow_overwrite or (not reject_duplicate))
+
+    reason = str(overwrite_reason if overwrite_reason is not None else rec.get("overwrite_reason") or "").strip()
+    if effective_allow_overwrite and not reason:
+        raise OverwriteReasonRequiredError(
+            "显式覆盖历史评审记录时必须填写非空更正原因（--overwrite-reason）。"
+        )
+    if not effective_allow_overwrite and reason:
+        raise ReviewLogError("填写了更正原因但未显式开启允许覆盖开关（--allow-overwrite）。")
+
     with _file_lock(path):
         existing = read_reviews(path)
         key = (rec["pack_id"], rec["case_id"], rec["judge_id"])
-        prior_count = sum(1 for x in existing if (x["pack_id"], x["case_id"], x["judge_id"]) == key)
-        if reject_duplicate and prior_count > 0:
-            raise DuplicateReviewError(
-                f"该评委已提交过 pack={rec['pack_id']} case={rec['case_id']}；"
-                "如需重评请去掉 --reject-duplicate（或附加 --update）。"
-            )
+        prior_matches: list[tuple[dict, int]] = [
+            (x, idx) for idx, x in enumerate(existing) if (x["pack_id"], x["case_id"], x["judge_id"]) == key
+        ]
+        prior_count = len(prior_matches)
+        if prior_count > 0:
+            if not effective_allow_overwrite:
+                raise DuplicateReviewError(
+                    f"重复评分已被默认拒绝：评委 {rec['judge_id']} 已提交过 pack={rec['pack_id']} case={rec['case_id']}。"
+                    "正常流程一评委一案仅可提交一次；若需降低主观波动，请引入其他模型家族的新评委取均值。"
+                )
+            latest_prior, latest_idx = prior_matches[0]
+            for cand, cand_idx in prior_matches[1:]:
+                if _is_newer_or_same(cand, cand_idx, latest_prior, latest_idx):
+                    latest_prior, latest_idx = cand, cand_idx
+            rec["overwrite_reason"] = reason
+            rec["supersedes_review_id"] = latest_prior["review_id"]
+        else:
+            rec.pop("overwrite_reason", None)
+            rec.pop("supersedes_review_id", None)
+
         with path.open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
             f.flush()

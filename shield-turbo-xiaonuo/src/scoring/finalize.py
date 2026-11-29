@@ -9,8 +9,8 @@
 2. 双指纹防篡改缓存：
    - 配置、评测脚本与冻结沙盒源码均未变动时，秒级复用已定稿客观分；
    - 传入 --recompute（或 --force-rescore）可强制全量重跑高压压测与红队实弹轰炸。
-3. 盲评随时重评、实时生效：
-   - 每次汇总均实时重读 reviews.jsonl，按 (pack_id, case_id, judge_id) 取最新一条合成总分。
+3. 盲评默认一案一评、人工纠错实时生效：
+   - 评审日志只追加、不修改历史行；每次汇总均实时重读 reviews.jsonl，按 (pack_id, case_id, judge_id) 取最新一条合成总分，绝不缓存盲评结果。
 4. 同一规范模型多局明细完整保留，总榜严格按多局算术平均数排名。
 """
 from __future__ import annotations

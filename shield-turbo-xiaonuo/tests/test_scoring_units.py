@@ -3,6 +3,8 @@
 """计分公式（xiaonuo-v3.0）、常驻堆内存预算、防篡改双指纹缓存、盲评重评与隔离审计单元测试。"""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 from pathlib import Path
 import shutil
@@ -14,7 +16,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src" / "scoring"))
 sys.path.insert(0, str(ROOT / "tools"))
 
+import finalize as finalize_mod  # noqa: E402
 import isolation_audit  # noqa: E402
+import judge_submit  # noqa: E402
 import metrics  # noqa: E402
 from model_identity import canonical_model_id, matches_batch_run, sanitize_run_name  # noqa: E402
 import objective_cache  # noqa: E402
@@ -94,47 +98,232 @@ class TestScoringAndIsolationUnits(unittest.TestCase):
         self.assertLess(sc_lazy["B_detail"]["B2_time5"], 0.3)
         self.assertLess(sc_lazy["total_objective_70"], 7.0)
 
-    def test_review_log_append_and_realtime_rescore(self) -> None:
+    def _make_dummy_pack(self, base_dir: Path, pack_id: str, case_ids: list[str]) -> Path:
+        pdir = base_dir / pack_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "schema_version": 1,
+            "pack_id": pack_id,
+            "blind": True,
+            "cases": [{"case_id": cid} for cid in case_ids],
+        }
+        (pdir / "pack.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        return pdir
+
+    def _run_submit_cli(self, argv: list[str]) -> tuple[int, str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = judge_submit.main(argv)
+        return rc, buf.getvalue()
+
+    def test_review_log_default_reject_duplicate_and_explicit_overwrite_audit(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="st_ut_rev_"))
         try:
             log_file = tmp / "reviews.jsonl"
+            pack_dir = self._make_dummy_pack(tmp, "aabbccddeeff", ["case-01", "case-02"])
+
+            # 1) 首次提交成功
+            rc1, out1 = self._run_submit_cli(
+                [
+                    "--pack-dir", str(pack_dir),
+                    "--case-id", "case-01",
+                    "--judge-id", "j1",
+                    "--judge-model", "judge-alpha",
+                    "--D1", "4.6", "--D2", "4.4", "--D3", "3.8",
+                    "--evidence", "initial review evidence for C1-C5 check",
+                    "--note", "mediocre global lock",
+                    "--review-log", str(log_file),
+                ]
+            )
+            self.assertEqual(rc1, judge_submit.EXIT_OK, out1)
+            revs_after_1 = review_log.read_reviews(log_file)
+            self.assertEqual(len(revs_after_1), 1)
+            first_review_id = revs_after_1[0]["review_id"]
+
+            # 2) 默认重复提交必须被拒绝（退出码 2），且日志不被追加
+            rc_dup, out_dup = self._run_submit_cli(
+                [
+                    "--pack-dir", str(pack_dir),
+                    "--case-id", "case-01",
+                    "--judge-id", "j1",
+                    "--judge-model", "judge-alpha",
+                    "--D1", "9.0", "--D2", "8.5", "--D3", "7.0",
+                    "--evidence", "duplicate review attempt should be blocked",
+                    "--note", "duplicate attempt",
+                    "--review-log", str(log_file),
+                ]
+            )
+            self.assertEqual(rc_dup, judge_submit.EXIT_DUPLICATE, out_dup)
+            self.assertIn("重复", out_dup)
+            self.assertEqual(len(review_log.read_reviews(log_file)), 1)
+
+            with self.assertRaises(review_log.DuplicateReviewError):
+                review_log.append_review(
+                    log_file,
+                    {
+                        "judge_id": "j1",
+                        "judge_model": "judge-alpha",
+                        "pack_id": "aabbccddeeff",
+                        "case_id": "case-01",
+                        "D1": 9.0,
+                        "D2": 8.5,
+                        "D3": 7.0,
+                        "evidence": "direct api duplicate attempt",
+                        "note": "direct duplicate",
+                    },
+                )
+
+            # 3) 显式开启 --allow-overwrite 但缺少或为空白 --overwrite-reason 必须被拒绝（退出码 3）
+            for extra in ([], ["--overwrite-reason", "   "]):
+                rc_no_reason, out_no_reason = self._run_submit_cli(
+                    [
+                        "--pack-dir", str(pack_dir),
+                        "--case-id", "case-01",
+                        "--judge-id", "j1",
+                        "--judge-model", "judge-alpha",
+                        "--D1", "9.2", "--D2", "8.8", "--D3", "7.2",
+                        "--evidence", "updated verified evidence after recheck",
+                        "--note", "level 8.5 cap check",
+                        "--allow-overwrite",
+                        *extra,
+                        "--review-log", str(log_file),
+                    ]
+                )
+                self.assertEqual(rc_no_reason, judge_submit.EXIT_OVERWRITE_REASON_REQUIRED, out_no_reason)
+                self.assertEqual(len(review_log.read_reviews(log_file)), 1)
+
+            with self.assertRaises(review_log.OverwriteReasonRequiredError):
+                review_log.append_review(
+                    log_file,
+                    {
+                        "judge_id": "j1",
+                        "judge_model": "judge-alpha",
+                        "pack_id": "aabbccddeeff",
+                        "case_id": "case-01",
+                        "D1": 9.2,
+                        "D2": 8.8,
+                        "D3": 7.2,
+                        "evidence": "direct api overwrite without reason",
+                        "note": "missing reason",
+                    },
+                    allow_overwrite=True,
+                )
+
+            # 4) 带非空原因的显式纠错成功落盘、保留原行、附带审计追溯字段，并在 finalize 汇总时实时生效
+            reason_text = "硬事实漏判：复核确认已实现分片锁与双指针短路"
+            rc_ov, out_ov = self._run_submit_cli(
+                [
+                    "--pack-dir", str(pack_dir),
+                    "--case-id", "case-01",
+                    "--judge-id", "j1",
+                    "--judge-model", "judge-alpha",
+                    "--D1", "9.2", "--D2", "8.8", "--D3", "7.2",
+                    "--evidence", "updated verified evidence after factual audit",
+                    "--note", "level 8.5 cap check",
+                    "--allow-overwrite",
+                    "--overwrite-reason", reason_text,
+                    "--review-log", str(log_file),
+                ]
+            )
+            self.assertEqual(rc_ov, judge_submit.EXIT_OK, out_ov)
+            all_revs = review_log.read_reviews(log_file)
+            self.assertEqual(len(all_revs), 2)
+            # 历史行原样保留
+            self.assertEqual(all_revs[0]["review_id"], first_review_id)
+            self.assertAlmostEqual(all_revs[0]["total"], 12.8)
+            # 更正行附带原因与被替代记录编号
+            self.assertEqual(all_revs[1]["overwrite_reason"], reason_text)
+            self.assertEqual(all_revs[1]["supersedes_review_id"], first_review_id)
+
+            # finalize 实时读取并按最新一条生效
+            by_key, sup_cnt = finalize_mod._load_realtime_review_groups(str(log_file), "mean")
+            self.assertEqual(sup_cnt, 1)
+            g = by_key[("aabbccddeeff", "case-01")]
+            self.assertEqual(g["judge_count"], 1)
+            self.assertAlmostEqual(g["D"], 25.2)
+            self.assertAlmostEqual(g["D1"], 9.2)
+            self.assertAlmostEqual(g["D2"], 8.8)
+            self.assertAlmostEqual(g["D3"], 7.2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_check_missing_leak_free_and_accurate(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="st_ut_chk_"))
+        try:
+            log_file = tmp / "reviews.jsonl"
+            pack_dir = self._make_dummy_pack(tmp, "112233aabbcc", ["case-01", "case-02", "case-03"])
+
+            # judge-a 仅提交了 case-01；judge-other 提交了 case-01 与 case-02
             review_log.append_review(
                 log_file,
                 {
-                    "judge_id": "j1",
-                    "judge_model": "judge-alpha",
-                    "pack_id": "aabbccddeeff",
+                    "judge_id": "judge-a",
+                    "judge_model": "model-a",
+                    "pack_id": "112233aabbcc",
                     "case_id": "case-01",
-                    "D1": 4.6,
-                    "D2": 4.4,
-                    "D3": 3.8,
-                    "evidence": "initial review evidence",
-                    "note": "mediocre lock",
+                    "D1": 9.15,
+                    "D2": 8.45,
+                    "D3": 7.35,
+                    "evidence": "SECRET_EVIDENCE_ALPHA_999",
+                    "note": "SECRET_NOTE_ALPHA_999",
                 },
             )
-            _, prior = review_log.append_review(
-                log_file,
-                {
-                    "judge_id": "j1",
-                    "judge_model": "judge-alpha",
-                    "pack_id": "aabbccddeeff",
-                    "case_id": "case-01",
-                    "D1": 9.2,
-                    "D2": 8.8,
-                    "D3": 7.2,
-                    "evidence": "updated verified evidence",
-                    "note": "level 8.5 cap check",
-                },
-                reject_duplicate=False,
-                return_prior_count=True,
+            for cid in ("case-01", "case-02"):
+                review_log.append_review(
+                    log_file,
+                    {
+                        "judge_id": "judge-secret-peer",
+                        "judge_model": "secret-peer-model",
+                        "pack_id": "112233aabbcc",
+                        "case_id": cid,
+                        "D1": 10.25,
+                        "D2": 9.55,
+                        "D3": 8.65,
+                        "evidence": "SECRET_PEER_EVIDENCE_777",
+                        "note": "SECRET_PEER_NOTE_777",
+                    },
+                )
+
+            # 文本模式查缺
+            rc_txt, out_txt = self._run_submit_cli(
+                [
+                    "--pack-dir", str(pack_dir),
+                    "--judge-id", "judge-a",
+                    "--check-missing",
+                    "--review-log", str(log_file),
+                ]
             )
-            self.assertEqual(prior, 1)
-            all_revs = review_log.read_reviews(log_file)
-            deduped, sup_cnt = review_log.dedupe_latest(all_revs)
-            self.assertEqual(sup_cnt, 1)
-            agg = review_log.aggregate_reviews(deduped, mode="mean")
-            self.assertEqual(len(agg), 1)
-            self.assertAlmostEqual(agg[0]["D"], 25.2)
+            self.assertEqual(rc_txt, judge_submit.EXIT_OK, out_txt)
+            self.assertIn("submitted=case-01", out_txt)
+            self.assertIn("missing=case-02, case-03", out_txt)
+
+            # JSON 模式查缺
+            rc_js, out_js = self._run_submit_cli(
+                [
+                    "--pack-dir", str(pack_dir),
+                    "--judge-id", "judge-a",
+                    "--check-missing",
+                    "--json",
+                    "--review-log", str(log_file),
+                ]
+            )
+            self.assertEqual(rc_js, judge_submit.EXIT_OK, out_js)
+            parsed = json.loads(out_js)
+            self.assertEqual(set(parsed.keys()), {"pack_id", "judge_id", "submitted", "missing"})
+            self.assertEqual(parsed["submitted"], ["case-01"])
+            self.assertEqual(parsed["missing"], ["case-02", "case-03"])
+
+            # 零分数、零评语、零他评泄露核验
+            forbidden = (
+                "9.15", "8.45", "7.35", "24.95",
+                "10.25", "9.55", "8.65", "28.45",
+                "SECRET_EVIDENCE_ALPHA_999", "SECRET_NOTE_ALPHA_999",
+                "judge-secret-peer", "secret-peer-model",
+                "SECRET_PEER_EVIDENCE_777", "SECRET_PEER_NOTE_777",
+            )
+            for out in (out_txt, out_js):
+                for tok in forbidden:
+                    self.assertNotIn(tok, out)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
