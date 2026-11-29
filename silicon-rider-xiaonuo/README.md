@@ -61,7 +61,7 @@ node tools/session.mjs stop  --session Demo-s1
 # 2) 三局跑完后生成匿名盲评包（仅从冻结交付物提取脱敏事实卡，不生成客观分）
 python src/scoring/judge_pack.py --model Demo
 
-# 3) 评委盲评提交或随时重评（只看 leaderboard/blind/<pack_id>/，追加写入独立中心日志）
+# 3) 评委盲评提交（默认一案一评防重，只看 leaderboard/blind/<pack_id>/，追加写入独立中心日志；仅人工纠错时用 --allow-override --override-reason 更正）
 python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --case-id case-01 \
   --judge-id <评委ID> --judge-model <评委模型> \
   --D1 8 --D2 7 --D3 6 --evidence "[E01] [F02]" --note "最强反证"

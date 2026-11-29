@@ -150,7 +150,7 @@ python src/scoring/judge_pack.py --model <名>
 # 1) 生成匿名盲评包（直接从冻结交付物提取脱敏事实卡，不写客观分）：输出 leaderboard/blind/<pack_id>/
 python src/scoring/judge_pack.py --model <名>
 #    → 只把这个目录路径交给评委；不要让评委看到仓库、模型名、A/B/C 或私有映射
-#    → 评委用 judge_submit.py 按 case 提交（支持同一评委随时重评，追加留档并自动取最新一条生效）
+#    → 评委用 judge_submit.py 按 case 提交（默认一案一评防重，重复提交直接拒绝；仅人工纠错时可显式传入 --allow-override --override-reason 追加更正，并自动取最新一条生效；补交前可用 --check-missing 无泄密核查缺案）
 #    → 评委不得查看 leaderboard/reviews.jsonl 或其他评委评分
 
 # 2) 一键全量汇总出榜（推荐）：
@@ -229,12 +229,14 @@ python src/scoring/finalize.py --model <名> \
 - 必须写"最强反证"；提交用 `judge_submit.py`，每次一个 case，追加到中心日志。
 - 常见扣分证据：死单 / 收班在途 / 超时滞留 / 状态错误 / 电量停摆 / 大幅绕路 / 低分位接单集中在后半班。
 
-### 4.1 中心化追加评审与随时重评
+### 4.1 中心化追加评审、默认防重与显式纠错
 
 - 所有评分只通过 `judge_submit.py` 追加到 `leaderboard/reviews.jsonl`，不得手改历史行。
-- **支持随时重评且实时生效**：同一评委如需更正或重评某 case，保持同一 `--judge-id` 再次运行 `judge_submit.py` 即可追加新记录；盲评结果绝不缓存，每次运行 `finalize.py` 均实时重新读取日志并按 `(pack_id, case_id, judge_id)` 采用最新一条合成总分，无需等待客观探针重跑。
+- **默认一案一评防重（禁止无意重复提交）**：同一评委（`--judge-id`）对同一 `(pack_id, case_id)` 默认仅接受一次提交，重复提交会被 `judge_submit.py` 直接拒绝（退出码 2），从源头防止超时补交或重复派发造成的冗余记录。
+- **仅人工显式纠错时放行更正**：确需更正误判或锚点调整时，须由汇总/运维侧显式传入 `--allow-override --override-reason "<原因>"` 追加更正记录（审计日志同时记录 `override_reason` 与 `supersedes_review_id`）；盲评结果绝不缓存，每次运行 `finalize.py` 均实时重新读取日志并按 `(pack_id, case_id, judge_id)` 采用最新一条合成总分，无需等待客观探针重跑。
+- **无泄密缺案查询**：调度侧若遇到评委异常中断，补派前可运行 `python src/scoring/judge_submit.py --pack-dir <包目录> --judge-id <评委ID> --check-missing` 只读获取该评委缺失的 case 编号（绝不输出任何分数或其他评委信息），仅补评缺失案例。
 - `judge_submit.py` 只校验并追加，不显示其他评委的评分；盲评包 README/RUBRIC/SUBMIT 都明确要求评委不要查看中心日志。
-- 评委人数不固定，可以分批到位；后到评委不得查看先到评委的评分。
+- 评委人数不固定，可以分批到位；后到评委不得查看先到评委的评分。如需降低主观波动，应引入不同模型家族的新评委（使用不同 `--judge-id`）取均值，而非让同一评委重复打分。
 - 汇总时用 `review_merge.py` 查看聚合，或用 `leaderboard/finalize.py`（底层调用 `src/scoring/finalize.py`）直接合成出榜。
 - 评委模型的评分、时间、pack/case 和 D1/D2/D3 都会写入中心日志，便于审计和后续重算。
 

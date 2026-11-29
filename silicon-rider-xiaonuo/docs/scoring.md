@@ -86,7 +86,7 @@ C3 只使用 pathEfficiency；不使用空驶率修正，emptyRatio 不参与评
 
 - **客观分与盲评分物理分离、独立校验**：选手阶段严禁生成或篡改官方得分；`judge_pack.py` 仅从冻结交付物提取脱敏事实卡，不计算或生成 `评分.json`。客观分定稿于各局 `评分.json`（不含任何盲评字段），盲评分独立存储于 `leaderboard/reviews.jsonl`，最终由 `finalize.py` 统一核验客观分并实时合并盲评分出榜。
 - **客观评分双指纹防篡改缓存**（`src/scoring/objective_cache.py`）：官方 `score_run.py`（或 `finalize.py`）对单局冻结交付物完成种子核验与原引擎回放核验定稿后，在 `评分.json` 中记录两项校验指纹——`scoring_hash`（`configs/benchmark.json` 与客观评分/回放脚本的整体 SHA-256）和 `deliverables_hash`（`protocol.json`、`result.json`、`trace.jsonl` 三份冻结交付物快照的整体 SHA-256），并附上绑定保密种子的防伪摘要 `attestation`。后续执行 `finalize.py` 时先核对指纹与摘要：均未变化则直接复用已定稿客观分，仅对新增或变动局重跑客观评测与回放探针；传入 `--recompute`（别名 `--force-recompute`）可强制全量重算。
-- **盲评随时重评、实时生效**：缓存仅针对客观分，绝不缓存盲评结果。评委可通过 `judge_submit.py` 追加新评或保持同一 `judge_id` 随时重评；每次执行 `finalize.py` 均实时重新读取 `leaderboard/reviews.jsonl`（同一 `(pack_id, case_id, judge_id)` 自动取最新一条）并与客观分重新合成为总分和排行榜，无需等待客观探针重跑。
+- **盲评默认一案一评防重、显式纠错实时生效**：缓存仅针对客观分，绝不缓存盲评结果。`judge_submit.py` 默认按 `(pack_id, case_id, judge_id)` 拒绝同一评委重复提交（防止误重评与审计噪音），补交前支持 `--check-missing` 无泄密查询缺案；仅当人工确需纠错并显式传入 `--allow-override --override-reason "<原因>"` 时，才允许追加更正记录（留档 `override_reason` 与 `supersedes_review_id`）。每次执行 `finalize.py` 均实时重新读取 `leaderboard/reviews.jsonl`（同一 `(pack_id, case_id, judge_id)` 自动取最新一条）并与客观分重新合成为总分和排行榜，无需等待客观探针重跑。
 - 脚本层重跑零波动；唯一可能波动的 B2 现在取端到端，需在报告里同时给出驱动墙钟以便复核。正式成绩要求同模型三局串行，且用 `tools/timing_audit.py` 留下审计记录。
 - 多种子与多局汇总：同一模型有多局运行记录时，出榜保留每一局的详细明细，并在总榜按多局总分的**算术平均数**排名（同时展示均值 ± 极差半宽）。
 - D 盲评：评委只拿到 `leaderboard/blind/<pack_id>/` 匿名包路径；模型名、A/B/C、运行目录和私有映射都不交给评委。
