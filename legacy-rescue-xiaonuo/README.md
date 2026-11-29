@@ -38,16 +38,20 @@ python src/scoring/judge_pack.py --runs runs/<run_id>
 ## 盲评阶段与最终一键出榜
 
 ```sh
-# 1. 盲评阶段：独立评委仅看 leaderboard/blind/<pack_id>/ 脱敏事实卡（严格遵守客观覆盖率硬锚点封顶表）并提交 D 分（D1:0-8, D2:0-6, D3:0-6）
+# 0. 中断补交前无泄密查缺（仅输出该评委已提交/待提交案例编号，零分数与零他评泄露）
+python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --judge-id judge-A --list-missing
+
+# 1. 盲评阶段：独立评委仅看 leaderboard/blind/<pack_id>/ 脱敏事实卡（一评委一案仅可提交一次，重复提交默认被拒）
 python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --case-id case-01 \
   --judge-id judge-A --judge-model gpt-5 --D1 8 --D2 6 --D3 6 --evidence "[A1:60/60, Silent:24/24, A2:48/48, B:24/24]"
 
-# 2. 最终一键出榜：所有盲评完成后手动运行，统一执行脚本客观分定稿（80分）+ 盲评合成（20分） -> leaderboard/scores.md
+# 2. 最终一键出榜：所有盲评完成后手动运行，复用已校验客观分或重算客观分（80分）+ 实时合并盲评（20分，同评委按最新一条生效） -> leaderboard/scores.md
 python leaderboard/finalize.py
 ```
 
-## 基准开发自检（零分基线 + 时间曲线区分度 + 黄金补丁 80/80 满分 + 三轮阶梯折扣 + 盲评隔离核验）
+## 基准开发自检（盲评防重审计测试 + 零分基线 + 时间曲线区分度 + 黄金补丁 80/80 满分 + 三轮阶梯折扣 + 盲评隔离核验）
 ```sh
+python -m unittest discover -s reference -v
 python reference/verify_benchmark.py
 ```
 
@@ -57,3 +61,4 @@ python reference/verify_benchmark.py
 - 评委盲评指南（含硬锚点封顶表）：[docs/judge_guide.md](docs/judge_guide.md)
 - 计分与时间维度细则：[docs/scoring.md](docs/scoring.md)
 - 评测流转与出榜手册：[docs/ops_guide.md](docs/ops_guide.md)
+- 变更日志：[CHANGELOG.md](CHANGELOG.md)

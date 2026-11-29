@@ -116,7 +116,7 @@ def finalize_all(
                 raise FileNotFoundError(f"run 缺少冻结交付目录或协议文件: {rdir}")
 
             # 仅当评分配置、评分脚本与交付快照哈希均未变化时复用已定稿客观分，否则重新执行官方客观脚本；
-            # 盲评 D 分始终从最新 reviews.jsonl 实时合并，支持评委随时重评。
+            # 盲评 D 分始终从最新 reviews.jsonl 实时合并（按同评委最新一条生效），不缓存盲评结果。
             obj = None if force else _load_cached_objective_score(rdir, scoring_fp)
             if obj is None:
                 obj = score_run(rdir, record=not dry_run)

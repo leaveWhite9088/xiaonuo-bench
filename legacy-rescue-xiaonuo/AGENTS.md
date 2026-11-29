@@ -72,12 +72,20 @@ python src/scoring/judge_pack.py --runs runs/<run_id>
 ## 2. 评委与汇总域：盲评阶段打分与最终一键出榜
 
 ### 第一阶段（盲评阶段）：独立评委打分（仅看盲评包目录）
-独立评委打开 `leaderboard/blind/<pack_id>/`，阅读其中的 `JUDGE_README.md` 与 `case-XX.md`（含**客观覆盖率硬锚点表**、门禁轮次轨迹、全部探针事实与选手排查说明），**严守定档与反端水铁律（严禁温和折中、给印象高分或同情分，必须严格按客观硬锚点封顶与缺陷漏查比例拉开真实区分度）**，对每个 case 执行一次提交：
+独立评委打开 `leaderboard/blind/<pack_id>/`，阅读其中的 `JUDGE_README.md` 与 `case-XX.md`（含**客观覆盖率硬锚点表**、门禁轮次轨迹、全部探针事实与选手排查说明），**严守定档与反端水铁律（严禁温和折中、给印象高分或同情分，必须严格按客观硬锚点封顶与缺陷漏查比例拉开真实区分度）**。
+
+- **默认一案一评防重**：按「盲评包 + 案例 + 评委标识」唯一键校验，同一评委对同一案例正常仅可提交一次（重复提交将默认被拒并返回状态码 `2`）。若需降低主观波动，应引入**其他模型家族的新评委**交叉盲评取均值，而非同评委重跑多遍。
+- **中断补交先查缺**：若评委中途异常中断或超时，调度侧或评委应先运行只读查缺模式确认本评委尚未提交的案例编号（零分数、零他评泄露），再仅对缺失案例补交：
+```sh
+python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --judge-id <评委ID> --list-missing
+```
+- 对每个待评 case 提交一次：
 ```sh
 python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --case-id case-01 \
   --judge-id <评委ID> --judge-model <评委模型> \
   --D1 <0-8> --D2 <0-6> --D3 <0-6> --evidence "[引用的事实卡证据]" --note "<简短评语>"
 ```
+- 仅维护/汇总侧在人工确认硬事实漏判或锚点修订时，方可按 [docs/ops_guide.md](docs/ops_guide.md) 中的显式纠错规范追加带原因的更正记录。
 
 ### 第二阶段（统一定稿出榜）：评测发起人手动运行一键出榜
 所有评委完成盲评提交后，由你手动运行：

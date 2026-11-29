@@ -141,7 +141,10 @@ def main() -> None:
         pack_id = m_pid.group(1)
         created_packs.append(pack_id)
         case_md = (ROOT / "leaderboard" / "blind" / pack_id / "case-01.md").read_text(encoding="utf-8")
+        judge_readme = (ROOT / "leaderboard" / "blind" / pack_id / "JUDGE_README.md").read_text(encoding="utf-8")
         assert "客观覆盖率硬锚点表" in case_md, "Missing Objective Coverage Fact Table in blind case card!"
+        assert "一评委一案仅可提交一次" in judge_readme, "JUDGE_README.md must document one-review-per-case rule!"
+        assert "--allow-overwrite" not in judge_readme, "JUDGE_README.md must not expose maintainer overwrite flag!"
         assert not score_json.exists(), "judge_pack.py must not write 评分.json prematurely!"
 
         print("\n=== [4/5] 校验三轮渐进门禁反馈与 1.00 / 0.85 / 0.70 轮次阶梯系数 ===")
