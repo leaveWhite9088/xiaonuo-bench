@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """中心化、追加式评审日志的读写与聚合工具。
 
-支持评委随时重评：所有打分记录仅以追加方式写入 JSONL，
+默认一案一评防重：同一评委对同一案例默认仅允许提交一次，重复提交直接拒绝；
+仅当确需纠错并显式传入允许覆盖及更正原因时，才允许以追加方式写入更正记录，
 聚合与出榜时按 (pack_id, case_id, judge_id) 自动保留最新一条实时生效。
 """
 from pathlib import Path
@@ -152,8 +153,42 @@ def aggregate_reviews(reviews, mode="mean"):
     return out
 
 
-def append_review(log_path, record, reject_duplicate=True, return_prior_count=False):
-    """追加一条评审记录。默认返回最终写入的记录；return_prior_count=True 时返回 (rec, prior_count)。"""
+def missing_cases_for_judge(log_path, pack_id: str, case_ids: list[str], judge_id: str) -> dict:
+    """只读查询指定评委在某盲评包下的提交覆盖情况（绝不返回任何分数或其他评委信息）。"""
+    jid = (judge_id or "").strip()
+    pid = (pack_id or "").strip()
+    if not jid or not pid:
+        raise ReviewLogError("pack_id 与 judge_id 不能为空")
+    existing = read_reviews(log_path)
+    submitted_set = {
+        rec["case_id"]
+        for rec in existing
+        if rec.get("pack_id") == pid and rec.get("judge_id") == jid
+    }
+    submitted = [cid for cid in case_ids if cid in submitted_set]
+    missing = [cid for cid in case_ids if cid not in submitted_set]
+    return {
+        "pack_id": pid,
+        "judge_id": jid,
+        "total_cases": len(case_ids),
+        "submitted_cases": submitted,
+        "missing_cases": missing,
+    }
+
+
+def append_review(
+    log_path,
+    record,
+    reject_duplicate=True,
+    return_prior_count=False,
+    override_reason=None,
+):
+    """追加一条评审记录。
+
+    默认 reject_duplicate=True：同一评委重复提交同一案例直接抛出 DuplicateReviewError。
+    仅当显式 reject_duplicate=False（纠错更正）且存在历史记录时，要求提供非空 override_reason，
+    并在新记录中留存 override_reason 与 supersedes_review_id 以供审计。
+    """
     path = Path(log_path or DEFAULT_LOG)
     rec = dict(record)
     rec.setdefault("schema_version", SCHEMA_VERSION)
@@ -167,11 +202,23 @@ def append_review(log_path, record, reject_duplicate=True, return_prior_count=Fa
     with _file_lock(path):
         existing = read_reviews(path)
         key = (rec["pack_id"], rec["case_id"], rec["judge_id"])
-        prior_count = sum(1 for x in existing if (x["pack_id"], x["case_id"], x["judge_id"]) == key)
-        if reject_duplicate and prior_count > 0:
-            raise DuplicateReviewError(
-                f"该评委已提交过 pack={rec['pack_id']} case={rec['case_id']}；"
-                "如需重评请去掉 --reject-duplicate。")
+        priors = [x for x in existing if (x["pack_id"], x["case_id"], x["judge_id"]) == key]
+        prior_count = len(priors)
+        if prior_count > 0:
+            if reject_duplicate:
+                raise DuplicateReviewError(
+                    f"该评委已提交过 pack={rec['pack_id']} case={rec['case_id']}；"
+                    "正常流程默认拒绝重复提交，如确需纠错更正请显式传入 --allow-override --override-reason \"<原因>\"。"
+                )
+            reason = (override_reason if override_reason is not None else rec.get("override_reason") or "").strip()
+            if not reason:
+                raise ReviewLogError(
+                    f"更正已有评审记录（pack={rec['pack_id']} case={rec['case_id']}）必须提供非空 --override-reason。"
+                )
+            latest_priors, _ = dedupe_latest(priors)
+            rec["override_reason"] = reason
+            if latest_priors:
+                rec["supersedes_review_id"] = latest_priors[0].get("review_id")
         with path.open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
             f.flush()

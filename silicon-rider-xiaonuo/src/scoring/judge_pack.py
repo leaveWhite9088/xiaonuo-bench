@@ -101,7 +101,7 @@ README = """
 - 访问仓库、runs/、leaderboard/ 其他目录；
 - 猜测模型名或查看 A/B/C。
 
-每位评委独立提交；提交人数不固定，支持随时重评（以最新提交为准）。
+每位评委独立提交；提交人数不固定。同一评委对同一 case 默认仅接受一次提交，重复提交将被系统拒绝。
 """
 (pack_dir / "README.md").write_text(README, encoding="utf-8")
 RUBRIC = """# D 层评分锚点
@@ -162,7 +162,7 @@ python src/scoring/judge_submit.py \\
   --evidence "[E01] [F02]" \\
   --note "<最强反证/备注>"
 
-把 case-01 换成要提交的 case。如需重评或修改打分，使用相同 --judge-id 重新运行即可（追加留档，汇总实时取最新一条）。
+把 case-01 换成要提交的 case。同一评委对同一 case 默认仅接受一次提交，重复提交会被拒绝；若需确认还缺哪些 case 未提交，可运行 `--check-missing`（不返回任何分数）。
 """
 (pack_dir / "SUBMIT.md").write_text(SUBMIT, encoding="utf-8")
 

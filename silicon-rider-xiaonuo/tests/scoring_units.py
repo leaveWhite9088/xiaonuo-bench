@@ -161,10 +161,37 @@ class ReviewLogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             log = Path(td) / "reviews.jsonl"
             rec = self.rec("a", 8, 7, 6, "2026-01-01T00:00:01+08:00")
-            review_log.append_review(log, rec, reject_duplicate=True)
+            first = review_log.append_review(log, rec)
             self.assertEqual(len(review_log.read_reviews(log)), 1)
+            # 默认 reject_duplicate=True，直接拒绝重复提交
             with self.assertRaises(review_log.DuplicateReviewError):
-                review_log.append_review(log, rec, reject_duplicate=True)
+                review_log.append_review(log, rec)
+            # 显式覆盖但缺少 override_reason 仍被拒绝
+            with self.assertRaises(review_log.ReviewLogError):
+                review_log.append_review(log, rec, reject_duplicate=False)
+            # 提供 override_reason 后允许追加更正并追溯 supersedes_review_id
+            rec2 = self.rec("a", 9, 8, 7, "2026-01-01T00:00:05+08:00")
+            rec2["review_id"] = "rev-override-1"
+            saved2, prior = review_log.append_review(
+                log, rec2, reject_duplicate=False, return_prior_count=True, override_reason="更正漏判死单"
+            )
+            self.assertEqual(prior, 1)
+            self.assertEqual(saved2["override_reason"], "更正漏判死单")
+            self.assertEqual(saved2["supersedes_review_id"], first["review_id"])
+
+    def test_missing_cases_for_judge_is_blind(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "reviews.jsonl"
+            r1 = self.rec("j1", 8, 7, 6, "2026-01-01T00:00:01+08:00")
+            r2 = self.rec("j2", 10, 9, 8, "2026-01-01T00:00:02+08:00")
+            r2["case_id"] = "case-02"
+            review_log.append_review(log, r1)
+            review_log.append_review(log, r2)
+            st = review_log.missing_cases_for_judge(log, "pack-x", ["case-01", "case-02", "case-03"], "j1")
+            self.assertEqual(st["submitted_cases"], ["case-01"])
+            self.assertEqual(st["missing_cases"], ["case-02", "case-03"])
+            self.assertNotIn("j2", str(st))
+            self.assertNotIn("D1", str(st))
 
 
 class FeeAndSpeedMetricTests(unittest.TestCase):
@@ -314,21 +341,41 @@ class ObjectiveCacheAndFinalizePipelineTests(unittest.TestCase):
             rev_log = lb_dir / "reviews.jsonl"
             scores_md = lb_dir / "scores.md"
 
-            def submit(pdir, cid, jid, d1, d2, d3):
-                r = subprocess.run([
+            def submit(pdir, cid, jid, d1, d2, d3, extra=None, expect_rc=0):
+                cmd = [
                     sys.executable, str(ROOT / "src" / "scoring" / "judge_submit.py"),
                     "--pack-dir", str(pdir), "--case-id", cid,
                     "--judge-id", jid, "--judge-model", "JudgeModel",
                     "--D1", str(d1), "--D2", str(d2), "--D3", str(d3),
                     "--evidence", "[E01] [F01]", "--note", "反证说明",
                     "--review-log", str(rev_log),
-                ], capture_output=True, text=True, encoding="utf-8")
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                ]
+                if extra:
+                    cmd.extend(extra)
+                r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(r.returncode, expect_rc, r.stdout + r.stderr)
+                return r
 
             submit(pack_dir, "case-01", "j1", 6, 5, 5)       # D=16
+            # 缺案只读检查：只交了 case-01 时，应报告缺 case-02 且绝不泄露分数
+            chk = subprocess.run([
+                sys.executable, str(ROOT / "src" / "scoring" / "judge_submit.py"),
+                "--pack-dir", str(pack_dir), "--judge-id", "j1",
+                "--check-missing", "--review-log", str(rev_log),
+            ], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            chk_obj = json.loads(chk.stdout)
+            self.assertEqual(chk_obj["submitted_cases"], ["case-01"])
+            self.assertEqual(chk_obj["missing_cases"], ["case-02"])
+            self.assertNotIn("16", chk.stdout)
+
             submit(pack_dir, "case-02", "j1", 6, 5, 5)       # D=16
             submit(pack_beta_dir, "case-01", "j1", 9, 8, 8)  # D=25
             submit(pack_beta_dir, "case-02", "j1", 9, 8, 8)  # D=25
+
+            # 默认禁止同评委重复提交（返回码 2）；仅带 --allow-override 但无原因亦拒绝（返回码 1）
+            submit(pack_dir, "case-01", "j1", 11, 10, 9, expect_rc=2)
+            submit(pack_dir, "case-01", "j1", 11, 10, 9, extra=["--allow-override"], expect_rc=1)
 
             old_sr_seeds = os.environ.get("SR_SEEDS")
             os.environ["SR_SEEDS"] = str(seeds_file)
@@ -357,9 +404,11 @@ class ObjectiveCacheAndFinalizePipelineTests(unittest.TestCase):
                 self.assertIn("| 1 | beta |", md_text)
                 self.assertIn("| 2 | alpha |", md_text)
 
-                # 4) 评委 j1 随时重评修改 alpha 的盲评分数（无需等待客观探针重跑，实时翻转排名）
-                submit(pack_dir, "case-01", "j1", 11, 10, 9)  # D=30（覆盖此前 16）
-                submit(pack_dir, "case-02", "j1", 11, 10, 9)  # D=30
+                # 4) 人工显式纠错更正 alpha 的盲评分数（需带 --allow-override --override-reason，无需等待客观探针重跑，实时翻转排名）
+                submit(pack_dir, "case-01", "j1", 11, 10, 9,
+                       extra=["--allow-override", "--override-reason", "核验后更正锚点误判"])
+                submit(pack_dir, "case-02", "j1", 11, 10, 9,
+                       extra=["--allow-override", "--override-reason", "核验后更正锚点误判"])
                 rc = finalize.main(common_args)
                 self.assertEqual(rc, 0)
                 va2 = json.loads((vd_dir / "alpha.json").read_text(encoding="utf-8"))
