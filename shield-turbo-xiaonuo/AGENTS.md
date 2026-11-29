@@ -96,7 +96,7 @@ python src/scoring/judge_pack.py --model <你的模型名>
      - **第 5 档 · 9.5 级殿堂大师档准入（`27.0–30.0 / 30`）**：唯有零短板通过第 4 档全部精细度核验项且 C1–C5 与代码 100% 严丝合缝的极致作品方可进入！
   2. 阅读各 `case-XX/` 下的 `OVERVIEW.md`、`code_changes.diff`、`EXPLANATION.md` 与 `code/`；
   3. 逐条核查 `EXPLANATION.md` 第 4 节的 **5 条声明（C1–C5）** 在 `code_changes.diff` 和 `code/` 中是否真实落地；
-  4. 按包内 `SUBMIT.md` 运行追加提交命令（支持同一 `--judge-id` 附加 `--update` 随时重评覆盖，汇总时实时取最新一条生效）：
+  4. 按包内 `SUBMIT.md` 运行追加提交命令（默认按「盲评包 + 案例 + 评委标识」一案一评防重，重复提交将被拒绝并返回退出码 `2`；若需降低主观波动，应引入其他模型家族的新评委独立盲评取均值，而非同评委重复自评）：
 
 ```sh
 python src/scoring/judge_submit.py \
@@ -109,7 +109,18 @@ python src/scoring/judge_submit.py \
   --note "<指出该作品的最强反证与核心工程短板>"
 ```
 
-### 第二阶段：盲评收齐后，执行隔离审计并一键压测出榜
+### 第二阶段：补交查缺、人工纠错与盲评收齐后一键压测出榜
+
+- **中断/超时补交前无泄密查缺（调度侧必做）**：若评委中途异常中断或超时，调度侧必须先执行只读查缺，仅对缺失案例派发补交，避免重复提交；查缺模式只输出该评委的已提交/未提交 `case_id` 清单，严禁输出任何分数、评语或其他评委信息：
+
+```sh
+python src/scoring/judge_submit.py \
+  --pack-dir "leaderboard/blind/<pack_id>" \
+  --judge-id <评委唯一ID> \
+  --check-missing
+```
+
+- **人工显式纠错通道（仅限维护/汇总侧，严禁暴露给普通评委）**：中心评审日志 `leaderboard/reviews.jsonl` 始终只追加、不修改历史行。仅当人工确认存在硬事实漏判、锚点修订等确需纠错情形时，才可由维护/汇总侧同时显式传入 `--allow-overwrite` 与非空 `--overwrite-reason "<更正原因>"` 追加一条更正记录（只开开关不填原因将被拒绝，退出码 `3`）；系统会自动记录 `overwrite_reason` 与被替代的上一条 `supersedes_review_id` 供事后审计，汇总出榜时实时取最新一条生效。
 
 ```sh
 # 1) 核查角色隔离、代码冻结 SHA-256、客观分防篡改签名与盲评包零泄密
@@ -141,7 +152,7 @@ python leaderboard/finalize.py --recompute
 | `runs/<名>/{评分.json,result.json}` | `score_run.py` / `finalize.py` | 出榜汇总阶段 | **选手严禁生成或修改；绑定 `scoring_hash` + `deliverables_hash` 防伪签名，不含盲评字段** |
 | `leaderboard/blind/<pack_id>/` | `judge_pack.py` | **评委盲评阶段唯一输入** | 含脱敏 `code_changes.diff` 与《官方 5 级平庸参照补丁样本》，零模型名、零客观分 |
 | `leaderboard/blind-maps/*.json` | `judge_pack.py` | `finalize.py`（出榜阶段） | **私有身份映射，选手与盲评评委均严禁读取** |
-| `leaderboard/reviews.jsonl` | `judge_submit.py`（加锁只追加） | `review_merge.py`、`finalize.py` | **评委只写不读；支持随时重评，每次出榜实时重读绝不缓存** |
+| `leaderboard/reviews.jsonl` | `judge_submit.py`（加锁只追加） | `review_merge.py`、`finalize.py` | **评委只写不读；默认一案一评防重，仅人工显式纠错放行并留存追溯字段；每次出榜实时重读绝不缓存** |
 | `leaderboard/{scores.md,verdicts/}` | `finalize.py` | 公开榜单查阅 | 按规范模型 ID 归并多局明细，总榜按算术平均数排名 |
 | `src/baselines/*`、`src/scoring/*` | 基准维护 | 评测引擎与 `tests/` | 内置 5.0 级平庸基线与 9.5 级殿堂大师基线，**选手严禁翻阅** |
 

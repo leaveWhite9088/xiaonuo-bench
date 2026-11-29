@@ -43,10 +43,13 @@ python tools/start_run.py --model Demo
 python runs/Demo/workspace/smoke_check.py
 python src/scoring/judge_pack.py --model Demo
 
-# 3) [评委域] 仅阅读 leaderboard/blind/<pack_id>/，对照 5 级参照样本与五档封顶规则提交 D 分
+# 3) [评委域] 仅阅读 leaderboard/blind/<pack_id>/，对照 5 级参照样本与五档封顶规则提交 D 分（默认一案一评防重）
 python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --case-id case-01 \
   --judge-id judge-1 --judge-model gpt-5 \
   --D1 9.4 --D2 8.8 --D3 7.2 --evidence "[C1-C5 核验与 8.5/9.5 级分水岭核查] ..." --note "最强反证：..."
+
+# 3b) [调度补交查缺] 若评委异常中断，先无泄密查缺再仅派发缺失案例（零分数、零他评泄露）
+python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --judge-id judge-1 --check-missing
 
 # 4) [汇总出榜] 执行隔离与计时审计，复用防篡改客观分缓存（或现场拉起高压压测与红队轰炸）+ 实时合并盲评出榜
 python tools/isolation_audit.py --strict
