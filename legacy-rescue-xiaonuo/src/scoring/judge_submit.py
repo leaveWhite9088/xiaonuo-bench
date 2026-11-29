@@ -65,7 +65,13 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_ERROR
 
     if a.list_missing:
-        progress = review_log.inspect_judge_pack_progress(a.review_log, pack_id, case_ids, judge_id)
+        progress = review_log.inspect_judge_pack_progress(
+            a.review_log,
+            pack_id,
+            case_ids,
+            judge_id,
+            judge_model=str(a.judge_model or "").strip(),
+        )
         if a.json:
             print(json.dumps(progress, ensure_ascii=False, indent=2))
         else:

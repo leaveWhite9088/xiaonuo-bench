@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""实时聚合中心评审日志中的 D 层盲评分（同一评委同一案例按最新一条生效，不缓存盲评结果）。"""
+"""实时聚合中心评审日志中的 D 层盲评分（按归一化评委身份去重，同一评委按最新一条生效，不缓存盲评结果）。"""
 import argparse
 import json
 from pathlib import Path
@@ -15,19 +15,33 @@ import review_log  # noqa: E402
 
 def merge_reviews(log_path: str | Path = review_log.DEFAULT_LOG, aggregate: str = "mean") -> dict:
     rows = review_log.read_reviews(log_path)
-    # 同一 (pack_id, case_id, judge_id) 按追加顺序保留最新一条有效记录；
-    # 中心日志保持只追加、不覆写历史行，此处实时归并计算各独立评委的有效分。
-    latest_by_judge: dict[tuple[str, str], dict[str, dict]] = {}
+    # 同一 (pack_id, case_id) 内，按评委归一化身份（含 judge_id 与非人工 judge_model）实时归并，
+    # 命中任一指纹即视为同一评委并仅保留追加顺序中最新一条有效记录。
+    grouped_buckets: dict[tuple[str, str], list[dict]] = {}
     for r in rows:
         pack_id = str(r["pack_id"]).strip()
         case_id = str(r["case_id"]).strip()
-        judge_id = str(r["judge_id"]).strip()
-        latest_by_judge.setdefault((pack_id, case_id), {})[judge_id] = r
+        judge_id = str(r.get("judge_id", "")).strip()
+        judge_model = str(r.get("judge_model", "")).strip()
+        id_keys = review_log.judge_identity_keys(judge_id, judge_model)
+        if not id_keys:
+            id_keys = {judge_id.lower()}
+
+        buckets = grouped_buckets.setdefault((pack_id, case_id), [])
+        matched = [b for b in buckets if b["keys"] & id_keys]
+        if matched:
+            merged_keys = set(id_keys)
+            for b in matched:
+                merged_keys |= b["keys"]
+                buckets.remove(b)
+            buckets.append({"keys": merged_keys, "latest": r})
+        else:
+            buckets.append({"keys": set(id_keys), "latest": r})
 
     merged = {}
     agg_fn = statistics.mean if aggregate == "mean" else statistics.median
-    for (pack_id, case_id), judge_map in sorted(latest_by_judge.items()):
-        items = list(judge_map.values())
+    for (pack_id, case_id), buckets in sorted(grouped_buckets.items()):
+        items = [b["latest"] for b in buckets]
         d1 = round(agg_fn([float(x["D1"]) for x in items]), 3)
         d2 = round(agg_fn([float(x["D2"]) for x in items]), 3)
         d3 = round(agg_fn([float(x["D3"]) for x in items]), 3)
@@ -44,7 +58,7 @@ def merge_reviews(log_path: str | Path = review_log.DEFAULT_LOG, aggregate: str 
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="汇总中心评审日志（按同评委最新一条实时生效）")
+    ap = argparse.ArgumentParser(description="汇总中心评审日志（按归一化评委身份取最新一条实时生效）")
     ap.add_argument("--log", default=str(review_log.DEFAULT_LOG))
     ap.add_argument("--out", default=str(ROOT / "leaderboard" / "reviews.merged.json"))
     ap.add_argument("--aggregate", choices=("mean", "median"), default="mean")

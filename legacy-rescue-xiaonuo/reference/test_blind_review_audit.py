@@ -371,6 +371,174 @@ class TestBlindReviewAuditMechanism(unittest.TestCase):
                 checked += 1
         self.assertGreater(checked, 0, "预期至少校验 1 份已有 评分.json 缓存指纹")
 
+    def test_07_judge_identity_normalization_positives_and_negatives(self) -> None:
+        # 正例：大小写、角色前后缀、8 位日期戳、分隔符与数字位置变化必须全部归并为同一指纹
+        variants = [
+            "judge-gemini-4-argon",
+            "gemini-4-argon",
+            "gemini4-argon",
+            "geminiargon4",
+            "Gemini_4_Argon",
+            "gemini-4-argon-20261129",
+            "blind-reviewer-Gemini_4_Argon-2026-11-29",
+            "评委-gemini-4-argon",
+            "gemini-4-argon-评审",
+        ]
+        fps = {review_log.normalize_judge_identity(v) for v in variants}
+        self.assertEqual(len(fps), 1, f"同一评委的多种写法应归并为唯一指纹，实际得到: {fps}")
+        self.assertEqual(next(iter(fps)), "geminiargon|4")
+
+        # 反例：不同模型必须保持区分
+        self.assertNotEqual(
+            review_log.normalize_judge_identity("gemini-4-argon"),
+            review_log.normalize_judge_identity("gemini-4-carbon"),
+        )
+        self.assertNotEqual(
+            review_log.normalize_judge_identity("gemini-4-neon"),
+            review_log.normalize_judge_identity("gemini-4-hydrogen"),
+        )
+
+        # 反例：不同版本号（尤其是 5.3 vs 3.5 等颠倒数字）必须保持区分
+        self.assertNotEqual(
+            review_log.normalize_judge_identity("glm-5.3"),
+            review_log.normalize_judge_identity("glm-3.5"),
+        )
+        self.assertNotEqual(
+            review_log.normalize_judge_identity("gpt-5.3-mini"),
+            review_log.normalize_judge_identity("gpt-3.5-mini"),
+        )
+        self.assertNotEqual(
+            review_log.normalize_judge_identity("kimi-k3.1-pro"),
+            review_log.normalize_judge_identity("kimi-k1.3-pro"),
+        )
+        self.assertNotEqual(
+            review_log.normalize_judge_identity("gemini-4-argon"),
+            review_log.normalize_judge_identity("gemini-3-argon"),
+        )
+
+    def test_08_anti_alias_duplicate_guard_missing_query_and_merge_dedup(self) -> None:
+        # 1) 首次由 judge-gemini-4-argon 提交 case-01
+        p1 = self._run_submit(
+            "--case-id", "case-01",
+            "--judge-id", "judge-gemini-4-argon",
+            "--judge-model", "gemini-4-argon",
+            "--D1", "7.2", "--D2", "5.8", "--D3", "4.0",
+            "--evidence", "ORIG_ARGON_EVIDENCE",
+            "--note", "ORIG_ARGON_NOTE",
+        )
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+
+        # 2) 同一评委换写法提交必须全部被防重拦截（状态码 2）
+        for alias_id in ("gemini-4-argon", "gemini4-argon", "geminiargon4", "Gemini_4_Argon", "gemini-4-argon-20261129"):
+            dup = self._run_submit(
+                "--case-id", "case-01",
+                "--judge-id", alias_id,
+                "--judge-model", "gemini-4-argon",
+                "--D1", "7.5", "--D2", "6.0", "--D3", "4.0",
+                "--evidence", "dup",
+            )
+            self.assertEqual(dup.returncode, 2, f"换写法 {alias_id} 应被判重拒绝，实际 {dup.returncode}: {dup.stderr}")
+
+        # 3) 换完全不同的 judge_id 但使用同一非人工模型名（防换马甲重评）也必须被拒绝
+        dup_mask = self._run_submit(
+            "--case-id", "case-01",
+            "--judge-id", "brand-new-seat-99",
+            "--judge-model", "Gemini_4_Argon",
+            "--D1", "7.9", "--D2", "6.0", "--D3", "4.0",
+            "--evidence", "mask dup",
+        )
+        self.assertEqual(dup_mask.returncode, 2, f"换马甲重评应被拒绝，实际 {dup_mask.returncode}: {dup_mask.stderr}")
+
+        # 4) 不同模型与不同版本正常放行
+        for jid, jmod in (
+            ("judge-gemini-4-carbon", "gemini-4-carbon"),
+            ("judge-glm-5.3", "glm-5.3"),
+            ("judge-glm-3.5", "glm-3.5"),
+        ):
+            ok = self._run_submit(
+                "--case-id", "case-01",
+                "--judge-id", jid,
+                "--judge-model", jmod,
+                "--D1", "7.0", "--D2", "6.0", "--D3", "4.0",
+                "--evidence", "independent judge",
+            )
+            self.assertEqual(ok.returncode, 0, f"独立评委 {jid}/{jmod} 不应误拦: {ok.stderr}")
+
+        # 5) 人工评委：不同人共享 judge_model=human 不误杀；同一人换写法/日期戳被拦截
+        self.assertEqual(
+            self._run_submit(
+                "--case-id", "case-01",
+                "--judge-id", "alice",
+                "--judge-model", "human",
+                "--D1", "6.0", "--D2", "6.0", "--D3", "4.0",
+                "--evidence", "human-a",
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            self._run_submit(
+                "--case-id", "case-01",
+                "--judge-id", "bob",
+                "--judge-model", "human",
+                "--D1", "8.0", "--D2", "6.0", "--D3", "4.0",
+                "--evidence", "human-b",
+            ).returncode,
+            0,
+        )
+        dup_human = self._run_submit(
+            "--case-id", "case-01",
+            "--judge-id", "评委-Alice-20261129",
+            "--judge-model", "人工评审",
+            "--D1", "6.5", "--D2", "6.0", "--D3", "4.0",
+            "--evidence", "human-a-dup",
+        )
+        self.assertEqual(dup_human.returncode, 2, "同一人工评委加前后缀与日期戳应被判重")
+
+        # 6) 查缺模式：换写法与换 judge_id+同非人工模型名均准确识别已评 case-01，且零泄密
+        q_alias = self._run_submit("--judge-id", "geminiargon4", "--list-missing", "--json")
+        self.assertEqual(q_alias.returncode, 0, q_alias.stderr)
+        data_alias = json.loads(q_alias.stdout)
+        self.assertEqual(data_alias["submitted_cases"], ["case-01"])
+        self.assertEqual(data_alias["missing_cases"], ["case-02", "case-03"])
+        self.assertNotIn("ORIG_ARGON", q_alias.stdout)
+        self.assertNotIn("7.2", q_alias.stdout)
+
+        q_mask = self._run_submit(
+            "--judge-id", "brand-new-seat-99",
+            "--judge-model", "Gemini_4_Argon",
+            "--list-missing",
+            "--json",
+        )
+        self.assertEqual(q_mask.returncode, 0, q_mask.stderr)
+        data_mask = json.loads(q_mask.stdout)
+        self.assertEqual(data_mask["submitted_cases"], ["case-01"])
+        self.assertEqual(data_mask["missing_cases"], ["case-02", "case-03"])
+        self.assertNotIn("judge-gemini-4-argon", q_mask.stdout)
+        self.assertNotIn("ORIG_ARGON", q_mask.stdout)
+
+        # 7) 汇总去重：同一评委以不同别名追加更正记录后，汇总时按最新一条生效且不虚增 judge_count
+        corr = self._run_submit(
+            "--case-id", "case-01",
+            "--judge-id", "gemini4-argon-20261129",
+            "--judge-model", "Gemini_4_Argon",
+            "--D1", "8.0", "--D2", "6.0", "--D3", "4.0",
+            "--evidence", "corrected argon",
+            "--allow-overwrite",
+            "--correction-reason", "复核硬锚点后更正",
+        )
+        self.assertEqual(corr.returncode, 0, corr.stderr)
+        # 确认 superseding 正确关联到原 judge-gemini-4-argon 记录
+        rows = review_log.read_reviews(self.log_path)
+        self.assertEqual(rows[-1]["supersedes"], rows[0]["review_id"])
+
+        merged = review_merge.merge_reviews(self.log_path, aggregate="mean")
+        c01 = merged["cases"][f"{self.pack_id}/case-01"]
+        # 独立评委共 6 位：argon(最新8.0), carbon(7.0), glm-5.3(7.0), glm-3.5(7.0), alice(6.0), bob(8.0)
+        self.assertEqual(c01["judge_count"], 6)
+        self.assertAlmostEqual(c01["D1"], round((8.0 + 7.0 + 7.0 + 7.0 + 6.0 + 8.0) / 6, 3), places=3)
+        self.assertAlmostEqual(c01["D2"], 6.0, places=3)
+        self.assertAlmostEqual(c01["D3"], 4.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
