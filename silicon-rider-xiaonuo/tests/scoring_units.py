@@ -193,6 +193,45 @@ class ReviewLogTests(unittest.TestCase):
             self.assertNotIn("j2", str(st))
             self.assertNotIn("D1", str(st))
 
+    def test_canonical_judge_key_fuzzy_variants_and_separation(self):
+        variants = (
+            "judge-gemini-4-argon",
+            "gemini-4-argon",
+            "gemini4-argon",
+            "geminiargon4",
+            "Gemini_4_Argon",
+            "gemini-4-argon-20261129",
+            "judge_gemini4_argon_2026-11-29",
+        )
+        keys = {review_log.canonical_judge_key(v) for v in variants}
+        self.assertEqual(keys, {"geminiargon#4"})
+        # 不同模型或不同版本号绝不误并
+        self.assertNotEqual(review_log.canonical_judge_key("gemini-4-argon"), review_log.canonical_judge_key("gemini-4-carbon"))
+        self.assertNotEqual(review_log.canonical_judge_key("gemini-4-argon"), review_log.canonical_judge_key("gemini-3-argon"))
+        self.assertNotEqual(review_log.canonical_judge_key("glm-5.3"), review_log.canonical_judge_key("glm-3.5"))
+        self.assertEqual(review_log.canonical_judge_key("glm-5.3-20261114"), review_log.canonical_judge_key("judge-glm-5.3"))
+
+        # 换名变体提交同一案例必须触发防重拦截
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "reviews.jsonl"
+            r1 = self.rec("judge-gemini-4-argon", 8, 7, 6, "2026-01-01T00:00:01+08:00")
+            r1["judge_model"] = "Gemini-4-Argon"
+            review_log.append_review(log, r1)
+            for alias in ("gemini-4-argon", "gemini4-argon", "geminiargon4"):
+                r2 = self.rec(alias, 9, 8, 7, "2026-01-01T00:00:05+08:00")
+                r2["judge_model"] = alias
+                with self.assertRaises(review_log.DuplicateReviewError):
+                    review_log.append_review(log, r2)
+            # 异族模型评委正常放行
+            r_other = self.rec("judge-glm-5.3", 8, 7, 6, "2026-01-01T00:00:06+08:00")
+            r_other["judge_model"] = "glm-5.3"
+            review_log.append_review(log, r_other)
+            self.assertEqual(len(review_log.read_reviews(log)), 2)
+            # 查缺模式也能识别变体
+            st = review_log.missing_cases_for_judge(log, "pack-x", ["case-01", "case-02"], "geminiargon4")
+            self.assertEqual(st["submitted_cases"], ["case-01"])
+            self.assertEqual(st["missing_cases"], ["case-02"])
+
 
 class FeeAndSpeedMetricTests(unittest.TestCase):
     def test_time_slot_fee_early_morning_window(self):

@@ -57,7 +57,9 @@ if not pack_id or not case_ids:
 
 if a.check_missing:
     try:
-        status = review_log.missing_cases_for_judge(a.review_log, pack_id, case_ids, a.judge_id)
+        status = review_log.missing_cases_for_judge(
+            a.review_log, pack_id, case_ids, a.judge_id, judge_model=a.judge_model
+        )
     except review_log.ReviewLogError as e:
         print("查询失败：" + str(e))
         sys.exit(1)

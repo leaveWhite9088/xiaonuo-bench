@@ -5,7 +5,7 @@
 评分平滑 + 行驶速度 ×2（**与 v1.4 及更早成绩不可混排**：B/C 计分、B 封顶、行驶速度、时限、锚值都变了；旧种子已被 v1.4 的 5 个模型用过，新批次需重新生成种子）。
 
 - **盲评提交默认防重与显式纠错机制（2026-11-29，计分公式与客观分指纹不变）**：
-  - **默认一案一评防重**：`judge_submit.py` 与 `review_log.append_review` 默认拒绝同一评委对同一 `(pack_id, case_id)` 的重复提交（返回退出码 2），`judge_pack.py` 生成的盲评包说明不再引导重复重评，避免调度超时补交或误重试产生冗余记录。
+  - **默认一案一评防重与宽容评委指纹归并**：`judge_submit.py` 与 `review_log.append_review` 默认拒绝同一评委对同一 `(pack_id, case_id)` 的重复提交（返回退出码 2），并新增宽容评委归一化指纹（忽略大小写、角色词前后缀、日期戳、分隔符与数字位置，如 `judge-gemini-4-argon` / `gemini4-argon` / `geminiargon4` 自动归并为同一评委，同时防换名重评）；`judge_pack.py` 生成的盲评包说明不再引导重复重评。
   - **显式纠错审计留档**：保留纠错通道但收紧门禁，需显式传入 `--allow-override --override-reason "<原因>"` 才允许追加更正记录，并自动写入 `override_reason` 与 `supersedes_review_id` 供追溯；`finalize.py` 仍实时读取最新一条生效。
   - **无泄密缺案查询**：`judge_submit.py` 新增 `--check-missing` 模式，只返回指定评委在目标盲评包下已交与缺失的案例编号，绝不泄露分数或他人评审记录，支持调度侧幂等补交。同步补充 `tests/scoring_units.py` 单元测试并通过冒烟测试。
 

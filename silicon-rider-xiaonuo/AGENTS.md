@@ -232,7 +232,7 @@ python src/scoring/finalize.py --model <名> \
 ### 4.1 中心化追加评审、默认防重与显式纠错
 
 - 所有评分只通过 `judge_submit.py` 追加到 `leaderboard/reviews.jsonl`，不得手改历史行。
-- **默认一案一评防重（禁止无意重复提交）**：同一评委（`--judge-id`）对同一 `(pack_id, case_id)` 默认仅接受一次提交，重复提交会被 `judge_submit.py` 直接拒绝（退出码 2），从源头防止超时补交或重复派发造成的冗余记录。
+- **默认一案一评防重（宽容评委归一化）**：同一评委对同一 `(pack_id, case_id)` 默认仅接受一次提交，重复提交会被 `judge_submit.py` 直接拒绝（退出码 2）。评委标识自动按宽容指纹归并（忽略大小写、分隔符、日期戳、角色前后缀与数字位置，例如 `judge-gemini-4-argon`、`gemini-4-argon`、`gemini4-argon`、`geminiargon4` 均识别为同一评委，并同时校验非人工评委模型以防换名重评）。
 - **仅人工显式纠错时放行更正**：确需更正误判或锚点调整时，须由汇总/运维侧显式传入 `--allow-override --override-reason "<原因>"` 追加更正记录（审计日志同时记录 `override_reason` 与 `supersedes_review_id`）；盲评结果绝不缓存，每次运行 `finalize.py` 均实时重新读取日志并按 `(pack_id, case_id, judge_id)` 采用最新一条合成总分，无需等待客观探针重跑。
 - **无泄密缺案查询**：调度侧若遇到评委异常中断，补派前可运行 `python src/scoring/judge_submit.py --pack-dir <包目录> --judge-id <评委ID> --check-missing` 只读获取该评委缺失的 case 编号（绝不输出任何分数或其他评委信息），仅补评缺失案例。
 - `judge_submit.py` 只校验并追加，不显示其他评委的评分；盲评包 README/RUBRIC/SUBMIT 都明确要求评委不要查看中心日志。
