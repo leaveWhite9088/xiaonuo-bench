@@ -7,6 +7,7 @@ from pathlib import Path
 import datetime
 import json
 import os
+import re
 import statistics
 import time
 import uuid
@@ -42,6 +43,83 @@ class ReviewLogError(Exception):
 
 class DuplicateReviewError(ReviewLogError):
     """同一评委对同一匿名包 case 重复提交异常。"""
+
+
+_DATE_STAMP_RE = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)"
+)
+_ROLE_TOKEN_EDGE_PREFIX_RE = re.compile(
+    r"^[\s\-_./:]*(?:judge|reviewer|blind|评委|评审)(?:[\s\-_./:]+|(?=[a-z0-9\u4e00-\u9fff]))"
+)
+_ROLE_TOKEN_EDGE_SUFFIX_RE = re.compile(
+    r"(?:[\s\-_./:]+|(?<=[a-z0-9\u4e00-\u9fff]))(?:judge|reviewer|blind|评委|评审)[\s\-_./:]*$"
+)
+_ROLE_TOKEN_BOUNDARY_RE = re.compile(
+    r"(?:^|[\s\-_./:])(?:judge|reviewer|blind|评委|评审)(?=$|[\s\-_./:])"
+)
+_VERSION_OR_NUM_RE = re.compile(r"\d+(?:\.\d+)*")
+_HUMAN_MODEL_MARKERS = {"human", "manual", "person", "人工", "人类", "专家"}
+
+
+def normalize_judge_key(raw: str | None) -> str:
+    """将评委标识或模型名归一化为抗换名、抗格式变体的稳定指纹。
+
+    规则：
+    1. 转小写并剥离 8 位日期戳（YYYYMMDD）；
+    2. 剥离常见角色前后缀/独立词（judge、reviewer、blind、评委、评审）；
+    3. 提取完整版本号/数字段（如 5.3、3.5、4）并排序，保留版本区分度；
+    4. 去掉分隔符与数字后提取字母骨架，与排序后的数字段组合为指纹。
+    """
+    text = (raw or "").strip().lower()
+    if not text:
+        return ""
+    cleaned = _DATE_STAMP_RE.sub(" ", text)
+    # 剥离独立角色词及循环剥离前后缀角色词（避免把整个纯角色名清空）
+    for _ in range(4):
+        nxt = _ROLE_TOKEN_BOUNDARY_RE.sub(" ", cleaned)
+        nxt = _ROLE_TOKEN_EDGE_PREFIX_RE.sub("", nxt)
+        nxt = _ROLE_TOKEN_EDGE_SUFFIX_RE.sub("", nxt)
+        nxt = nxt.strip(" -_./:")
+        if not nxt or nxt == cleaned:
+            break
+        cleaned = nxt
+    target = cleaned or text
+    nums = sorted(_VERSION_OR_NUM_RE.findall(target))
+    without_nums = _VERSION_OR_NUM_RE.sub("", target)
+    alpha = "".join(ch for ch in without_nums if ch.isalpha())
+    if alpha and nums:
+        return f"{alpha}|{','.join(nums)}"
+    if alpha:
+        return alpha
+    if nums:
+        return f"#{','.join(nums)}"
+    return re.sub(r"[\s\-_./:]+", "", text)
+
+
+def is_human_judge_model(judge_model: str | None) -> bool:
+    """判断评委模型标识是否属于人工评委（人工评委仅按评委标识去重，不按模型名合并）。"""
+    text = (judge_model or "").strip().lower()
+    if not text:
+        return False
+    tokens = [t for t in re.split(r"[\s\-_./:()（）]+", text) if t]
+    if any(t in _HUMAN_MODEL_MARKERS for t in tokens):
+        return True
+    norm = normalize_judge_key(text)
+    alpha = norm.split("|", 1)[0]
+    return alpha in _HUMAN_MODEL_MARKERS
+
+
+def judge_identity_keys(judge_id: str | None, judge_model: str | None = None) -> set[str]:
+    """返回评委防重/查缺/去重比对用的身份指纹集合（含归一化评委标识及非人工归一化模型名）。"""
+    keys: set[str] = set()
+    id_key = normalize_judge_key(judge_id)
+    if id_key:
+        keys.add(id_key)
+    if judge_model and not is_human_judge_model(judge_model):
+        model_key = normalize_judge_key(judge_model)
+        if model_key:
+            keys.add(model_key)
+    return keys
 
 
 @contextmanager
@@ -113,14 +191,31 @@ def read_reviews(log_path: str | Path | None = None) -> list[dict]:
 
 
 def dedupe_latest(reviews: list[dict]) -> tuple[list[dict], int]:
-    """同一 (pack_id, case_id, judge_id) 仅保留最新提交的一条。"""
-    by_key: dict[tuple[str, str, str], dict] = {}
+    """同一 (pack_id, case_id) 下按宽容评委身份指纹（归一化评委标识 / 非人工归一化模型名）仅保留最新提交的一条。"""
+    clusters: list[dict] = []
     for rec in reviews:
-        key = (rec["pack_id"], rec["case_id"], rec["judge_id"])
-        prev = by_key.get(key)
-        if prev is None or str(rec.get("created_at", "")) >= str(prev.get("created_at", "")):
-            by_key[key] = rec
-    return list(by_key.values()), len(reviews) - len(by_key)
+        pc = (rec["pack_id"], rec["case_id"])
+        rec_keys = judge_identity_keys(rec.get("judge_id"), rec.get("judge_model"))
+        matched_indices = [
+            idx
+            for idx, cl in enumerate(clusters)
+            if cl["pc"] == pc and bool(cl["keys"] & rec_keys)
+        ]
+        if not matched_indices:
+            clusters.append({"pc": pc, "keys": set(rec_keys), "latest": rec})
+            continue
+        primary = clusters[matched_indices[0]]
+        primary["keys"].update(rec_keys)
+        if str(rec.get("created_at", "")) >= str(primary["latest"].get("created_at", "")):
+            primary["latest"] = rec
+        # 若跨别名桥接了多个旧簇，合并到主簇并保留最新记录
+        for extra_idx in reversed(matched_indices[1:]):
+            extra = clusters.pop(extra_idx)
+            primary["keys"].update(extra["keys"])
+            if str(extra["latest"].get("created_at", "")) > str(primary["latest"].get("created_at", "")):
+                primary["latest"] = extra["latest"]
+    kept = [cl["latest"] for cl in clusters]
+    return kept, len(reviews) - len(kept)
 
 
 def aggregate_reviews(reviews: list[dict], mode: str = "mean") -> list[dict]:
@@ -177,21 +272,25 @@ def query_judge_progress(
     pack_id: str,
     case_ids: list[str],
     judge_id: str,
+    judge_model: str | None = None,
 ) -> dict:
     """只读无泄密查缺：仅返回指定评委在目标盲评包中已提交与缺失的 case 编号清单。
 
+    同步比对归一化后的评委标识与非人工评委的归一化模型名，命中任一即视为同一评委；
     严禁返回任何分数、评语、证据或其他评委的存在与结果。
     """
     pid = (pack_id or "").strip()
     jid = (judge_id or "").strip()
     if not pid or not jid:
         raise ReviewLogError("查缺模式必须提供非空 pack_id 与 judge_id")
+    target_keys = judge_identity_keys(jid, judge_model)
     ordered_cases = [str(c).strip() for c in case_ids if str(c).strip()]
     existing = read_reviews(log_path)
     submitted_set = {
         rec["case_id"]
         for rec in existing
-        if rec.get("pack_id") == pid and rec.get("judge_id") == jid
+        if rec.get("pack_id") == pid
+        and bool(target_keys & judge_identity_keys(rec.get("judge_id"), rec.get("judge_model")))
     }
     submitted = [cid for cid in ordered_cases if cid in submitted_set]
     missing = [cid for cid in ordered_cases if cid not in submitted_set]
@@ -204,10 +303,18 @@ def query_judge_progress(
     }
 
 
-def _find_latest_match(existing: list[dict], key: tuple[str, str, str]) -> dict | None:
+def _find_latest_match(
+    existing: list[dict],
+    pack_id: str,
+    case_id: str,
+    target_keys: set[str],
+) -> dict | None:
     latest = None
     for item in existing:
-        if (item["pack_id"], item["case_id"], item["judge_id"]) != key:
+        if item["pack_id"] != pack_id or item["case_id"] != case_id:
+            continue
+        item_keys = judge_identity_keys(item.get("judge_id"), item.get("judge_model"))
+        if not (target_keys & item_keys):
             continue
         if latest is None or str(item.get("created_at", "")) >= str(latest.get("created_at", "")):
             latest = item
@@ -244,15 +351,16 @@ def append_review(
     rec.pop("supersedes_review_id", None)
 
     validate_review(rec)
+    rec_keys = judge_identity_keys(rec.get("judge_id"), rec.get("judge_model"))
     with file_lock(path):
         existing = read_reviews(path)
-        key = (rec["pack_id"], rec["case_id"], rec["judge_id"])
-        prev = _find_latest_match(existing, key)
+        prev = _find_latest_match(existing, rec["pack_id"], rec["case_id"], rec_keys)
         if prev is not None:
             if not overwrite_enabled:
                 raise DuplicateReviewError(
-                    f"该评委（{rec['judge_id']}）已提交过 pack={rec['pack_id']} case={rec['case_id']}（原记录 {prev['review_id']}）；"
-                    "正常流程一评委一案仅可提交一次，请勿重复提交。"
+                    f"该评委（{rec['judge_id']} / {rec['judge_model']}）与既有评审（{prev['judge_id']} / {prev['judge_model']}，"
+                    f"原记录 {prev['review_id']}）归一化为同一评委，已提交过 pack={rec['pack_id']} case={rec['case_id']}；"
+                    "正常流程一评委一案仅可提交一次，请勿换名重复提交。"
                     "若需降低主观波动，请引入其他模型家族的新评委独立盲评取均值；"
                     "仅在人工确认需纠错时由维护侧显式开启允许覆盖开关并填写更正原因。"
                 )

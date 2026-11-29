@@ -98,7 +98,13 @@ def main() -> int:
     # -------------------- 只读无泄密缺案查询模式 --------------------
     if args.missing:
         try:
-            progress = review_log.query_judge_progress(args.review_log, pack_id, case_ids, judge_id)
+            progress = review_log.query_judge_progress(
+                args.review_log,
+                pack_id,
+                case_ids,
+                judge_id,
+                judge_model=args.judge_model.strip() if args.judge_model else None,
+            )
         except review_log.ReviewLogError as e:
             print("查缺失败：" + str(e))
             return 1

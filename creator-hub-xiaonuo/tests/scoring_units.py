@@ -401,6 +401,200 @@ class TestScoringAndInfra(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_judge_identity_normalization_and_anti_rename_dedupe(self):
+        # 1) 正例：各类角色前后缀、大小写、分隔符、数字位置与 8 位日期戳均归一化为同一评委指纹
+        argon_variants = [
+            "judge-gemini-4-argon",
+            "gemini-4-argon",
+            "gemini4-argon",
+            "geminiargon4",
+            "Gemini_4_Argon",
+            "gemini-4-argon-20261129",
+            "reviewer-gemini-4-argon",
+            "blind_judge_gemini-4-argon",
+            "评委-gemini-4-argon",
+            "gemini-4-argon-评审",
+        ]
+        norm_set = {review_log.normalize_judge_key(v) for v in argon_variants}
+        self.assertEqual(len(norm_set), 1, f"期望全部归一化为同一指纹，实际：{norm_set}")
+
+        # 2) 反例：不同模型与不同版本号必须严格区分
+        self.assertNotEqual(
+            review_log.normalize_judge_key("gemini-4-argon"),
+            review_log.normalize_judge_key("gemini-4-carbon"),
+        )
+        self.assertNotEqual(
+            review_log.normalize_judge_key("glm-5.3"),
+            review_log.normalize_judge_key("glm-3.5"),
+        )
+        self.assertNotEqual(
+            review_log.normalize_judge_key("deepseek-v4.1"),
+            review_log.normalize_judge_key("deepseek-v1.4"),
+        )
+
+        tmp = Path(tempfile.mkdtemp(prefix="ch_norm_judge_"))
+        try:
+            log_p = tmp / "reviews.jsonl"
+            # 首次提交：judge-slot-a + gemini-4-argon
+            r1 = review_log.append_review(
+                log_p,
+                {
+                    "judge_id": "judge-slot-a",
+                    "judge_model": "gemini-4-argon",
+                    "pack_id": "pack01",
+                    "case_id": "case-01",
+                    "D1": 8.0,
+                    "D2": 8.0,
+                    "D3": 8.0,
+                },
+            )
+            # 换名重评（不同 judge_id，但非人工模型名归一化命中）必须被拒绝
+            with self.assertRaises(review_log.DuplicateReviewError):
+                review_log.append_review(
+                    log_p,
+                    {
+                        "judge_id": "reviewer-slot-b",
+                        "judge_model": "Gemini_4_Argon-20261129",
+                        "pack_id": "pack01",
+                        "case_id": "case-01",
+                        "D1": 9.0,
+                        "D2": 9.0,
+                        "D3": 9.0,
+                    },
+                )
+            # 换壳写法（judge_id 命中归一化模型名）必须被拒绝
+            with self.assertRaises(review_log.DuplicateReviewError):
+                review_log.append_review(
+                    log_p,
+                    {
+                        "judge_id": "geminiargon4",
+                        "judge_model": "human",
+                        "pack_id": "pack01",
+                        "case_id": "case-01",
+                        "D1": 7.0,
+                        "D2": 7.0,
+                        "D3": 7.0,
+                    },
+                )
+            # 不同模型（carbon）与不同版本（glm-5.3 vs glm-3.5）允许正常提交
+            review_log.append_review(
+                log_p,
+                {
+                    "judge_id": "judge-gemini-4-carbon",
+                    "judge_model": "gemini-4-carbon",
+                    "pack_id": "pack01",
+                    "case_id": "case-01",
+                    "D1": 8.5,
+                    "D2": 8.5,
+                    "D3": 8.5,
+                },
+            )
+            review_log.append_review(
+                log_p,
+                {
+                    "judge_id": "glm-5.3",
+                    "judge_model": "glm-5.3",
+                    "pack_id": "pack01",
+                    "case_id": "case-01",
+                    "D1": 7.5,
+                    "D2": 7.5,
+                    "D3": 7.5,
+                },
+            )
+            review_log.append_review(
+                log_p,
+                {
+                    "judge_id": "glm-3.5",
+                    "judge_model": "glm-3.5",
+                    "pack_id": "pack01",
+                    "case_id": "case-01",
+                    "D1": 7.0,
+                    "D2": 7.0,
+                    "D3": 7.0,
+                },
+            )
+
+            # 人工评委仅按归一化评委标识防重，不按 human 模型名误合并
+            review_log.append_review(
+                log_p,
+                {
+                    "judge_id": "alice",
+                    "judge_model": "human",
+                    "pack_id": "pack01",
+                    "case_id": "case-01",
+                    "D1": 9.0,
+                    "D2": 8.5,
+                    "D3": 8.5,
+                },
+            )
+            review_log.append_review(
+                log_p,
+                {
+                    "judge_id": "bob",
+                    "judge_model": "human",
+                    "pack_id": "pack01",
+                    "case_id": "case-01",
+                    "D1": 8.2,
+                    "D2": 8.3,
+                    "D3": 8.4,
+                },
+            )
+            with self.assertRaises(review_log.DuplicateReviewError):
+                review_log.append_review(
+                    log_p,
+                    {
+                        "judge_id": "评委-Alice-20261129",
+                        "judge_model": "human",
+                        "pack_id": "pack01",
+                        "case_id": "case-01",
+                        "D1": 9.5,
+                        "D2": 9.5,
+                        "D3": 9.5,
+                    },
+                )
+
+            # 查缺模式同步比对归一化评委标识与非人工模型名
+            prog_by_id = review_log.query_judge_progress(log_p, "pack01", ["case-01", "case-02"], "geminiargon4")
+            self.assertEqual(prog_by_id["submitted_cases"], ["case-01"])
+            self.assertEqual(prog_by_id["missing_cases"], ["case-02"])
+
+            prog_by_model = review_log.query_judge_progress(
+                log_p, "pack01", ["case-01", "case-02"], "fresh-alias", judge_model="Gemini_4_Argon-20261129"
+            )
+            self.assertEqual(prog_by_model["submitted_cases"], ["case-01"])
+            self.assertEqual(prog_by_model["missing_cases"], ["case-02"])
+
+            prog_human_other = review_log.query_judge_progress(
+                log_p, "pack01", ["case-01", "case-02"], "charlie", judge_model="human"
+            )
+            self.assertEqual(prog_human_other["submitted_cases"], [])
+            self.assertEqual(prog_human_other["missing_cases"], ["case-01", "case-02"])
+
+            # 汇总去重：即使历史日志中同一模型换名出现多条，也自动归并保留最新一条不重复计分
+            r2 = review_log.append_review(
+                log_p,
+                {
+                    "judge_id": "reviewer-slot-b",
+                    "judge_model": "gemini4-argon",
+                    "pack_id": "pack01",
+                    "case_id": "case-01",
+                    "D1": 9.4,
+                    "D2": 9.2,
+                    "D3": 9.1,
+                },
+                allow_overwrite=True,
+                overwrite_reason="维护侧复核纠错",
+            )
+            self.assertEqual(r2["supersedes_review_id"], r1["review_id"])
+            used, dups = review_log.dedupe_latest(review_log.read_reviews(log_p))
+            self.assertEqual(dups, 1)
+            self.assertEqual(len(used), 6)
+            argon_kept = [x for x in used if "argon" in x["judge_model"].lower()]
+            self.assertEqual(len(argon_kept), 1)
+            self.assertEqual(argon_kept[0]["review_id"], r2["review_id"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

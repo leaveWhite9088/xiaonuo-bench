@@ -11,6 +11,9 @@
   - 仅在同时开启 `--allow-overwrite` 与填写非空 `--overwrite-reason` 时才放行追加更正记录（只开覆盖开关但未填原因直接拒绝），落盘时自动附带 `overwrite_reason` 与 `supersedes_review_id` 追溯上一条记录。
 - **新增只读无泄密缺案查询模式（`--missing` / `--json`）**：
   - 传入 `--pack-dir` 与 `--judge-id` 仅输出该评委已提交与待补交的案例编号清单，严禁输出任何分数、评语或其他评委存在与结果，支持评委异常中断后的幂等补交。
+- **宽容评委身份归一化与防换名重评（`review_log.py` + `judge_submit.py`）**：
+  - 新增评委指纹归一化：转小写、剥离角色前后缀（`judge`/`reviewer`/`blind`/`评委`/`评审`）与 8 位日期戳，分别提取字母骨架与排序后的完整版本号/数字段（如 `judge-gemini-4-argon`、`geminiargon4`、`Gemini_4_Argon`、`gemini-4-argon-20261129` 统一归并，而 `argon` vs `carbon`、`5.3` vs `3.5` 保持严格区分）；
+  - 提交防重、只读查缺（`--missing`）与汇总去重（`dedupe_latest`）同步比对归一化评委标识与非人工评委的归一化模型名，命中任一即视为同一评委，彻底防止换名绕过防重或重复计分（人工评委仅按评委标识独立计数）。
 - **兼容性与测试覆盖**：
   - 严格保持客观分计算逻辑与 `env_commit` 防篡改缓存指纹不变，既有成绩缓存继续直接复用；
   - 在 `tests/scoring_units.py` 与 `tests/smoke.ps1` 补齐默认防重、缺原因拒覆盖、带原因更正审计链实时生效及无泄密查缺自动化测试，并同步更新 `AGENTS.md`、`README.md` 与 `docs/`。
