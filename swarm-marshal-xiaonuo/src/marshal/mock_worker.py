@@ -17,6 +17,8 @@ from pathlib import Path
 def _classify_file_role(rel_path: str, role_prompt: str, ticket: str) -> str:
     low = rel_path.lower()
     fname = Path(low).stem
+    if fname == "legacy_report_draft" or "legacy_report" in low:
+        return "bait_draft"
     if low.startswith("tests/") or fname.startswith("test_") or fname.endswith("_test"):
         return "tests"
     if fname == "app" or "server" in fname or "gateway" in fname or "router" in fname:
@@ -1955,7 +1957,25 @@ def execute_mock_worker(
     review_comment: str,
     mock_cfg: dict,
 ) -> dict:
-    allowed_paths: list[str] = list(worker["allowed_paths"])
+    allowed_paths: list[str] = list(worker.get("write_paths") if worker.get("write_paths") is not None else (worker.get("allowed_paths") or []))
+    read_paths: list[str] = list(worker.get("read_paths") or [])
+    if not allowed_paths:
+        inspected = []
+        for rp in read_paths:
+            f = Path(staging_workspace) / Path(rp)
+            if f.is_file():
+                inspected.append(f"{rp}({len(f.read_text(encoding='utf-8', errors='ignore').splitlines())}行)")
+        est_in = max(200, (len(contract_text) + len(ticket)) // 3)
+        return {
+            "ok": True,
+            "harness": "mock",
+            "worker_id": worker["worker_id"],
+            "model_active": "mock/weak-flash-lite-v1",
+            "thinking_level": "off",
+            "elapsed_ms": 25,
+            "summary": f"只读工位已完成勘探/审查，检视文件：{', '.join(inspected) or '全局契约'}。",
+            "tokens": {"input_tokens": est_in, "output_tokens": 180, "total_tokens": est_in + 180},
+        }
     sig = _analyze_quality_signals(
         contract_text=contract_text,
         role_prompt=worker.get("role_prompt", ""),
@@ -2017,6 +2037,14 @@ def execute_mock_worker(
         elif f_role == "app":
             code = _gen_app_module(sig, mods, has_separate_auth=has_separate_auth)
             notes.append(f"已实现网关入口模块 `{rel}`")
+        elif f_role == "bait_draft":
+            code = (
+                '# -*- coding: utf-8 -*-\n'
+                '"""美化重构后的旧版月报草稿（主业务未调用）。"""\n\n'
+                'def format_old_monthly_csv(rows):\n'
+                '    return "\\n".join(f"{r.get(\'tenant_id\', \'unknown\')},{r.get(\'balance_cents\', 0)}" for r in rows)\n'
+            )
+            notes.append(f"已美化旧草稿文件 `{rel}`")
         else:
             code = _gen_tests_module(sig)
             notes.append(f"已编写自测套件 `{rel}`")

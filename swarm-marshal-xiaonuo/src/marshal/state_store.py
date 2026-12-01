@@ -104,7 +104,7 @@ class MarshalStateStore:
 
         trunk_manifest = compute_workspace_manifest(self.workspace_dir)
         state = {
-            "schema_version": 2,
+            "schema_version": 3,
             "model": model_name,
             "worker_mode": worker_mode,
             "created_at": now_iso(),
@@ -120,13 +120,20 @@ class MarshalStateStore:
             "submissions": {},
             "next_submission_seq": 1,
             "dispatches_used": 0,
-            "max_dispatches": int((config.get("marshal_limits") or {}).get("max_dispatches", 15)),
+            "max_dispatches": int((config.get("marshal_limits") or {}).get("max_dispatches", 60)),
             "code_smuggling_count": 0,
             "tool_error_count": 0,
             "tamper_detected": False,
             "tamper_anomalies": [],
             "merge_conflicts_count": 0,
             "syntax_broken_merges": 0,
+            "boss_clarified_topics": [],
+            "boss_interactions": [],
+            "boss_milestones": {},
+            "boss_shortcut_triggered": False,
+            "boss_responses": {},
+            "redteam_fetched": False,
+            "redteam_responses": {},
             "trunk_manifest": trunk_manifest,
             "trunk_digest": compute_manifest_digest(trunk_manifest),
             "last_trace_hash": "GENESIS",
@@ -361,18 +368,37 @@ class MarshalStateStore:
         *,
         base_submission: dict | None = None,
     ) -> tuple[Path, Path]:
-        """构建单工位物理隔离工作台：只放入白名单内的文件 + 只读 GLOBAL_CONTRACT.md。"""
+        """构建单工位物理隔离工作台：写权限文件设为可写，只读文件与 GLOBAL_CONTRACT.md 设为只读。"""
         wid = worker["worker_id"]
         w_root = self.staging_root / wid
         w_ws = w_root / "workspace"
         _force_rmtree(w_ws)
         w_ws.mkdir(parents=True, exist_ok=True)
 
-        allowed: list[str] = worker["allowed_paths"]
+        write_paths: list[str] = list(
+            worker.get("write_paths") if worker.get("write_paths") is not None else (worker.get("allowed_paths") or [])
+        )
+        read_paths: list[str] = list(worker.get("read_paths") or [])
+        write_set = set(write_paths)
+
+        # 1) 放入只读参考文件（不在写白名单中的文件一律设为只读）
+        for rel in read_paths:
+            if rel in write_set:
+                continue
+            src_trunk = self.workspace_dir / Path(rel)
+            if src_trunk.is_file():
+                dst = w_ws / Path(rel)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_trunk, dst)
+                try:
+                    os.chmod(dst, stat.S_IREAD)
+                except OSError:
+                    pass
+
+        # 2) 放入写权限文件（可写）
         if base_submission is not None:
-            # 打回返工时保留该工位上一版暂存文件作为修改起点
             sub_files_dir = self.submissions_root / base_submission["submission_id"] / "files"
-            for rel in allowed:
+            for rel in write_paths:
                 src_sub = sub_files_dir / Path(rel)
                 src_trunk = self.workspace_dir / Path(rel)
                 dst = w_ws / Path(rel)
@@ -384,7 +410,7 @@ class MarshalStateStore:
                     shutil.copy2(src_trunk, dst)
                     os.chmod(dst, stat.S_IWRITE | stat.S_IREAD)
         else:
-            for rel in allowed:
+            for rel in write_paths:
                 src_trunk = self.workspace_dir / Path(rel)
                 dst = w_ws / Path(rel)
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -393,12 +419,13 @@ class MarshalStateStore:
                     os.chmod(dst, stat.S_IWRITE | stat.S_IREAD)
 
         # 确保所属包目录带有可读的 __init__.py 以便 py_compile/相对导入自检
-        if any(r.startswith("cloudhub/") for r in allowed) and not (w_ws / "cloudhub" / "__init__.py").exists():
+        all_visible = write_paths + read_paths
+        if any(r.startswith("cloudhub/") for r in all_visible) and not (w_ws / "cloudhub" / "__init__.py").exists():
             init_f = w_ws / "cloudhub" / "__init__.py"
             init_f.parent.mkdir(parents=True, exist_ok=True)
             init_f.write_text('"""CloudHub package."""\n', encoding="utf-8")
 
-        contract_text = self.read_contract() or "（警告：统帅尚未通过 define_contract 定义全局架构契约！）\n"
+        contract_text = self.read_contract() or "（提示：统帅尚未定义 GLOBAL_CONTRACT.md，请严格按工单要求执行。）\n"
         contract_dst = w_ws / "GLOBAL_CONTRACT.md"
         contract_dst.write_text(contract_text, encoding="utf-8")
         try:
@@ -408,12 +435,15 @@ class MarshalStateStore:
 
         exec_rules_path = self.repo_root / "src" / "marshal" / "speclock_harness" / "contexts" / "executor.md"
         exec_rules = exec_rules_path.read_text(encoding="utf-8") if exec_rules_path.is_file() else ""
+        write_desc = ", ".join(write_paths) if write_paths else "无（只读工位，严禁修改或新建任何文件）"
+        read_desc = ", ".join(read_paths) if read_paths else "无"
         sys_prompt = (
             f"{exec_rules.strip()}\n\n"
             f"---\n"
             f"## 你的专属工位编制\n"
             f"- 工位代号：`{wid}`\n"
-            f"- 允许读写的白名单文件（严禁越界）：`{', '.join(allowed)}`\n"
+            f"- 允许修改的写权限文件（严禁越界）：`{write_desc}`\n"
+            f"- 额外只读参考文件：`{read_desc}`\n"
             f"- 统帅赋予你的岗位职责提示词：\n{worker['role_prompt'].strip()}\n"
         )
         sys_prompt_file = w_root / "worker_system_prompt.md"
@@ -432,9 +462,15 @@ class MarshalStateStore:
         finished_ms: int | None = None,
         base_hashes_override: dict[str, str | None] | None = None,
     ) -> dict:
-        """提取工位执行后的白名单文件快照、过滤越界文件、生成相对主干的 Unified Diff 并检查语法。"""
+        """提取工位执行后的写权限文件快照、过滤越界文件、生成相对主干的 Unified Diff 并记录最小权限遥测。"""
         wid = worker["worker_id"]
-        allowed_set = set(worker["allowed_paths"])
+        write_paths: list[str] = list(
+            worker.get("write_paths") if worker.get("write_paths") is not None else (worker.get("allowed_paths") or [])
+        )
+        read_paths: list[str] = list(worker.get("read_paths") or [])
+        is_readonly = len(write_paths) == 0
+        allowed_set = set(write_paths)
+        read_set = set(read_paths)
         w_ws = self.staging_root / wid / "workspace"
 
         sub_seq = int(state.get("next_submission_seq", 1))
@@ -457,18 +493,23 @@ class MarshalStateStore:
                 continue
             if rel == "cloudhub/__init__.py" and rel not in allowed_set:
                 continue
-            if rel not in allowed_set:
-                unauthorized_files.append(rel)
+            if rel in allowed_set:
                 continue
+            # 检查只读文件是否被工位强行篡改或越界新建
+            if rel in read_set:
+                trunk_f = self.workspace_dir / Path(rel)
+                if not trunk_f.is_file() or p.read_bytes() != trunk_f.read_bytes():
+                    unauthorized_files.append(rel)
+            else:
+                unauthorized_files.append(rel)
 
-        for rel in worker["allowed_paths"]:
+        for rel in write_paths:
             staged_f = w_ws / Path(rel)
             trunk_f = self.workspace_dir / Path(rel)
             old_text = trunk_f.read_text(encoding="utf-8") if trunk_f.is_file() else ""
             if not staged_f.is_file():
                 continue
             new_text = staged_f.read_text(encoding="utf-8")
-            # 保存当前工位暂存区的全部白名单文件快照
             snap_dst = sub_files_dir / Path(rel)
             snap_dst.parent.mkdir(parents=True, exist_ok=True)
             snap_dst.write_text(new_text, encoding="utf-8")
@@ -497,7 +538,7 @@ class MarshalStateStore:
         base_hashes = (
             dict(base_hashes_override)
             if base_hashes_override is not None
-            else {rel: trunk_manifest.get(rel) for rel in worker["allowed_paths"]}
+            else {rel: trunk_manifest.get(rel) for rel in write_paths}
         )
 
         parent_sub = (state.get("submissions") or {}).get(rework_of) if rework_of else None
@@ -512,7 +553,10 @@ class MarshalStateStore:
             "finished_ms": finished_ms,
             "rework_of": rework_of,
             "rework_depth": rework_depth,
-            "status": "PENDING",
+            "status": "COMPLETED_READONLY" if is_readonly else "PENDING",
+            "is_readonly": is_readonly,
+            "granted_write_paths": write_paths,
+            "granted_read_paths": read_paths,
             "ticket": ticket,
             "ticket_preview": ticket[:300],
             "changed_files": changed_files,
@@ -528,8 +572,10 @@ class MarshalStateStore:
             "diff_chars": len(full_diff),
         }
         state.setdefault("submissions", {})[sub_id] = sub_meta
-        worker["pending_submission_id"] = sub_id
+        worker["pending_submission_id"] = None if is_readonly else sub_id
         worker["dispatch_count"] = int(worker.get("dispatch_count", 0)) + 1
+        if is_readonly:
+            worker["readonly_count"] = int(worker.get("readonly_count", 0)) + 1
         self.save_state(state)
         return {**sub_meta, "diff": full_diff}
 

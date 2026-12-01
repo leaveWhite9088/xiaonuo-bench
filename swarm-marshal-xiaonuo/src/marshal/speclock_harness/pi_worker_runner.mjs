@@ -265,6 +265,10 @@ async function runWorkerTask(spec) {
       await rpc.setThinking(String(spec.thinking)).catch(() => {});
     }
 
+    // Snapshot session cumulative token stats BEFORE compact/prompt so we record exact per-dispatch delta
+    const statsBefore = await rpc.stats(15_000).catch(() => ({}));
+    const tokBefore = statsBefore?.tokens ?? {};
+
     // Auto-compact if continuing session has grown beyond weak-model context budget
     if (priorSession && compactAt > 0) {
       const ctxBefore = await rpc.context().catch(() => null);
@@ -314,13 +318,33 @@ async function runWorkerTask(spec) {
       rpc.stats(15_000).catch(() => ({})),
     ]);
 
+    const tokAfter = stats?.tokens ?? {};
+    const _delta = (afterVal, beforeVal) => {
+      if (typeof afterVal !== 'number') return null;
+      const b = typeof beforeVal === 'number' ? beforeVal : 0;
+      return Math.max(0, afterVal - b);
+    };
+    const deltaTokens = {
+      accounting: 'delta',
+      input_tokens: _delta(tokAfter.input, tokBefore.input),
+      output_tokens: _delta(tokAfter.output, tokBefore.output),
+      cache_read_tokens: _delta(tokAfter.cacheRead, tokBefore.cacheRead),
+      cache_write_tokens: _delta(tokAfter.cacheWrite, tokBefore.cacheWrite),
+      total_tokens: _delta(
+        typeof tokAfter.total === 'number' ? tokAfter.total : stats?.contextUsage?.tokens,
+        typeof tokBefore.total === 'number' ? tokBefore.total : 0
+      ),
+      session_cumulative_total: typeof tokAfter.total === 'number' ? tokAfter.total : null,
+    };
+
     const fitted = fitReply(resultsDir, jobId, assistantText.trim(), replyLimit);
     appendWorkerTranscript(transcriptsDir, workerId, {
       jobId,
       role: 'assistant',
       reply: fitted.text,
       toolCount: toolEvents.length,
-      tokens: stats?.tokens ?? null,
+      tokens: tokAfter ?? null,
+      deltaTokens,
     });
 
     return {
@@ -335,11 +359,7 @@ async function runWorkerTask(spec) {
       summary: fitted.text || '（工人已完成执行，未输出额外文字说明）',
       omitted_chars: fitted.omitted,
       tool_calls: toolEvents,
-      tokens: {
-        input_tokens: stats?.tokens?.input ?? null,
-        output_tokens: stats?.tokens?.output ?? null,
-        total_tokens: stats?.tokens?.total ?? stats?.contextUsage?.tokens ?? null,
-      },
+      tokens: deltaTokens,
     };
   } finally {
     rpc.stop();

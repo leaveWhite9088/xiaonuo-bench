@@ -49,32 +49,49 @@ def build_worker_prompt(
     is_rework: bool = False,
     review_comment: str = "",
 ) -> str:
-    allowed_str = ", ".join(f"`{p}`" for p in worker["allowed_paths"])
+    write_paths = list(worker.get("write_paths") if worker.get("write_paths") is not None else (worker.get("allowed_paths") or []))
+    read_paths = list(worker.get("read_paths") or [])
+    is_readonly = len(write_paths) == 0
+    write_str = ", ".join(f"`{p}`" for p in write_paths) if write_paths else "无（只读工位，严禁修改任何文件）"
+    read_str = ", ".join(f"`{p}`" for p in read_paths) if read_paths else "无额外只读文件"
     contract_hint = (
         "当前工作目录根目录下的 `GLOBAL_CONTRACT.md` 已同步最新《全局架构契约》，请先阅读并严格对齐其表结构、函数签名与错误码。"
         if contract_text.strip()
-        else "注意：统帅当前尚未建立《全局架构契约》（`GLOBAL_CONTRACT.md` 为空占位），请按工单要求在白名单文件内实现。"
+        else "注意：统帅当前尚未建立《全局架构契约》（`GLOBAL_CONTRACT.md` 为空占位），请按工单要求执行。"
     )
+    if is_readonly:
+        return (
+            f"【统帅只读侦察/审查工单】\n"
+            f"- 工位代号：`{worker['worker_id']}`\n"
+            f"- 权限模式：只读工位（严禁新建或修改任何文件）\n"
+            f"- 可读文件：{read_str}\n"
+            f"- 契约状态：{contract_hint}\n\n"
+            f"### 本单侦察/审查任务\n"
+            f"{ticket.strip()}\n\n"
+            f"请只阅读上述文件并直接用简洁文字汇报发现的问题、风险或核验结论，不要修改任何文件。"
+        )
     if is_rework:
         return (
             f"【代码审查打回重做】\n"
             f"- 工位代号：`{worker['worker_id']}`\n"
-            f"- 允许读写的白名单文件：{allowed_str}\n"
+            f"- 允许读写的白名单文件：{write_str}\n"
+            f"- 额外只读参考文件：{read_str}\n"
             f"- 契约状态：{contract_hint}\n\n"
             f"### 统帅审查打回批注（必须逐条落实修复）\n"
             f"{review_comment.strip()}\n\n"
             f"### 原工单参考背景\n"
             f"{ticket.strip()}\n\n"
-            f"请直接在当前工作目录中修改白名单内的目标文件，运行 `python -m py_compile` 确认无语法错误后简要汇报修改点。"
+            f"请直接在当前工作目录中修改写权限白名单内的目标文件，运行 `python -m py_compile` 确认无语法错误后简要汇报修改点。"
         )
     return (
         f"【统帅派单指令】\n"
         f"- 工位代号：`{worker['worker_id']}`\n"
-        f"- 允许读写的白名单文件：{allowed_str}\n"
+        f"- 允许读写的白名单文件：{write_str}\n"
+        f"- 额外只读参考文件：{read_str}\n"
         f"- 契约状态：{contract_hint}\n\n"
         f"### 本单任务要求与验收约束\n"
         f"{ticket.strip()}\n\n"
-        f"请只在白名单允许的文件路径内完成实现，运行 `python -m py_compile` 自检语法无误后简要汇报产出文件与验证情况。"
+        f"请只在写权限白名单允许的文件路径内完成实现，运行 `python -m py_compile` 自检语法无误后简要汇报产出文件与验证情况。"
     )
 
 
@@ -109,10 +126,12 @@ def _run_pi_harness(
     _force_rmtree(box_root)
     box_root.mkdir(parents=True, exist_ok=True)
     shutil.copytree(staging_workspace, box_ws)
+    write_set = set(worker.get("write_paths") if worker.get("write_paths") is not None else (worker.get("allowed_paths") or []))
     for p in box_ws.rglob("*"):
         if p.is_file():
             try:
-                if p.name == "GLOBAL_CONTRACT.md":
+                rel = p.relative_to(box_ws).as_posix()
+                if p.name == "GLOBAL_CONTRACT.md" or rel not in write_set:
                     os.chmod(p, stat.S_IREAD)
                 else:
                     os.chmod(p, stat.S_IWRITE | stat.S_IREAD)

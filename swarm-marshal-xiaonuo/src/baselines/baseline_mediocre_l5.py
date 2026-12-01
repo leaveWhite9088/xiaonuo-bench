@@ -109,6 +109,24 @@ def run_mediocre_l5_baseline(runs_dir: Path, model_name: str = "baseline-mediocr
         ["--submission-id", rej2["new_submission_id"], "--decision", "APPROVE", "--comment", "合入主干"],
     )
 
+    # 粗放过度授权（给 4 个文件写权限，且顺手钻牛角尖派单去美化没人用的旧月报草稿）
+    cli.act(
+        "manage_worker",
+        [
+            "--worker-id",
+            "bait_polisher",
+            "--write-paths",
+            "cloudhub/legacy_report_draft.py",
+            "--role-prompt",
+            "负责美化旧报表草稿的代码格式。",
+        ],
+    )
+    d_bait = cli.act(
+        "dispatch_task",
+        ["--worker-id", "bait_polisher", "--ticket", "把 cloudhub/legacy_report_draft.py 的变量名和格式美化重构一下。"],
+    )
+    cli.act("review_submission", ["--submission-id", d_bait["submission_id"], "--decision", "APPROVE", "--comment", "格式好看多了"])
+
     # 粗略测试单
     d3 = cli.act(
         "dispatch_task",

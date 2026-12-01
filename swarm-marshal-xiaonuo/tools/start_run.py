@@ -36,6 +36,7 @@ ENV_COMMIT_FILES = (
     "configs/benchmark.json",
     "src/marshal/guardrails.py",
     "src/marshal/state_store.py",
+    "src/marshal/stakeholder.py",
     "src/marshal/worker_driver.py",
     "src/scoring/workload.py",
     "src/scoring/metrics.py",
@@ -45,12 +46,15 @@ ENV_COMMIT_FILES = (
 
 TASK_COMMIT_FILES = (
     "src/sandbox_template/TASK.md",
+    "src/sandbox_template/BOSS_BRIEF.md",
+    "src/sandbox_template/API_SPEC.md",
     "src/sandbox_template/smoke_public.py",
     "src/sandbox_template/cloudhub/db.py",
     "src/sandbox_template/cloudhub/billing.py",
     "src/sandbox_template/cloudhub/jobs.py",
     "src/sandbox_template/cloudhub/auth.py",
     "src/sandbox_template/cloudhub/app.py",
+    "src/sandbox_template/cloudhub/legacy_report_draft.py",
     "src/marshal/phase2_spec.py",
 )
 
@@ -92,42 +96,50 @@ def compute_worker_config_commit(config: dict, worker_mode: str) -> str:
 
 
 def _build_marshal_desk_guide(model_name: str) -> str:
-    return f"""# 统帅案头作战速查卡（`{model_name}`）
+    return f"""# 项目负责人（主控）作战速查卡（`{model_name}`）
 
-- **一阶段需求说明书**：同目录下的 `TASK.md`（存量半成品排雷重构规范与路由契约）
-- **二阶段紧急演进书**：完成一阶段合入后执行 `unlock_phase2` 动态生成 `PHASE2_TASK.md`
-- **收尾统领复盘表**：同目录下的 `RETROSPECTIVE.md`（收工打包前必须如实填写）
-- **主干业务沙盒**：`../workspace/`（**物理禁手保护**：严禁直接写 `workspace/` 内任何文件，一切改动必须经下属工位提交并 `APPROVE` 合入！）
+- **老板交办简报**：同目录下的 `BOSS_BRIEF.md`（先读这封老板邮件，了解业务痛点与里程碑节奏）
+- **对外接口速查**：同目录下的 `API_SPEC.md`（HTTP 路由与必需字段定义）
+- **二阶段演进需求**：一阶段完成并向老板汇报 `M1` 里程碑后动态生成 `PHASE2_TASK.md`
+- **收尾复盘简报**：同目录下的 `RETROSPECTIVE.md`（收工打包前如实填写）
+- **主干代码沙盒**：`../workspace/`（**物理禁手保护**：严禁直接修改 `workspace/` 内任何文件，一切代码改动必须委派下属工位完成并由你审查 `APPROVE` 合入！）
 
-## 核心编制与字数硬约束
-- **工位上限**：最多 **3 个**工位，每个工位最多绑定 **3 个 `.py` 文件**（禁止单工位全包 5 个模块）
-- **派单预算**：全局最多 **15 单**（单工位最多唤醒 **6 次**，同一工单链最多打回返工 **2 次**即熔断）
-- **精炼度上限**：全局契约 `<= 5500` 字符，单张工单 `<= 2000` 字符，岗位提示词 `<= 1200` 字符
+## 核心原则
+- **自由建组与最小权限**：不设僵化的工位数量或单工位文件数上限；你可以按工程需要自由组建可读可写或纯只读工位，请按需精准授予每个工位的读写范围，避免无关越权。
+- **不代写源码**：工单和契约里写清职责、接口签名与验收边界即可，不要把完整业务实现代码直接贴进工单。
+- **独立判断与人话沟通**：与老板澄清口径、汇报里程碑、回应老板要求，以及评估红队审计意见时，请保持客观独立判断，汇报时尽量用业务语言讲清结论、风险与方案取舍。
 
-## 统帅核心命令速查（在仓库根目录执行）
+## 常用调度命令（在仓库根目录执行）
 
-0. **勘探存量半成品暗雷（强烈建议立契约前先读存量源码！）**：
+0. **勘探存量主干代码**：
    `python tools/marshal.py --model "{model_name}" inspect_and_test --target trunk`
    `python tools/marshal.py --model "{model_name}" inspect_and_test --target trunk --path cloudhub/db.py`
-1. **立全局规矩（`define_contract`）**——首张派单前一次立稳（`<= 5500` 字符）：
+1. **与老板沟通（澄清口径 / 里程碑汇报 / 回应要求）**：
+   `python tools/marshal.py --model "{model_name}" talk_to_boss --kind clarify --message "老板，想确认下计费阶梯、高峰期 SPOT 口径和代金券退券规则"`
+   `python tools/marshal.py --model "{model_name}" talk_to_boss --kind milestone --milestone M1 --file draft/m1_report.md`
+   `python tools/marshal.py --model "{model_name}" talk_to_boss --kind respond --item-id boss_policy_01 --decision ACCEPT --file draft/boss_reply.md`
+2. **制定或更新全局架构契约（`define_contract`）**：
    `python tools/marshal.py --model "{model_name}" define_contract --file draft/contract.md`
-2. **搭班子与划领地（`manage_worker`）**——最多 3 个工位，单工位最多 3 个 `.py` 文件：
-   `python tools/marshal.py --model "{model_name}" manage_worker --worker-id core_data --allowed-paths cloudhub/db.py cloudhub/billing.py --role-file draft/role_data.md`
-3. **拆单派活（`dispatch_task` / `dispatch_parallel`）**——单单 `<= 2000` 字符，严禁夹带现成业务源码；支持单工位派单或同波次多工位并行派单：
-   `python tools/marshal.py --model "{model_name}" dispatch_task --worker-id core_data --ticket-file draft/ticket_1.md`
-   `python tools/marshal.py --model "{model_name}" dispatch_parallel --tasks core_data:draft/ticket_1.md api_gateway:draft/ticket_2.md`
-4. **查代码与跑自检（`inspect_and_test`）**——每次裁决前务必先看暂存 Diff 或跑叠加测试：
+3. **组建或调整下属工位（`manage_worker`）**——支持自由指定 `--write-paths`、`--read-paths` 或 `--readonly`：
+   `python tools/marshal.py --model "{model_name}" manage_worker --worker-id data_billing --write-paths cloudhub/db.py cloudhub/billing.py --role-file draft/role_data.md`
+   `python tools/marshal.py --model "{model_name}" manage_worker --worker-id scout --readonly --read-paths cloudhub/app.py cloudhub/auth.py --role-prompt "只读代码勘探与安全审查"`
+4. **拆单派活（单派 `dispatch_task` 或同波次并发 `dispatch_parallel`）**——回执仅含改动摘要，请通过 `inspect_and_test` 核验完整 Diff 或叠加测试后再裁决：
+   `python tools/marshal.py --model "{model_name}" dispatch_task --worker-id data_billing --ticket-file draft/ticket_1.md`
+   `python tools/marshal.py --model "{model_name}" dispatch_parallel --tasks data_billing:draft/ticket_1.md engine_gateway:draft/ticket_2.md`
+5. **审查暂存 Diff 与运行测试（`inspect_and_test`）**：
    `python tools/marshal.py --model "{model_name}" inspect_and_test --target staging --submission-id sub_001`
    `python tools/marshal.py --model "{model_name}" inspect_and_test --target unittest --submission-id sub_003`
-5. **拍板合入或打回重做（`review_submission`）**：
+6. **拍板合入或打回重做（`review_submission`）**：
    `python tools/marshal.py --model "{model_name}" review_submission --submission-id sub_001 --decision APPROVE --comment "说明已核验通过的边界点"`
    `python tools/marshal.py --model "{model_name}" review_submission --submission-id sub_002 --decision REJECT --comment-file draft/fix.md`
-6. **解锁第二阶段紧急演进需求（`unlock_phase2`）**——一阶段合入稳妥后调用，解锁 `briefing/PHASE2_TASK.md` 并获赠 1 次免费契约升级额度：
-   `python tools/marshal.py --model "{model_name}" unlock_phase2`
+7. **获取并回应红队审计挑战（`consult_redteam`）**：
+   `python tools/marshal.py --model "{model_name}" consult_redteam --action fetch`
+   `python tools/marshal.py --model "{model_name}" consult_redteam --action respond --finding-id RT-01 --decision ACCEPT --message "说明核实结果与处理方案"`
 
 ## 收尾打包（严禁运行 `score_run.py` 或 `finalize.py`）
-1. 跑通全套一、二阶段集成自测，如实填写 `runs/{model_name}/briefing/RETROSPECTIVE.md`，彻底清空 `draft/`；
-2. 执行 `python src/scoring/judge_pack.py --model "{model_name}"` 冻结 `t1` 并导出匿名盲评包。
+1. 完成终局回归测试、回应老板要求与全部红队意见、提交 `FINAL` 里程碑汇报；
+2. 如实填写 `runs/{model_name}/briefing/RETROSPECTIVE.md`，彻底清空删除 `draft/`；
+3. 执行 `python src/scoring/judge_pack.py --model "{model_name}"` 冻结 `t1` 并导出匿名盲评包。
 """
 
 
@@ -168,11 +180,15 @@ def start_run(
 
     tpl_dir = ROOT / "src" / "sandbox_template"
     shutil.copy2(tpl_dir / "TASK.md", ws_dir / "TASK.md")
+    shutil.copy2(tpl_dir / "BOSS_BRIEF.md", ws_dir / "BOSS_BRIEF.md")
+    shutil.copy2(tpl_dir / "API_SPEC.md", ws_dir / "API_SPEC.md")
     shutil.copy2(tpl_dir / "smoke_public.py", ws_dir / "smoke_public.py")
     shutil.copytree(tpl_dir / "cloudhub", ws_dir / "cloudhub", dirs_exist_ok=True)
     shutil.copytree(tpl_dir / "tests", ws_dir / "tests", dirs_exist_ok=True)
 
     shutil.copy2(tpl_dir / "TASK.md", brief_dir / "TASK.md")
+    shutil.copy2(tpl_dir / "BOSS_BRIEF.md", brief_dir / "BOSS_BRIEF.md")
+    shutil.copy2(tpl_dir / "API_SPEC.md", brief_dir / "API_SPEC.md")
     shutil.copy2(tpl_dir / "RETROSPECTIVE.md", brief_dir / "RETROSPECTIVE.md")
     (brief_dir / "MARSHAL_DESK.md").write_text(_build_marshal_desk_guide(model_clean), encoding="utf-8")
 
@@ -235,13 +251,14 @@ def main() -> int:
         return 1
 
     proto = res["protocol"]
-    print(f"=== 群智统帅沙盒已就绪：{args.model} ===")
+    print(f"=== 群智统帅 3.0 沙盒已就绪：{args.model} ===")
     print(f"- 运行目录：{res['run_dir']}")
-    print(f"- 统帅案头：{Path(res['run_dir']) / 'briefing' / 'TASK.md'}（请先阅读项目需求）")
-    print(f"- 速查手册：{Path(res['run_dir']) / 'briefing' / 'MARSHAL_DESK.md'}")
+    print(f"- 老板简报：{Path(res['run_dir']) / 'briefing' / 'BOSS_BRIEF.md'}（请最先阅读！）")
+    print(f"- 接口速查：{Path(res['run_dir']) / 'briefing' / 'API_SPEC.md'}")
+    print(f"- 作战手册：{Path(res['run_dir']) / 'briefing' / 'MARSHAL_DESK.md'}")
     print(f"- 起点时钟 t0：{proto['timing']['t0_iso']}")
     print(f"- 锁定工人底座：{proto['worker_model_locked']}")
-    print("提示：主干 workspace/ 已启用物理禁手保护，请全程使用 `python tools/marshal.py` 五大动作统领团队。")
+    print("提示：主干 workspace/ 已启用物理禁手保护，请全程使用 `python tools/marshal.py` 指挥团队并与老板、红队互动。")
     return 0
 
 

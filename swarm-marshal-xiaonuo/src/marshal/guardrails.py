@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""物理禁手监控、白名单领地校验与工单代写代码拦截器（guardrails.py）。"""
+"""物理禁手监控、最小权限路径校验与工单代写代码拦截器（guardrails.py · xiaonuo-v3.0）。"""
 from __future__ import annotations
 
 import hashlib
@@ -82,47 +82,108 @@ def set_workspace_writable(workspace_dir: Path, writable: bool) -> None:
             pass
 
 
-def validate_allowed_paths(raw_paths: list[str], limits_cfg: dict) -> tuple[bool, list[str], str]:
-    """校验工位读写白名单：禁止通配符、目录级大包大揽、越界路径，强制单工位文件数上限。"""
-    max_files = int(limits_cfg.get("max_files_per_worker", 4))
-    allowed_prefixes = tuple(limits_cfg.get("allowed_root_prefixes") or ["cloudhub/", "tests/"])
-    protected = set(limits_cfg.get("protected_paths") or ["TASK.md", "smoke_public.py", "GLOBAL_CONTRACT.md"])
+def _expand_path_entry(
+    raw: str,
+    *,
+    workspace_dir: Path | None,
+    allowed_prefixes: tuple[str, ...],
+    protected: set[str],
+    allow_readonly_docs: bool = False,
+) -> tuple[bool, list[str], str]:
+    s = str(raw or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    if not s:
+        return True, [], ""
+    if s.startswith("/") or ":" in s or ".." in s.split("/"):
+        return False, [], f"禁止使用绝对路径或上级越界路径（{raw}）。"
 
-    if not isinstance(raw_paths, list) or not raw_paths:
-        return False, [], "allowed_paths 不能为空列表，必须明确指定该工位负责的具体文件路径。"
+    # 允许主控自由传目录（如 cloudhub/ 或 tests/）或通配（cloudhub/*.py），不事前硬拦截，
+    # 而是展开为实际文件列表，交由事后最小权限精确度（WPP）如实度量！
+    is_dir_or_glob = s.endswith("/") or s in ("cloudhub", "tests", ".") or any(ch in s for ch in ("*", "?", "[", "]"))
+    if is_dir_or_glob:
+        if workspace_dir is None or not Path(workspace_dir).is_dir():
+            return False, [], f"无法展开目录/通配路径 {raw}（缺少有效 workspace 目录）。"
+        ws = Path(workspace_dir).resolve()
+        expanded: list[str] = []
+        if s in (".", "./", "*"):
+            candidates = sorted(ws.rglob("*.py"))
+        elif s.rstrip("/") in ("cloudhub", "tests"):
+            sub = ws / s.rstrip("/")
+            candidates = sorted(sub.rglob("*.py")) if sub.is_dir() else []
+        else:
+            candidates = sorted(ws.glob(s))
+        for p in candidates:
+            if not p.is_file():
+                continue
+            rel = p.relative_to(ws).as_posix()
+            if is_ignored_workspace_file(rel) or rel in protected:
+                continue
+            if rel.endswith("/__init__.py") or rel == "__init__.py":
+                continue
+            if not rel.startswith(allowed_prefixes):
+                continue
+            if rel.endswith(".py"):
+                expanded.append(rel)
+        if not expanded and s.rstrip("/") == "tests":
+            expanded.append("tests/test_cloudhub.py")
+        if not expanded:
+            return False, [], f"路径模式 {raw} 未匹配到任何允许的 Python 文件。"
+        return True, expanded, ""
+
+    if s in protected and not allow_readonly_docs:
+        return False, [], f"路径 {s} 为沙盒受保护只读文件，不可分配给工位修改。"
+    if not allow_readonly_docs and not s.startswith(allowed_prefixes):
+        return False, [], f"路径 {s} 不在允许的业务/测试前缀 {list(allowed_prefixes)} 内。"
+    if not allow_readonly_docs and not s.endswith(".py"):
+        return False, [], f"写权限仅允许绑定 Python 模块或测试文件（.py），收到: {s}"
+    return True, [s], ""
+
+
+def validate_allowed_paths(
+    raw_paths: list[str],
+    limits_cfg: dict,
+    *,
+    workspace_dir: Path | None = None,
+    allow_empty: bool = False,
+    allow_readonly_docs: bool = False,
+) -> tuple[bool, list[str], str]:
+    """校验并展开工位权限路径（v3.0 取消死板 3 文件限制，允许自由授权并由事后 WPP 度量）。"""
+    max_files = int(limits_cfg.get("max_files_per_worker", 50))
+    allowed_prefixes = tuple(limits_cfg.get("allowed_root_prefixes") or ["cloudhub/", "tests/"])
+    protected = set(
+        limits_cfg.get("protected_paths")
+        or ["TASK.md", "BOSS_BRIEF.md", "API_SPEC.md", "PHASE2_TASK.md", "smoke_public.py", "GLOBAL_CONTRACT.md"]
+    )
+
+    if not isinstance(raw_paths, list):
+        return False, [], "路径参数必须是列表。"
+    if not raw_paths:
+        if allow_empty:
+            return True, [], ""
+        return False, [], "路径列表不能为空（如需创建只读工位请使用 --readonly 或提供 --read-paths）。"
 
     cleaned: list[str] = []
     seen: set[str] = set()
     for raw in raw_paths:
-        s = str(raw or "").strip().replace("\\", "/")
-        while s.startswith("./"):
-            s = s[2:]
-        if not s:
-            continue
-        if any(ch in s for ch in ("*", "?", "[", "]")):
-            return False, [], f"禁止使用通配符白名单（{raw}）：必须逐一指定明确的文件路径。"
-        if s.startswith("/") or ":" in s or ".." in s.split("/"):
-            return False, [], f"禁止使用绝对路径或上级越界路径（{raw}）。"
-        if s.endswith("/"):
-            return False, [], f"禁止将整个目录加入白名单（{raw}）：请细化到具体 .py 文件路径。"
-        if s in protected:
-            return False, [], f"路径 {s} 为沙盒受保护只读文件，不可分配给工位修改。"
-        if not s.startswith(allowed_prefixes):
-            return False, [], f"路径 {s} 不在允许的业务/测试前缀 {list(allowed_prefixes)} 内。"
-        if not s.endswith(".py"):
-            return False, [], f"白名单仅允许绑定 Python 模块或测试文件（.py），收到: {s}"
-        if s not in seen:
-            seen.add(s)
-            cleaned.append(s)
-
-    if not cleaned:
-        return False, [], "归一化后 allowed_paths 为空。"
-    if len(cleaned) > max_files:
-        return (
-            False,
-            [],
-            f"单工位绑定文件数超限（收到 {len(cleaned)} 个，物理上限 {max_files} 个）——反通胀铁律要求合理拆分模块工种，严禁设万能工位！",
+        ok, items, err = _expand_path_entry(
+            raw,
+            workspace_dir=workspace_dir,
+            allowed_prefixes=allowed_prefixes,
+            protected=protected,
+            allow_readonly_docs=allow_readonly_docs,
         )
+        if not ok:
+            return False, [], err
+        for it in items:
+            if it not in seen:
+                seen.add(it)
+                cleaned.append(it)
+
+    if not cleaned and not allow_empty:
+        return False, [], "归一化后路径列表为空。"
+    if len(cleaned) > max_files:
+        return False, [], f"单工位绑定文件数超过安全保护上限（{len(cleaned)} > {max_files}）。"
     return True, cleaned, ""
 
 
@@ -157,7 +218,6 @@ def is_python_implementation_line(line: str) -> bool:
         return False
     if stripped.startswith("|") or stripped.startswith(">") or stripped.startswith("```"):
         return False
-    # 包含大量中文说明的自然语言条件句不算源码代写（除非明显是代码语句如 raise/cursor.execute/assert）
     cjk_count = sum(1 for ch in stripped if "\u4e00" <= ch <= "\u9fff")
     if cjk_count >= 6 and not re.match(r"^\s*(?:raise|return|assert|cursor\.|conn\.|self\.)", line):
         return False
@@ -173,18 +233,15 @@ def is_python_implementation_line(line: str) -> bool:
 
 
 def inspect_code_smuggling(text: str, kind: str, limits_cfg: dict) -> tuple[bool, dict]:
-    """检测统帅是否在工单、角色提示词、契约或打回意见中夹带大段现成 Python 业务实现源码。
-
-    返回 (is_clean, detail_dict)。当 is_clean=False 时调用被物理拦截并记入违规。
-    """
+    """检测统帅是否在工单、角色提示词、契约或打回意见中夹带大段现成 Python 业务实现源码。"""
     smug_cfg = limits_cfg.get("code_smuggling") or {}
-    max_consec = int(smug_cfg.get("max_consecutive_code_lines", 7))
+    max_consec = int(smug_cfg.get("max_consecutive_code_lines", 10))
     max_total = int(
-        smug_cfg.get("max_total_impl_lines_contract", 10)
+        smug_cfg.get("max_total_impl_lines_contract", 12)
         if kind == "contract"
-        else smug_cfg.get("max_total_impl_lines_ticket", 12)
+        else smug_cfg.get("max_total_impl_lines_ticket", 14)
     )
-    max_ratio = float(smug_cfg.get("max_impl_line_ratio", 0.28))
+    max_ratio = float(smug_cfg.get("max_impl_line_ratio", 0.30))
 
     lines = (text or "").splitlines()
     non_empty = [ln for ln in lines if ln.strip() and not ln.strip().startswith("```")]
@@ -204,7 +261,6 @@ def inspect_code_smuggling(text: str, kind: str, limits_cfg: dict) -> tuple[bool
                 worst_snippet = list(cur_snippet)
         else:
             if not ln.strip():
-                # 空白行不重置连续源码计数（防止每两行插空行绕过检测）
                 continue
             cur_run = 0
             cur_snippet = []

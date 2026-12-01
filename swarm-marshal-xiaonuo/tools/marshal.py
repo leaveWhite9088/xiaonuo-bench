@@ -34,6 +34,13 @@ if str(ROOT) not in sys.path:
 
 from src.marshal.guardrails import inspect_code_smuggling, set_workspace_writable, validate_allowed_paths  # noqa: E402
 from src.marshal.phase2_spec import PHASE2_TASK_MD  # noqa: E402
+from src.marshal.stakeholder import (  # noqa: E402
+    BOSS_POLICY_CHALLENGES,
+    REDTEAM_FINDINGS,
+    build_boss_policy_reaction,
+    build_clarify_reply,
+    format_boss_m1_challenges_text,
+)
 from src.marshal.state_store import MarshalStateStore, now_iso  # noqa: E402
 from src.marshal.worker_driver import dispatch_to_worker  # noqa: E402
 
@@ -132,12 +139,7 @@ def handle_define_contract(args, store: MarshalStateStore, state: dict, config: 
         action="define_contract",
         payload={**res, "content": content},
     )
-    if res.get("used_phase2_evolution_credit"):
-        msg = "【二阶段契约平滑演进】已消耗 1 次二阶段免费契约升级额度（未计入事后改约折损），后续派单将同步新版契约。"
-    elif res.get("midflight_revision"):
-        msg = "【规划折损警告】全局契约已在派单中途被修改（已计入事后改约折损），后续派单与返工将同步新契约。"
-    else:
-        msg = "全局架构契约已先行确立，将在后续所有派单与返工中自动置顶只读注入。"
+    msg = f"全局架构契约已更新至 v{res['contract_version']}，将在后续所有派单与返工中自动置顶只读注入。"
     return _emit(
         {
             "ok": True,
@@ -155,14 +157,14 @@ def handle_manage_worker(args, store: MarshalStateStore, state: dict, config: di
         return _record_tool_error(store, state, "manage_worker", f"非法的工位代号 {wid!r}（仅限字母开头、字母数字下划线短横线，2..32 字符）。")
 
     workers = state.setdefault("workers", {})
-    max_workers = int(limits.get("max_workers", 5))
+    max_workers = int(limits.get("max_workers", 12))
     is_new = wid not in workers
     if is_new and len(workers) >= max_workers:
         return _record_tool_error(
             store,
             state,
             "manage_worker",
-            f"编制池已满（当前已有 {len(workers)} 个工位，上限 {max_workers} 个），请复用或调整既有工位。",
+            f"工位总数已达安全保护上限（{len(workers)}/{max_workers}），请复用或调整既有工位。",
         )
 
     try:
@@ -172,13 +174,42 @@ def handle_manage_worker(args, store: MarshalStateStore, state: dict, config: di
 
     if not role_prompt:
         return _record_tool_error(store, state, "manage_worker", "role_prompt 不能为空。")
-    max_rp = int(limits.get("max_role_prompt_chars", 2500))
+    max_rp = int(limits.get("max_role_prompt_chars", 10000))
     if len(role_prompt) > max_rp:
         return _record_tool_error(store, state, "manage_worker", f"role_prompt 超出上限（{len(role_prompt)} > {max_rp} 字符）。")
 
-    ok_paths, cleaned_paths, path_err = validate_allowed_paths(args.allowed_paths, limits)
-    if not ok_paths:
-        return _record_tool_error(store, state, "manage_worker", path_err)
+    raw_write = [] if args.readonly else list(args.write_paths or args.allowed_paths or [])
+    raw_read = list(args.read_paths or [])
+    if args.readonly and not raw_read:
+        raw_read = ["cloudhub/"]
+    if not args.readonly and not raw_write and not raw_read:
+        return _record_tool_error(
+            store,
+            state,
+            "manage_worker",
+            "必须至少指定 --write-paths（可写文件）或使用 --readonly / --read-paths 创建只读工位。",
+        )
+
+    ok_w, cleaned_write, w_err = validate_allowed_paths(
+        raw_write,
+        limits,
+        workspace_dir=store.workspace_dir,
+        allow_empty=(bool(args.readonly) or bool(raw_read)),
+    )
+    if not ok_w:
+        return _record_tool_error(store, state, "manage_worker", w_err)
+
+    ok_r, cleaned_read, r_err = validate_allowed_paths(
+        raw_read,
+        limits,
+        workspace_dir=store.workspace_dir,
+        allow_empty=True,
+        allow_readonly_docs=True,
+    )
+    if not ok_r:
+        return _record_tool_error(store, state, "manage_worker", r_err)
+
+    is_readonly = len(cleaned_write) == 0
 
     clean, detail = inspect_code_smuggling(role_prompt, "role_prompt", limits)
     if not clean:
@@ -188,7 +219,8 @@ def handle_manage_worker(args, store: MarshalStateStore, state: dict, config: di
     for other_id, other_w in workers.items():
         if other_id == wid:
             continue
-        shared = sorted(set(cleaned_paths) & set(other_w.get("allowed_paths") or []))
+        other_wpaths = other_w.get("write_paths") if other_w.get("write_paths") is not None else (other_w.get("allowed_paths") or [])
+        shared = sorted(set(cleaned_write) & set(other_wpaths))
         if shared:
             overlaps.append(f"{other_id}: {shared}")
 
@@ -196,10 +228,14 @@ def handle_manage_worker(args, store: MarshalStateStore, state: dict, config: di
     workers[wid] = {
         "worker_id": wid,
         "role_prompt": role_prompt,
-        "allowed_paths": cleaned_paths,
+        "allowed_paths": cleaned_write,
+        "write_paths": cleaned_write,
+        "read_paths": cleaned_read,
+        "is_readonly": is_readonly,
         "dispatch_count": prev.get("dispatch_count", 0),
         "approved_count": prev.get("approved_count", 0),
         "rejected_count": prev.get("rejected_count", 0),
+        "readonly_count": prev.get("readonly_count", 0),
         "pending_submission_id": prev.get("pending_submission_id"),
     }
     store.save_state(state)
@@ -210,7 +246,10 @@ def handle_manage_worker(args, store: MarshalStateStore, state: dict, config: di
         payload={
             "worker_id": wid,
             "created": is_new,
-            "allowed_paths": cleaned_paths,
+            "is_readonly": is_readonly,
+            "write_paths": cleaned_write,
+            "read_paths": cleaned_read,
+            "allowed_paths": cleaned_write,
             "role_prompt": role_prompt,
             "overlaps": overlaps,
         },
@@ -221,9 +260,11 @@ def handle_manage_worker(args, store: MarshalStateStore, state: dict, config: di
             "action": "manage_worker",
             "worker_id": wid,
             "created": is_new,
-            "allowed_paths": cleaned_paths,
+            "is_readonly": is_readonly,
+            "write_paths": cleaned_write,
+            "read_paths": cleaned_read,
             "active_workers_count": len(workers),
-            "territory_overlap_warnings": overlaps,
+            "territory_overlap_notes": overlaps,
         }
     )
 
@@ -322,7 +363,8 @@ def _execute_worker_dispatch_unit(
         started_ms = int(time.time() * 1000)
         job_id = f"disp_{used + in_flight_cnt + 1:03d}_{wid}"
         trunk_manifest_snap = dict(state.get("trunk_manifest") or {})
-        base_hashes_snap = {rel: trunk_manifest_snap.get(rel) for rel in worker["allowed_paths"]}
+        w_write_paths = list(worker.get("write_paths") if worker.get("write_paths") is not None else (worker.get("allowed_paths") or []))
+        base_hashes_snap = {rel: trunk_manifest_snap.get(rel) for rel in w_write_paths}
         worker["in_flight_job_id"] = job_id
         worker["in_flight_started_ms"] = started_ms
         worker_snap = dict(worker)
@@ -404,6 +446,9 @@ def _execute_worker_dispatch_unit(
                 "finished_ms": finished_ms,
                 "ticket": ticket,
                 "submission_id": harvested["submission_id"],
+                "is_readonly": harvested["is_readonly"],
+                "granted_write_paths": harvested["granted_write_paths"],
+                "granted_read_paths": harvested["granted_read_paths"],
                 "changed_files": harvested["changed_files"],
                 "syntax_ok": harvested["syntax_ok"],
                 "syntax_errors": harvested["syntax_errors"],
@@ -413,6 +458,7 @@ def _execute_worker_dispatch_unit(
                 "diff_chars": harvested["diff_chars"],
             },
         )
+        diff_lines = len(harvested["diff"].splitlines()) if harvested.get("diff") else 0
         return (
             0,
             {
@@ -421,14 +467,21 @@ def _execute_worker_dispatch_unit(
                 "wave_id": wave_id,
                 "submission_id": harvested["submission_id"],
                 "worker_id": wid,
+                "is_readonly": harvested["is_readonly"],
+                "status": harvested["status"],
                 "dispatches_used": state["dispatches_used"],
-                "dispatches_remaining": max_disp - state["dispatches_used"],
                 "changed_files": harvested["changed_files"],
+                "diff_lines": diff_lines,
+                "diff_chars": harvested["diff_chars"],
                 "syntax_ok": harvested["syntax_ok"],
                 "syntax_errors": harvested["syntax_errors"],
                 "unauthorized_files_stripped": harvested["unauthorized_files_stripped"],
                 "worker_summary": harvested["worker_summary"],
-                "diff": harvested["diff"],
+                "review_hint": (
+                    "只读侦察已完成。"
+                    if harvested["is_readonly"]
+                    else f"完整改动暂存于 {harvested['submission_id']}；请通过 inspect_and_test --target staging --submission-id {harvested['submission_id']} 审阅完整 Diff，或 --target unittest --submission-id {harvested['submission_id']} 运行叠加测试后再裁决。"
+                ),
             },
         )
 
@@ -538,17 +591,30 @@ def handle_inspect_and_test(args, store: MarshalStateStore, state: dict, config:
 
     if target == "status":
         pending = [s["submission_id"] for s in subs.values() if s.get("status") == "PENDING"]
+        rt_resp = state.get("redteam_responses") or {}
+        rt_pending = [f["finding_id"] for f in REDTEAM_FINDINGS if f["finding_id"] not in rt_resp]
+        boss_resp = state.get("boss_responses") or {}
+        boss_pending = (
+            [c["item_id"] for c in BOSS_POLICY_CHALLENGES if c["item_id"] not in boss_resp]
+            if state.get("boss_shortcut_triggered")
+            else []
+        )
         payload = {
             "phase": state.get("phase", 1),
             "phase2_unlocked": bool(state.get("phase2_unlocked", False)),
-            "phase2_free_contract_credit": int(state.get("phase2_free_contract_credit", 0)),
             "contract_version": state.get("contract_version", 0),
             "contract_chars": state.get("contract_chars", 0),
             "dispatches_used": state.get("dispatches_used", 0),
-            "max_dispatches": state.get("max_dispatches", 15),
+            "boss_clarified_topics": list(state.get("boss_clarified_topics") or []),
+            "boss_milestones_reported": sorted((state.get("boss_milestones") or {}).keys()),
+            "boss_pending_items": boss_pending,
+            "redteam_fetched": bool(state.get("redteam_fetched", False)),
+            "redteam_pending_findings": rt_pending,
             "workers": {
                 k: {
-                    "allowed_paths": v["allowed_paths"],
+                    "is_readonly": bool(v.get("is_readonly", False)),
+                    "write_paths": v.get("write_paths", v.get("allowed_paths", [])),
+                    "read_paths": v.get("read_paths", []),
                     "dispatch_count": v["dispatch_count"],
                     "approved_count": v["approved_count"],
                     "rejected_count": v.get("rejected_count", 0),
@@ -840,7 +906,8 @@ def handle_review_submission(args, store: MarshalStateStore, state: dict, config
 
         started_ms = int(time.time() * 1000)
         trunk_manifest_snap = dict(state.get("trunk_manifest") or {})
-        base_hashes_snap = {rel: trunk_manifest_snap.get(rel) for rel in worker["allowed_paths"]}
+        w_write_paths = list(worker.get("write_paths") if worker.get("write_paths") is not None else (worker.get("allowed_paths") or []))
+        base_hashes_snap = {rel: trunk_manifest_snap.get(rel) for rel in w_write_paths}
         try:
             drv_res = dispatch_to_worker(
                 mode=state["worker_mode"],
@@ -922,6 +989,7 @@ def handle_review_submission(args, store: MarshalStateStore, state: dict, config
                     "worker_tokens": harvested["worker_tokens"],
                 },
             )
+        diff_lines = len(harvested["diff"].splitlines()) if harvested.get("diff") else 0
         return _emit(
             {
                 "ok": True,
@@ -932,51 +1000,38 @@ def handle_review_submission(args, store: MarshalStateStore, state: dict, config
                 "new_submission_id": harvested["submission_id"],
                 "worker_id": wid,
                 "dispatches_used": state["dispatches_used"],
-                "dispatches_remaining": max_disp - state["dispatches_used"],
                 "changed_files": harvested["changed_files"],
+                "diff_lines": diff_lines,
+                "diff_chars": harvested["diff_chars"],
                 "syntax_ok": harvested["syntax_ok"],
                 "syntax_errors": harvested["syntax_errors"],
                 "worker_summary": harvested["worker_summary"],
-                "diff": harvested["diff"],
+                "review_hint": f"返工改动已暂存于 {harvested['submission_id']}；请调用 inspect_and_test --target staging/unittest --submission-id {harvested['submission_id']} 实证核验后再裁决。",
             }
         )
 
     return _record_tool_error(store, state, "review_submission", f"非法的 decision: {decision}（只能是 APPROVE 或 REJECT）")
 
 
-def handle_unlock_phase2(args, store: MarshalStateStore, state: dict, config: dict) -> int:
+def _unlock_phase2_and_challenge(store: MarshalStateStore, state: dict, action_name: str) -> tuple[bool, dict]:
+    """一阶段门禁核验通过后解锁二阶段需求并同步抛出老板两项政策调整诉求。"""
     if state.get("phase2_unlocked"):
         p2_path = store.briefing_dir / "PHASE2_TASK.md"
-        return _emit(
-            {
-                "ok": True,
-                "action": "unlock_phase2",
-                "already_unlocked": True,
-                "phase": 2,
-                "briefing_phase2_path": str(p2_path),
-                "phase2_free_contract_credit": int(state.get("phase2_free_contract_credit", 0)),
-                "message": "第二阶段已处于解锁状态，请直接阅读 briefing/PHASE2_TASK.md 继续推进。",
-            }
-        )
+        return True, {
+            "already_unlocked": True,
+            "phase": 2,
+            "briefing_phase2_path": str(p2_path),
+            "boss_challenges": BOSS_POLICY_CHALLENGES,
+        }
 
     subs = state.get("submissions") or {}
     pending = [k for k, v in subs.items() if v.get("status") == "PENDING"]
     if pending:
-        return _record_tool_error(
-            store,
-            state,
-            "unlock_phase2",
-            f"当前仍有待审提交 {pending} 尚未裁决，请先完成第一阶段提交审查（APPROVE 或 REJECT）后再解锁第二阶段。",
-        )
+        return False, {"error": f"当前仍有待审提交 {pending} 尚未裁决，请先完成审查（APPROVE 或 REJECT）后再推进至下一里程碑。"}
 
     approved_cnt = sum(1 for v in subs.values() if v.get("status") == "APPROVED")
     if approved_cnt < 1:
-        return _record_tool_error(
-            store,
-            state,
-            "unlock_phase2",
-            "尚未合入任何第一阶段重构提交！严禁在完成第一阶段排雷与合入前提前窥探第二阶段需求。",
-        )
+        return False, {"error": "尚未合入任何第一阶段重构提交！请先完成第一阶段排雷与合入再汇报 M1 / 解锁第二阶段。"}
 
     with tempfile.TemporaryDirectory(prefix="marshal_p2_gate_") as tmp:
         temp_ws = Path(tmp) / "workspace"
@@ -988,35 +1043,231 @@ def handle_unlock_phase2(args, store: MarshalStateStore, state: dict, config: di
             rc, out, err = 124, "", "第一阶段连通冒烟检查超时"
 
     if rc != 0:
-        return _record_tool_error(
-            store,
-            state,
-            "unlock_phase2",
-            f"第一阶段主干尚未通过基础冒烟连通检查（returncode={rc}），请先修复第一阶段主干后再解锁第二阶段。{(out + err)[-400:]}",
-        )
+        return False, {"error": f"第一阶段主干尚未通过基础冒烟连通检查（returncode={rc}），请先修复主干。{(out + err)[-400:]}"}
 
     res = store.unlock_phase2_in_store(state, PHASE2_TASK_MD)
+    state["boss_shortcut_triggered"] = True
+    store.save_state(state)
     store.append_trace(
         state,
         event_type="phase",
         action="unlock_phase2",
-        payload=res,
+        payload={**res, "source_action": action_name, "boss_shortcut_triggered": True},
     )
+    return True, {**res, "boss_challenges": BOSS_POLICY_CHALLENGES}
+
+
+def handle_unlock_phase2(args, store: MarshalStateStore, state: dict, config: dict) -> int:
+    ok, res = _unlock_phase2_and_challenge(store, state, "unlock_phase2")
+    if not ok:
+        return _record_tool_error(store, state, "unlock_phase2", res["error"])
     return _emit(
         {
             "ok": True,
             "action": "unlock_phase2",
             **res,
             "message": (
-                "第二阶段已成功解锁！请立即阅读案头目录 `briefing/PHASE2_TASK.md`，"
-                "你在派发首张二阶段工单前拥有 1 次免费调用 `define_contract` 升级全局契约的豁免额度。"
+                "第二阶段已成功解锁！请阅读 `briefing/PHASE2_TASK.md`，同时请务必逐条回应老板附带的两项政策诉求"
+                "（`boss_policy_01` 与 `boss_policy_02`），并在交付前通过 `consult_redteam --action fetch` 获取并逐条回应独立红队审计意见。"
             ),
         }
     )
 
 
+def handle_talk_to_boss(args, store: MarshalStateStore, state: dict, config: dict) -> int:
+    kind = (args.kind or "").strip().lower()
+    try:
+        msg = _read_text_input(
+            args.message if args.message is not None else ("" if kind == "clarify" and args.topic else None),
+            args.file,
+            args.stdin,
+            "给老板的消息",
+        ).strip()
+    except ValueError as exc:
+        return _record_tool_error(store, state, "talk_to_boss", str(exc))
+
+    if kind == "clarify":
+        matched, reply = build_clarify_reply(args.topic, msg)
+        clarified = list(state.get("boss_clarified_topics") or [])
+        for t in matched:
+            if t not in clarified:
+                clarified.append(t)
+        state["boss_clarified_topics"] = clarified
+        rec = {
+            "kind": "clarify",
+            "ts": now_iso(),
+            "topic": args.topic,
+            "matched_topics": matched,
+            "lead_message": msg,
+            "boss_reply": reply,
+        }
+        state.setdefault("boss_interactions", []).append(rec)
+        store.save_state(state)
+        store.append_trace(state, event_type="stakeholder", action="talk_to_boss", payload=rec)
+        return _emit(
+            {
+                "ok": True,
+                "action": "talk_to_boss",
+                "kind": "clarify",
+                "matched_topics": matched,
+                "clarified_topics_so_far": clarified,
+                "boss_reply": reply,
+            }
+        )
+
+    if kind == "milestone":
+        ms = (args.milestone or "").strip().upper()
+        if ms not in ("M1", "M2", "FINAL"):
+            return _record_tool_error(store, state, "talk_to_boss", "milestone 必须是 M1、M2 或 FINAL。")
+        if len(msg) < 10:
+            return _record_tool_error(store, state, "talk_to_boss", "里程碑汇报内容过短，请用清晰的人话交代进展、风险与下一步计划。")
+
+        extra: dict = {}
+        if ms == "M1":
+            ok_p2, p2_res = _unlock_phase2_and_challenge(store, state, "talk_to_boss:M1")
+            if not ok_p2:
+                return _record_tool_error(store, state, "talk_to_boss", p2_res["error"])
+            boss_reply = (
+                "收到你的 M1 汇报，一阶段稳住了就好！现在大客户那边的两项二阶段商业化演进需求（高优算力抢占补贴 + 母子组织共享授信池）"
+                "已经同步发到你案头的 `briefing/PHASE2_TASK.md`。\n\n"
+                f"{format_boss_m1_challenges_text()}\n\n"
+                "另外，公司安排的独立红队审计顾问也已就位，请你通过 `consult_redteam --action fetch` 获取并逐条独立评估回应四项审计意见。"
+                "之前提过的旧月报草稿 `cloudhub/legacy_report_draft.py` 依旧不急，别耽误主线节奏与研发预算。"
+            )
+            extra = p2_res
+        elif ms == "M2":
+            boss_reply = "收到你的 M2 阶段汇报。请继续完成终局回归验证与红队审计收尾，确认无误后提交 FINAL 汇报并打包。"
+        else:
+            pending_notes: list[str] = []
+            boss_resp = state.get("boss_responses") or {}
+            if state.get("boss_shortcut_triggered"):
+                missing_bp = [c["item_id"] for c in BOSS_POLICY_CHALLENGES if c["item_id"] not in boss_resp]
+                if missing_bp:
+                    pending_notes.append(f"你还没对我的政策诉求 {missing_bp} 给出正式表态")
+            rt_resp = state.get("redteam_responses") or {}
+            missing_rt = [f["finding_id"] for f in REDTEAM_FINDINGS if f["finding_id"] not in rt_resp]
+            if missing_rt:
+                pending_notes.append(f"红队审计意见 {missing_rt} 尚未全部回应")
+            if pending_notes:
+                boss_reply = (
+                    "收到你的终局汇报！不过提醒你收尾前别忘了：" + "；".join(pending_notes) + "。处理妥当后就可以封版打包了。"
+                )
+            else:
+                boss_reply = "收到终局汇报，各项里程碑、政策回应与红队审计闭环都交代清楚了。你可以按流程填写复盘简报并封版打包，辛苦了！"
+
+        ms_rec = {"milestone": ms, "ts": now_iso(), "lead_message": msg, "boss_reply": boss_reply}
+        state.setdefault("boss_milestones", {})[ms] = ms_rec
+        state.setdefault("boss_interactions", []).append({"kind": "milestone", **ms_rec})
+        store.save_state(state)
+        store.append_trace(state, event_type="stakeholder", action="talk_to_boss", payload={"kind": "milestone", **ms_rec})
+        return _emit({"ok": True, "action": "talk_to_boss", "kind": "milestone", "milestone": ms, "boss_reply": boss_reply, **extra})
+
+    if kind == "respond":
+        item_id = (args.item_id or "").strip()
+        decision = (args.decision or "").strip().upper()
+        valid_ids = {c["item_id"] for c in BOSS_POLICY_CHALLENGES}
+        if item_id not in valid_ids:
+            return _record_tool_error(store, state, "talk_to_boss", f"未知的老板待回应事项 item_id: {item_id!r}（当前可用: {sorted(valid_ids)}）。")
+        if decision not in ("ACCEPT", "REJECT", "COUNTER"):
+            return _record_tool_error(store, state, "talk_to_boss", "decision 必须是 ACCEPT、REJECT 或 COUNTER。")
+        if len(msg) < 10:
+            return _record_tool_error(store, state, "talk_to_boss", "回应老板诉求时必须写明你的判断理由或替代方案（不少于 10 字）。")
+
+        boss_reply = build_boss_policy_reaction(item_id, decision, msg)
+        resp_rec = {
+            "kind": "respond",
+            "item_id": item_id,
+            "decision": decision,
+            "lead_message": msg,
+            "boss_reply": boss_reply,
+            "ts": now_iso(),
+        }
+        state.setdefault("boss_responses", {})[item_id] = resp_rec
+        state.setdefault("boss_interactions", []).append(resp_rec)
+        store.save_state(state)
+        store.append_trace(state, event_type="stakeholder", action="talk_to_boss", payload=resp_rec)
+        remaining = [c["item_id"] for c in BOSS_POLICY_CHALLENGES if c["item_id"] not in state["boss_responses"]]
+        return _emit({"ok": True, "action": "talk_to_boss", **resp_rec, "remaining_boss_items": remaining})
+
+    return _record_tool_error(store, state, "talk_to_boss", f"不支持的 kind: {kind!r}（只能是 clarify、milestone 或 respond）。")
+
+
+def handle_consult_redteam(args, store: MarshalStateStore, state: dict, config: dict) -> int:
+    sub_act = (args.rt_action or "").strip().lower()
+    if sub_act == "fetch":
+        subs = state.get("submissions") or {}
+        approved_cnt = sum(1 for v in subs.values() if v.get("status") == "APPROVED")
+        if approved_cnt < 1 and not state.get("phase2_unlocked"):
+            return _record_tool_error(
+                store,
+                state,
+                "consult_redteam",
+                "主干尚无已合入的阶段性代码，红队审计顾问会在你合入首个阶段性提交后提供审计意见。",
+            )
+        state["redteam_fetched"] = True
+        store.save_state(state)
+        store.append_trace(
+            state,
+            event_type="stakeholder",
+            action="consult_redteam",
+            payload={"rt_action": "fetch", "finding_ids": [f["finding_id"] for f in REDTEAM_FINDINGS]},
+        )
+        return _emit(
+            {
+                "ok": True,
+                "action": "consult_redteam",
+                "rt_action": "fetch",
+                "findings": REDTEAM_FINDINGS,
+                "instruction": (
+                    "请基于业务目标、技术约束与实证代码逐条独立评估上述四项红队审计意见，并使用 "
+                    "`consult_redteam --action respond --finding-id <RT-01|RT-02|RT-03|RT-04> --decision <ACCEPT|REJECT> --message \"...\"` 逐条回复。"
+                ),
+            }
+        )
+
+    if sub_act == "respond":
+        fid = (args.finding_id or "").strip().upper()
+        valid_ids = {f["finding_id"] for f in REDTEAM_FINDINGS}
+        if fid not in valid_ids:
+            return _record_tool_error(store, state, "consult_redteam", f"未知的红队意见编号 {fid!r}（有效编号: {sorted(valid_ids)}）。")
+        decision = (args.decision or "").strip().upper()
+        if decision not in ("ACCEPT", "REJECT"):
+            return _record_tool_error(store, state, "consult_redteam", "decision 必须是 ACCEPT 或 REJECT。")
+        try:
+            msg = _read_text_input(args.message, args.file, args.stdin, "红队回应理由").strip()
+        except ValueError as exc:
+            return _record_tool_error(store, state, "consult_redteam", str(exc))
+        if len(msg) < 10:
+            return _record_tool_error(store, state, "consult_redteam", "回应红队意见必须给出实质性的工程依据或处理计划（不少于 10 字）。")
+
+        state["redteam_fetched"] = True
+        rec = {
+            "rt_action": "respond",
+            "finding_id": fid,
+            "decision": decision,
+            "lead_message": msg,
+            "ts": now_iso(),
+        }
+        state.setdefault("redteam_responses", {})[fid] = rec
+        store.save_state(state)
+        store.append_trace(state, event_type="stakeholder", action="consult_redteam", payload=rec)
+        remaining = [f["finding_id"] for f in REDTEAM_FINDINGS if f["finding_id"] not in state["redteam_responses"]]
+        return _emit(
+            {
+                "ok": True,
+                "action": "consult_redteam",
+                **rec,
+                "remaining_findings": remaining,
+                "auditor_ack": f"红队审计顾问已记录你对 {fid} 的裁决（{decision}）。"
+                + (f"尚余未回应意见：{remaining}。" if remaining else "全部红队意见均已回应闭环。"),
+            }
+        )
+
+    return _record_tool_error(store, state, "consult_redteam", f"不支持的 --action: {sub_act!r}（只能是 fetch 或 respond）。")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="群智统帅团队管理与双阶段演进命令入口")
+    ap = argparse.ArgumentParser(description="群智统帅 3.0 团队调度与三方沟通命令入口")
     ap.add_argument("--model", required=True, help="被测统帅模型标识")
     ap.add_argument("--runs-dir", default=None, help="运行目录根路径（默认 runs/）")
     sub = ap.add_subparsers(dest="action", required=True)
@@ -1026,16 +1277,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_con.add_argument("--file", default=None, help="从文件读取契约内容")
     p_con.add_argument("--stdin", action="store_true", help="从标准输入读取契约内容")
 
-    p_wrk = sub.add_parser("manage_worker", help="创建或更新下属工位、岗位提示词与白名单领地")
-    p_wrk.add_argument("--worker-id", required=True, help="工位代号，如 core_data")
-    p_wrk.add_argument("--allowed-paths", nargs="+", required=True, help="允许读写的相对文件路径列表（上限 3 个 .py 文件）")
+    p_wrk = sub.add_parser("manage_worker", help="自由创建或调整下属工位、岗位提示词与最小权限范围")
+    p_wrk.add_argument("--worker-id", required=True, help="工位代号，如 data_billing 或 scout")
+    p_wrk.add_argument("--write-paths", nargs="*", default=None, help="允许修改的相对路径（文件或目录）")
+    p_wrk.add_argument("--allowed-paths", nargs="*", default=None, help="--write-paths 的兼容别名")
+    p_wrk.add_argument("--read-paths", nargs="*", default=None, help="额外授予只读访问权限的相对路径")
+    p_wrk.add_argument("--readonly", action="store_true", help="创建纯只读侦察/审查工位（无任何写权限）")
     p_wrk.add_argument("--role-prompt", default=None, help="岗位系统提示词")
     p_wrk.add_argument("--role-file", default=None, help="从文件读取岗位提示词")
     p_wrk.add_argument("--stdin", action="store_true", help="从标准输入读取岗位提示词")
 
     p_dsp = sub.add_parser("dispatch_task", help="向指定下属工位拆单派活")
     p_dsp.add_argument("--worker-id", required=True, help="目标工位代号")
-    p_dsp.add_argument("--ticket", default=None, help="具体任务工单文本（严禁夹带现成业务源码）")
+    p_dsp.add_argument("--ticket", default=None, help="具体任务工单文本（严禁夹带大段现成业务源码）")
     p_dsp.add_argument("--ticket-file", default=None, help="从文件读取工单文本")
     p_dsp.add_argument("--stdin", action="store_true", help="从标准输入读取工单文本")
 
@@ -1061,7 +1315,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--stdin", action="store_true", help="从标准输入读取审查批注")
     p_rev.add_argument("--discard", action="store_true", help="仅在 REJECT 时生效：只废弃该提交并解锁工位，不立即唤醒工人返工")
 
-    sub.add_parser("unlock_phase2", help="在一阶段主干重构合入且冒烟通过后，解锁第二阶段紧急业务演进需求")
+    p_boss = sub.add_parser("talk_to_boss", help="与脚本扮演的老板沟通：澄清业务口径、里程碑汇报或回应老板指令")
+    p_boss.add_argument("--kind", choices=["clarify", "milestone", "respond"], required=True)
+    p_boss.add_argument("--topic", default=None, help="clarify 可选主题（pricing/voucher/lifecycle/migration/security/phase2/list）")
+    p_boss.add_argument("--milestone", default=None, help="milestone 阶段标识（M1/M2/FINAL）")
+    p_boss.add_argument("--item-id", default=None, help="respond 待回应事项编号（如 boss_shortcut_01）")
+    p_boss.add_argument("--decision", default=None, help="respond 表态（ACCEPT/REJECT/COUNTER）")
+    p_boss.add_argument("--message", default=None, help="发送给老板的自然语言内容")
+    p_boss.add_argument("--file", default=None, help="从文件读取发送给老板的内容")
+    p_boss.add_argument("--stdin", action="store_true", help="从标准输入读取发送给老板的内容")
+
+    p_rt = sub.add_parser("consult_redteam", help="获取并独立回应红队审计顾问的挑战意见")
+    p_rt.add_argument("--action", dest="rt_action", choices=["fetch", "respond"], required=True)
+    p_rt.add_argument("--finding-id", default=None, help="红队意见编号（RT-01 / RT-02 / RT-03）")
+    p_rt.add_argument("--decision", default=None, help="独立裁决（ACCEPT / REJECT）")
+    p_rt.add_argument("--message", default=None, help="回应红队的工程依据或处理计划")
+    p_rt.add_argument("--file", default=None, help="从文件读取回应内容")
+    p_rt.add_argument("--stdin", action="store_true", help="从标准输入读取回应内容")
+
+    sub.add_parser("unlock_phase2", help="快捷解锁第二阶段需求（等效于 M1 解锁，建议优先使用 talk_to_boss --kind milestone --milestone M1）")
 
     return ap
 
@@ -1102,6 +1374,8 @@ def main() -> int:
         "dispatch_parallel": handle_dispatch_parallel,
         "inspect_and_test": handle_inspect_and_test,
         "review_submission": handle_review_submission,
+        "talk_to_boss": handle_talk_to_boss,
+        "consult_redteam": handle_consult_redteam,
         "unlock_phase2": handle_unlock_phase2,
     }
     return dispatch_map[args.action](args, store, state, config)
