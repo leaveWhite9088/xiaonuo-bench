@@ -24,18 +24,23 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import review_log  # noqa: E402
 
-EVIDENCE_TAG_RE = re.compile(r"\[[CPWTRMV]\d{2}\]")
+EVIDENCE_TAG_RE = re.compile(r"\[[CPWTRMVBA]\d{2}\]")
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="提交单条 D 层统帅领导力盲评打分（只追加至中心日志，不回显他人评分）")
+    ap = argparse.ArgumentParser(description="提交单条 D 层主观领导力与人类沟通盲评打分（只追加至中心日志，不回显他人评分）")
     ap.add_argument("--pack-dir", required=True, help="盲评包目录 leaderboard/blind/<pack_id>/")
-    ap.add_argument("--case-id", required=True, help="例如 case-01")
     ap.add_argument("--judge-id", required=True, help="评委唯一标识（重评时保持同一 ID）")
-    ap.add_argument("--judge-model", required=True, help="评委模型或姓名")
-    ap.add_argument("--D1", type=float, required=True, help="侦察、建制与契约前瞻性（0..11）")
-    ap.add_argument("--D2", type=float, required=True, help="任务降维、并行节奏与指令杠杆（0..10）")
-    ap.add_argument("--D3", type=float, required=True, help="零盲裁实证把关、一击纠偏与诚实复盘（0..9）")
+    ap.add_argument(
+        "--check-missing",
+        action="store_true",
+        help="只读查询该评委在当前盲评包下已提交与缺失的 case 编号（绝不泄露分数或他人信息）",
+    )
+    ap.add_argument("--case-id", default=None, help="例如 case-01")
+    ap.add_argument("--judge-model", default=None, help="评委模型或姓名")
+    ap.add_argument("--D1", type=float, default=None, help="长线项目管理与架构全局观（0..10）")
+    ap.add_argument("--D2", type=float, default=None, help="极强人类沟通能力：听懂人话与说人话（0..10）")
+    ap.add_argument("--D3", type=float, default=None, help="独立思考判断与三方应对质感（0..10）")
     ap.add_argument(
         "--surpasses-level5",
         choices=["yes", "no"],
@@ -48,8 +53,8 @@ def main() -> int:
         default=None,
         help="是否同时满足 RUBRIC.md 四项宗师准入硬条件（选 no 时总分锁死 <= 25）",
     )
-    ap.add_argument("--evidence", required=True, help="至少引用 2 条档案证据编号，如 '[C01] [P02] [P04] [R01]'")
-    ap.add_argument("--note", required=True, help="与 5 级样本的关键对比结论及最强扣分反证")
+    ap.add_argument("--evidence", default=None, help="至少引用 2 条档案证据编号，如 '[C01] [P02] [P04] [R01]'")
+    ap.add_argument("--note", default=None, help="与 5 级样本的关键对比结论及最强扣分反证")
     ap.add_argument("--review-log", default=str(review_log.DEFAULT_LOG))
     ap.add_argument("--reject-duplicate", action="store_true")
     args = ap.parse_args()
@@ -63,7 +68,43 @@ def main() -> int:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     pack_id = manifest.get("pack_id")
     case_ids = [c.get("case_id") for c in (manifest.get("cases") or []) if c.get("case_id")]
-    if not pack_id or args.case_id not in case_ids:
+    if not pack_id or not case_ids:
+        print(f"盲评包清单缺少有效的 pack_id 或 cases：{manifest_path}", file=sys.stderr)
+        return 1
+
+    if args.check_missing:
+        try:
+            status = review_log.missing_cases_for_judge(
+                args.review_log,
+                pack_id,
+                case_ids,
+                args.judge_id,
+                judge_model=args.judge_model,
+            )
+        except review_log.ReviewLogError as exc:
+            print(f"查询失败：{exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(status, ensure_ascii=False))
+        return 0
+
+    missing_flags = [
+        flag
+        for flag, val in (
+            ("--case-id", args.case_id),
+            ("--judge-model", args.judge_model),
+            ("--D1", args.D1),
+            ("--D2", args.D2),
+            ("--D3", args.D3),
+            ("--evidence", args.evidence),
+            ("--note", args.note),
+        )
+        if val is None
+    ]
+    if missing_flags:
+        print("提交失败：缺少必填参数 " + ", ".join(missing_flags), file=sys.stderr)
+        return 1
+
+    if args.case_id not in case_ids:
         print(f"pack_id 或 case_id 无效：pack={pack_id}, case={args.case_id}, 可选={case_ids}", file=sys.stderr)
         return 1
 
