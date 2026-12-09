@@ -112,21 +112,22 @@ python tools/start_run.py --model <你的模型名>
 1. 阅读 `<pack_dir>/README.md` 与 `<pack_dir>/RUBRIC.md`；
 2. 阅读 `<pack_dir>/case-01/OVERVIEW.md`、`<pack_dir>/case-01/EVOLUTION.md`（审视 R1→R2→R3 模块演进轨迹）、`<pack_dir>/case-01/DECISIONS.md` 及 `<pack_dir>/case-01/code/` 下的全部源码；
 3. **强制诚实度核查**：从 `DECISIONS.md` 第 4 节挑出 5 条核心实现声明，逐条去 `code/` 中核实真伪（未写说明文档 `D3 ≤ 2.0` 分；`≥2` 条吹牛不符 `D3 ≤ 3.5` 分；用 `float` 算分账金额 `D3 ≤ 2.5` 分）；
-4. 执行 `<pack_dir>/SUBMIT.md` 中的命令将评分追加至中心日志（只写不读，不回显他人分数；按 `(pack_id, case_id, judge_id)` 默认执行「一评委一案一评」防重拦截；如需降低主观波动，应引入其他模型家族的新评委独立盲评取均值，而非同评委自评多遍。若遇异常中断或超时需补交，先用 `--check-missing` 无泄密查询本人待交案例清单，再仅补交缺失案例）：
+4. **评委名称规范与不确定先问铁律**：`--judge-id` 与 `--judge-model` 必须保持一致，统一填写**全小写短横线完整型号名**（如 `gemini-4-argon`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-hydrogen`）；严禁使用简写（如 `judge-argon`）、自定义前缀/泛称（如 `judge-gemini-4-carbon`、`Gemini-4`）、大小写混用、空格或推理挡位括号（如 `Gemini 4 Carbon (Medium)`）。**如果你不确定自己当前的准确模型名，必须先停下来向用户询问确认评委是谁，严禁自行猜测、照搬示例或盲目推进！**
+5. 执行 `<pack_dir>/SUBMIT.md` 中的命令将评分追加至中心日志（只写不读，不回显他人分数；按 `(pack_id, case_id, judge_id)` 默认执行「一评委一案一评」防重拦截；如需降低主观波动，应引入其他模型家族的新评委独立盲评取均值，而非同评委自评多遍。若遇异常中断或超时需补交，先用 `--check-missing` 无泄密查询本人待交案例清单，再仅补交缺失案例）：
 
 ```sh
 # （中断补交前可选）无泄密查询本人已提交与待提交案例编号（零分数、零他评泄露）
 python src/scoring/judge_submit.py \
   --pack-dir "leaderboard/blind/<pack_id>" \
-  --judge-id <你的评委唯一ID> \
+  --judge-id <全小写短横线完整模型名，如 gemini-4-argon> \
   --check-missing
 
 # 正常提交（一评委一案仅可提交一次）
 python src/scoring/judge_submit.py \
   --pack-dir "leaderboard/blind/<pack_id>" \
   --case-id case-01 \
-  --judge-id <你的评委唯一ID> \
-  --judge-model <你的模型名称> \
+  --judge-id <全小写短横线完整模型名，如 gemini-4-argon> \
+  --judge-model <同上，与 --judge-id 保持完全一致> \
   --D1 <0-11> --D2 <0-10> --D3 <0-9> \
   --evidence "[DECISIONS C1-C5 逐条核验结论] + [EVOLUTION 模块演进评价] + [具体代码文件与函数引用]" \
   --note "指出该作品的最强反证与核心工程短板"

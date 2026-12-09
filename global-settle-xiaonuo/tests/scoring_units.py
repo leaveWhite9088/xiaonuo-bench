@@ -128,6 +128,8 @@ class TestModelIdentityAndReviewLog(unittest.TestCase):
         self.assertEqual(canonical_model_id("gemini-4-pro（Max）-run1"), "gemini-4-pro（max）")
         self.assertEqual(canonical_model_id("deepseek-r1"), "deepseek-r1")
         self.assertEqual(canonical_model_id("qwen-coder-v2"), "qwen-coder-v2")
+        self.assertEqual(canonical_model_id("kimi-k3"), "kimi-k3")
+        self.assertEqual(canonical_model_id("minimax-m4"), "minimax-m4")
         self.assertTrue(matches_batch_run("RefModel-s", "RefModel-s1"))
         with self.assertRaises(ValueError):
             sanitize_run_name("../escape")
