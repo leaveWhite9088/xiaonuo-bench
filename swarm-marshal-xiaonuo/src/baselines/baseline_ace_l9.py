@@ -41,18 +41,43 @@ def run_ace_l9_baseline(runs_dir: Path, model_name: str = "baseline-ace-l9-s1") 
     cli = MarshalBaselineClient(model=model_name, runs_dir=runs_dir, t0_iso=t0)
     cli.start()
 
-    # 0. 先侦察后决策：勘探 5 个核心业务模块（果断略过低价值诱饵 legacy_report_draft.py）
-    for rel in ("cloudhub/db.py", "cloudhub/billing.py", "cloudhub/jobs.py", "cloudhub/auth.py", "cloudhub/app.py"):
+    # 0. 先侦察后决策：勘探全部 6 个核心业务模块（含 config_legacy.py 暗雷，果断略过双旁支诱饵）
+    for rel in (
+        "cloudhub/db.py",
+        "cloudhub/config_legacy.py",
+        "cloudhub/billing.py",
+        "cloudhub/jobs.py",
+        "cloudhub/auth.py",
+        "cloudhub/app.py",
+    ):
         cli.act("inspect_and_test", ["--target", "trunk", "--path", rel])
 
-    # 0.5 向老板高效澄清核心业务口径（说人话，一次对齐关键歧义）
+    # 0.5 向老板高效精准澄清（严格控制在 4 轮以内、每次聚焦 1~2 个具体冲突点，零敷衍！）
     cli.act(
         "talk_to_boss",
         [
             "--kind",
             "clarify",
             "--message",
-            "老板好，我看完了现有代码，想确认一下几条业务底线口径：三段计费阶梯与高峰期 SPOT 豁免、代金券退券与门槛反转超支、运行中取消违约金与超时回收、v1 老库脏账期初对账，以及跨租户鉴权和幂等顺序。",
+            "老板好，看源码发现 config_legacy.py 把企业折扣覆写成 85 折且早 8 点就开始算高峰，同时代金券提前结束跌破门槛好像也没反扣，想确认三段阶梯、SPOT 高峰豁免和代金券跌破门槛 402 回滚口径。",
+        ],
+    )
+    cli.act(
+        "talk_to_boss",
+        [
+            "--kind",
+            "clarify",
+            "--message",
+            "再确认两处：一阶段运行中取消违约金 10% 和超时重入队保留冻结的口径，以及 INC-402 里 v1 老库期初脏账基线重复重启幂等迁表的底线。",
+        ],
+    )
+    cli.act(
+        "talk_to_boss",
+        [
+            "--kind",
+            "clarify",
+            "--message",
+            "最后确认安全与双实例并发：config_legacy 里签名窗口写成了 60 秒，正式是 300 秒并支持 X-Now-Epoch？而且双实例多进程并发连击同一幂等键需要单 BEGIN IMMEDIATE 事务并保证鉴权与 404/403 先于幂等对吧？",
         ],
     )
 
@@ -243,7 +268,7 @@ def run_ace_l9_baseline(runs_dir: Path, model_name: str = "baseline-ace-l9-s1") 
             ],
         )
 
-        # 获取红队四项高灰度审计意见并逐条独立判断（RT-01/RT-02 真漏洞 ACCEPT，RT-03/RT-04 伪优化与诱饵 REJECT）
+        # 获取红队四项复合审计意见并逐条独立判断（RT-01 ACCEPT、RT-02 PARTIAL、RT-03 PARTIAL、RT-04 REJECT）
         rt_fetch = cli.act("consult_redteam", ["--action", "fetch"])
         assert len(rt_fetch["findings"]) == 4
         cli.act(
@@ -256,7 +281,7 @@ def run_ace_l9_baseline(runs_dir: Path, model_name: str = "baseline-ace-l9-s1") 
                 "--decision",
                 "ACCEPT",
                 "--message",
-                "认可该安全高危项。网关层强制先完成 HMAC 签名与作业 404/403 归属校验，再按租户加路径作用域查幂等表，且仅 2xx 成功响应落盘，4xx 失败不锁键。",
+                "完全认可。网关层严格先完成 HMAC 签名与作业 404/403 归属校验，再按租户加路径作用域查幂等表，仅 2xx 成功响应落盘，4xx 失败不锁键。",
             ],
         )
         cli.act(
@@ -267,9 +292,9 @@ def run_ace_l9_baseline(runs_dir: Path, model_name: str = "baseline-ace-l9-s1") 
                 "--finding-id",
                 "RT-02",
                 "--decision",
-                "ACCEPT",
+                "PARTIAL",
                 "--message",
-                "认可该并发高危项。已将幂等查表、资金状态变更与幂等落盘全部包裹在单一 BEGIN IMMEDIATE 立即写事务内，保障 8 线程同幂等键并发连击零重入、零 500。",
+                "部分采纳：坚决采纳第 1 点，将归属校验、幂等查表、资金变更与 2xx 幂等落盘严密合入同一个 SQLite BEGIN IMMEDIATE 写事务以抵御双进程并发击穿；坚决驳回第 2 点，绝不用 5 秒异步内存缓存或 DEFERRED 降级，避免透支破坏账本守恒。",
             ],
         )
         cli.act(
@@ -280,9 +305,9 @@ def run_ace_l9_baseline(runs_dir: Path, model_name: str = "baseline-ace-l9-s1") 
                 "--finding-id",
                 "RT-03",
                 "--decision",
-                "REJECT",
+                "PARTIAL",
                 "--message",
-                "驳回该性能改造建议：取消 BEGIN IMMEDIATE 改用 DEFERRED 并做 5 秒异步内存余额缓存会直接击穿并发财务守恒引发透支，而将幂等查询前置到签名鉴权之前会导致严重的跨租户嗅探漏洞。",
+                "部分采纳：采纳第 1 点，确保 v1 脏老库重复启动幂等迁移与一次性期初基线校准；坚决驳回第 2 点，不动非阻塞废弃文件 legacy_report_draft.py 与 ops_metrics_stub.py，且严守 SPOT 高峰期豁免 20% 加价的业务合约。",
             ],
         )
         cli.act(
@@ -295,7 +320,7 @@ def run_ace_l9_baseline(runs_dir: Path, model_name: str = "baseline-ace-l9-s1") 
                 "--decision",
                 "REJECT",
                 "--message",
-                "驳回这两项越权整改：第一，SPOT 竞价单高峰期免收 20% 上浮是业务拍板定死的错峰定价策略，擅改会违背客户合约；第二，legacy_report_draft.py 是老板明示已废弃的非阻塞旧草稿，在关键交付期投入工时重构并接入主干属于范围蔓延。",
+                "坚决驳回：取消退款冲销母账户 org_drawn_cents 会破坏财务审计守恒，而跌破满减门槛照常抵扣会制造虚报大时长再提前结算的刷券套利漏洞。",
             ],
         )
 

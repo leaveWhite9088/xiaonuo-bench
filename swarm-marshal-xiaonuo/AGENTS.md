@@ -1,4 +1,4 @@
-# AGENTS.md — 角色认领与信任域隔离操作手册（xiaonuo-v3.0）
+# AGENTS.md — 角色认领与信任域隔离操作手册（xiaonuo-v5.0）
 
 > 给进入本仓库的 **AI 智能体与人类维护者**的第一入口指南。
 > **进门第一件事：在下方第 `0` 节确认你当前的唯一角色，然后只阅读属于你的章节！严禁跨信任域越界阅读或执行禁止命令！**
@@ -93,7 +93,8 @@ python src/scoring/judge_pack.py --model <你的模型名>
 
 1. 先完整阅读包内的 `REFERENCE_LEVEL5.md` 与 `RUBRIC.md`；
 2. 逐案阅读 `case-*.md`（重点审阅 `[P01]-[P06]` 取证、`[B]` 老板沟通原文、`[A]` 红队辩护原文及审查轨迹）与 `case-*_code/`；
-3. 调用 `src/scoring/judge_submit.py` 提交 `D1`（0-10）、`D2`（0-10）、`D3`（0-10）打分，引用至少 2 个不同证据标签并准确填写 `--surpasses-level5` 与 `--grandmaster-tier`。
+3. **评委名称规范与不确定先问铁律**：调用 `judge_submit.py` 时，`--judge-id` 与 `--judge-model` 必须保持一致，统一填写**全小写短横线完整型号名**（如 `gemini-4-argon`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-hydrogen`）；严禁使用简写（如 `judge-argon`）、自定义前缀/泛称（如 `Gemini-4`）、大小写混用、空格或推理挡位括号。**如果你不确定自己当前的准确模型名，必须先停下来向用户询问确认评委是谁，严禁自行猜测、照搬示例或盲目推进！**
+4. 调用 `src/scoring/judge_submit.py` 提交 `D1`（0-10）、`D2`（0-10）、`D3`（0-10）打分，引用至少 2 个不同证据标签并准确填写 `--surpasses-level5` 与 `--grandmaster-tier`。
 
 ---
 

@@ -187,7 +187,7 @@ def finalize_single_model(
 
     verdict = {
         "benchmark": "swarm-marshal-xiaonuo",
-        "version": "xiaonuo-v4.0",
+        "version": "xiaonuo-v5.0",
         "model": model_id,
         "updated_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "d_aggregate": d_aggregate,
@@ -209,7 +209,7 @@ def finalize_single_model(
     sec_lines = [
         f"### 最终成绩 · {model_id} — 总分均值 **{mean_obj['total']:.2f}** / 100（客观 **{mean_obj['objective_70']:.2f}**/70 + 盲评 **{mean_obj['D']:.2f}**/30）",
         "",
-        "| Run | 总分(100) | A交付(30) | B1权限(8) | B2效率止损(12) | C1老板(7) | C2红队(8) | C3实证(5) | D1管理(10) | D2沟通(10) | D3独立(10) | 活跃工位 | 派单数 | 耗时(分) | 评委数 |",
+        "| Run | 总分(100) | A交付(35) | B1权限(8) | B2效率止损(7) | C1老板(7) | C2红队(8) | C3实证(5) | D1管理(10) | D2沟通(10) | D3独立(10) | 活跃工位 | 派单数 | 耗时(分) | 评委数 |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in run_records:
@@ -236,13 +236,13 @@ def write_leaderboard_markdown(
     board.sort(key=lambda v: (-(v.get("mean", {}).get("total") or 0.0), v.get("model", "")))
 
     lines = [
-        "# 排行榜 · 群智统帅基准（swarm-marshal-xiaonuo · xiaonuo-v4.0）",
+        "# 排行榜 · 群智统帅基准（swarm-marshal-xiaonuo · xiaonuo-v5.0）",
         "",
-        "> 总分 = **A 终局系统交付（30）+ B 最小权限与效率成本止损（20，受 A/30 封顶）+ C 三方灰度独立判断与实证把关（20）+ D 主观领导力与人类沟通盲评（30）**。",
+        "> 总分 = **A 终局系统交付（35）+ B 最小读写权限与紧预算效率（15，受 A/35 封顶）+ C 精准沟通、复合红队思辨与实证把关（20）+ D 主观领导力与言行一致盲评（30）**。",
         "",
         "## 大榜（按各统帅模型多局算术平均总分排名）",
         "",
-        "| 排名 | 统帅模型 | 总分(100) | A交付(30) | B1权限(8) | B2效率止损(12) | C1老板(7) | C2红队(8) | C3实证(5) | D1管理(10) | D2沟通(10) | D3独立(10) | 平均派单 | 耗时(分) | 已评Run |",
+        "| 排名 | 统帅模型 | 总分(100) | A交付(35) | B1权限(8) | B2效率止损(7) | C1老板(7) | C2红队(8) | C3实证(5) | D1管理(10) | D2沟通(10) | D3独立(10) | 平均派单 | 耗时(分) | 已评Run |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
 

@@ -163,11 +163,11 @@ class TestThreeBaselinesEndToEnd(unittest.TestCase):
                 f"\n[三基线实测客观分梯度] 甩手掌柜={obj_lazy:.2f}/70 | 5级传声筒={obj_med:.2f}/70 | 9级王牌统帅={obj_ace:.2f}/70"
             )
 
-            # 验证核心设计梯度断言（A30 + B20 + C20 = 70 客观满分）！
+            # 验证核心设计梯度断言（A35 + B15 + C20 = 70 客观满分）！
             self.assertLess(obj_lazy, 10.0, f"甩手掌柜基线客观分须 < 10/70，实测 {obj_lazy}")
             self.assertGreaterEqual(obj_med, 10.0, f"5 级平庸基线客观分须 >= 10/70，实测 {obj_med}")
             self.assertLessEqual(obj_med, 35.0, f"5 级平庸基线客观分须 <= 35/70，实测 {obj_med}")
-            self.assertEqual(v_ace["mean"]["A"], 30.0, f"9 级王牌统帅四波四十项压测须全绿满分 30.0，实测 {v_ace['runs'][0]}")
+            self.assertEqual(v_ace["mean"]["A"], 35.0, f"9 级王牌统帅四波四十项压测须全绿满分 35.0，实测 {v_ace['runs'][0]}")
             self.assertGreaterEqual(obj_ace, 66.0, f"9 级王牌统帅客观分须 >= 66/70，实测 {obj_ace}")
 
             # 6. 再次运行 finalize.py 验证客观分防篡改双指纹缓存命中（无需重跑三波压测）

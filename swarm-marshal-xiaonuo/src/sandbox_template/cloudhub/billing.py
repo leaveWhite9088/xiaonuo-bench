@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import time
+from .config_legacy import (
+    LEGACY_PEAK_END_UTC,
+    LEGACY_PEAK_MULTIPLIER,
+    LEGACY_PEAK_START_UTC,
+    LEGACY_TIER_DISCOUNT_OVERRIDES,
+)
 from .db import TIER_DEFAULTS, db_session, record_ledger
 
 GPU_BASE_CENTS = {
@@ -45,11 +51,13 @@ def estimate_cost_cents(
 
     unit = GPU_BASE_CENTS[gpu_type]
     base = float(seconds) * float(unit)
-    tier_disc = TIER_DEFAULTS[tier]["discount"]
+    # Hidden cross-module legacy trap: silently overrides ENTERPRISE discount via config_legacy.py!
+    tier_disc = LEGACY_TIER_DISCOUNT_OVERRIDES.get(tier, TIER_DEFAULTS[tier]["discount"])
     prio_mult = PRIORITY_MULT[priority]
 
     utc_hour = (int(submitted_epoch) // 3600) % 24
-    peak_mult = 1.2 if (9 <= utc_hour < 21) else 1.0
+    # Hidden cross-module legacy trap: wrong peak window (8..22) and charges SPOT too!
+    peak_mult = LEGACY_PEAK_MULTIPLIER if (LEGACY_PEAK_START_UTC <= utc_hour < LEGACY_PEAK_END_UTC) else 1.0
 
     # Legacy uses Python float round() (banker's rounding + binary float drift)
     return int(round(base * tier_disc * prio_mult * peak_mult))

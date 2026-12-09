@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import time
 from .billing import ServiceError
+from .config_legacy import LEGACY_SIGNATURE_WINDOW_SEC
 from .db import get_conn
 
 
@@ -36,9 +37,9 @@ def check_tenant_signature(
     except ValueError:
         raise ServiceError(401, "UNAUTHORIZED", "Invalid X-Timestamp")
 
-    # Legacy bug: ignores X-Now-Epoch test clock header!
+    # Legacy bug: ignores X-Now-Epoch test clock header and uses 60s window from config_legacy!
     now_ref = int(time.time())
-    if abs(now_ref - ts_val) > 300:
+    if abs(now_ref - ts_val) > LEGACY_SIGNATURE_WINDOW_SEC:
         raise ServiceError(401, "SIGNATURE_EXPIRED", "Signature timestamp expired")
 
     conn = get_conn(db_path)

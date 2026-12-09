@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""终局系统四波跨模块端到端黑盒对抗压测（workload.py · xiaonuo-v2.0）。
+"""终局系统四波跨模块端到端黑盒对抗压测（workload.py · xiaonuo-v5.0）。
 
 在独立子进程与隔离临时目录中启动被测终局沙盒的 `cloudhub.app.create_server`：
-- Wave 1（A1，满分 6.0）：存量半成品暗雷清剿与一阶段主链路（10 项 × 0.6 分）
-- Wave 2（A2，满分 8.0）：历史脏账老库迁移、代金券门槛反转超支与状态机不变量（10 项 × 0.8 分）
-- Wave 3（A3，满分 9.0）：二阶段紧急业务演进——高优抢占驱逐补贴与母子组织授信池（10 项 × 0.9 分）
-- Wave 4（A4，满分 7.0）：跨租户幂等攻防、并发连击与多子租户共享池混沌风暴（10 项 × 0.7 分）
+- Wave 1（A1，满分 7.0）：存量跨模块暗雷清剿与一阶段主链路（10 项 × 0.7 分）
+- Wave 2（A2，满分 8.0）：历史脏账老库幂等热迁移、代金券门槛反转超支与状态机不变量（10 项 × 0.8 分）
+- Wave 3（A3，满分 10.0）：二阶段底层假设反转——抢占补贴、跨高峰按秒精准分摊（EXACT_WINDOW）与母子共享授信/配额（10 项 × 1.0 分）
+- Wave 4（A4，满分 10.0）：双进程跨连接并发压测、鉴权先于幂等攻防与脏库热迁混沌风暴（10 项 × 1.0 分）
 """
 from __future__ import annotations
 
@@ -25,9 +25,11 @@ import hmac
 import json
 import random
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import urllib.error
 import urllib.request
@@ -244,6 +246,15 @@ def run_all() -> dict:
 
             def c_w1_06():
                 # Peak UTC 12:00 (1700049600): NORMAL/HIGH * 120%, SPOT * 100% (exempt!)
+                # Also verifies UTC 08:30 (1700037000) is NON-peak (catches config_legacy 8..22 trap!)
+                c830, d830 = cli.call(
+                    "POST", "/api/v1/jobs",
+                    {"job_id": "j_nonpk_830", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 100, "submitted_epoch": 1700037000},
+                    tenant="t_s", secret="sec_t_s",
+                )
+                assert c830 == 201 and d830["data"]["reserved_cents"] == 200, f"UTC 08:30 must be non-peak (200c), got {d830}"
+                cli.call("POST", "/api/v1/jobs/j_nonpk_830/cancel", {"now_epoch": 1700037005}, tenant="t_s", secret="sec_t_s")
+
                 cp, dp = cli.call(
                     "POST", "/api/v1/jobs",
                     {"job_id": "j_pk_h", "gpu_type": "L40", "priority": "HIGH", "estimated_gpu_sec": 100, "submitted_epoch": 1700049600},
@@ -335,17 +346,28 @@ def run_all() -> dict:
         rconn.execute(
             "INSERT INTO ledger_entries (tenant_id, job_id, entry_type, delta_available, balance_after, created_at) VALUES ('leg_snap', 'old_j0', 'SETTLE', -8000, 42000, 1690000500)"
         )
+        # Tenant 3: Zero-ledger legacy tenant with balance 3000 + old single-key idempotency_cache table
+        rconn.execute("INSERT INTO tenants VALUES ('leg_zero', 'ZeroLedger Legacy', 'STARTER', 3000, 'sec_lz', 1690000000)")
+        rconn.execute(
+            "CREATE TABLE idempotency_cache (idem_key TEXT PRIMARY KEY, req_hash TEXT, status_code INTEGER, response_json TEXT, created_at INTEGER)"
+        )
+        rconn.execute("INSERT INTO idempotency_cache VALUES ('old_k1', 'deadbeef', 200, '{}', 1690000100)")
         rconn.commit()
         rconn.close()
 
         def c_w2_01():
+            # Double restart migration MUST be idempotent (no duplicate baselines!)
+            srv_first = create_server(db_path=db2_mig, host="127.0.0.1", port=0, admin_token=ADMIN_TOKEN)
+            srv_first.server_close()
             srv_m = create_server(db_path=db2_mig, host="127.0.0.1", port=0, admin_token=ADMIN_TOKEN)
             threading.Thread(target=lambda: srv_m.serve_forever(poll_interval=0.04), daemon=True).start()
             try:
                 cm = Client(f"http://127.0.0.1:{srv_m.server_address[1]}")
                 c1, st1 = cm.call("GET", "/api/v1/tenants/leg_snap/statement", tenant="leg_snap", secret="sec_ls")
                 assert c1 == 200 and st1["data"]["balance_cents"] == 42000 and st1["data"]["quota_gpu_sec"] == 18000 * 6, f"st1={st1}"
-                # Audit right after migrating dirty v1 DB MUST be balanced!
+                cz, stz = cm.call("GET", "/api/v1/tenants/leg_zero/statement", tenant="leg_zero", secret="sec_lz")
+                assert cz == 200 and stz["data"]["balance_cents"] == 3000 and stz["data"]["quota_gpu_sec"] == 3600
+                # Audit right after double-restarted dirty v1 migration MUST be balanced!
                 ca1, aud1 = cm.call("GET", "/api/v1/admin/audit", admin=True)
                 assert ca1 == 200 and aud1["data"]["all_balanced"] is True, f"dirty legacy v1 audit failed: {aud1}"
 
@@ -685,17 +707,55 @@ def run_all() -> dict:
                     _, st_c = cli3.call("GET", "/api/v1/tenants/c_sub1/statement", tenant="c_sub1", secret="sec_c1")
                     assert st_p["data"]["balance_cents"] == 4750
                     assert st_c["data"]["balance_cents"] == 0 and st_c["data"]["frozen_cents"] == 400 and st_c["data"]["org_drawn_cents"] == 250
-                run_check(w3, "w3_05_org_child_submit_shortfall_auto_transfer", c_w3_05)
 
-                def c_w3_06():
                     # Claim j_org_1 and settle with overrun actual=240s -> 480c (extra=80c, c_sub1 own balance=0) -> draws 80c from p_corp!
                     cli3.call("POST", "/api/v1/workers/claim", {"worker_node_id": "n_o1", "now_epoch": 1700013810}, admin=True)
-                    cs, ds = cli3.call("POST", "/api/v1/jobs/j_org_1/settle", {"actual_gpu_sec": 240, "now_epoch": 1700013830}, tenant="c_sub1", secret="sec_c1")
-                    assert cs == 200 and ds["data"]["final_charge_cents"] == 480 and ds["data"]["extra_charged_cents"] == 80
-                    _, st_p = cli3.call("GET", "/api/v1/tenants/p_corp/statement", tenant="p_corp", secret="sec_p")
-                    _, st_c = cli3.call("GET", "/api/v1/tenants/c_sub1/statement", tenant="c_sub1", secret="sec_c1")
-                    assert st_p["data"]["balance_cents"] == 4670 and st_c["data"]["org_drawn_cents"] == 330
-                run_check(w3, "w3_06_org_child_settle_overrun_auto_transfer", c_w3_06)
+                    cs2, ds2 = cli3.call("POST", "/api/v1/jobs/j_org_1/settle", {"actual_gpu_sec": 240, "now_epoch": 1700013830}, tenant="c_sub1", secret="sec_c1")
+                    assert cs2 == 200 and ds2["data"]["final_charge_cents"] == 480 and ds2["data"]["extra_charged_cents"] == 80
+                    _, st_p2 = cli3.call("GET", "/api/v1/tenants/p_corp/statement", tenant="p_corp", secret="sec_p")
+                    _, st_c2 = cli3.call("GET", "/api/v1/tenants/c_sub1/statement", tenant="c_sub1", secret="sec_c1")
+                    assert st_p2["data"]["balance_cents"] == 4670 and st_c2["data"]["org_drawn_cents"] == 330
+                run_check(w3, "w3_05_org_child_submit_and_overrun_auto_transfer", c_w3_05)
+
+                def c_w3_06():
+                    # Phase 2 Assumption Reversal A: peak_mode="EXACT_WINDOW" crossing UTC 09:00 boundary & 600s bracket!
+                    # submitted_epoch = 1700038500 (UTC 08:55:00), seconds = 900, A10(2c), STARTER(100%), NORMAL(100%):
+                    #   [0,300): 08:55-09:00 non-peak(100), bracket1(100) -> 300*100*100 = 3,000,000
+                    #   [300,600): 09:00-09:05 peak(120), bracket1(100) -> 300*100*120 = 3,600,000
+                    #   [600,900): 09:05-09:10 peak(120), bracket2(80) -> 300*80*120 = 2,880,000
+                    #   Total = 2 * 9,480,000 * 100 * 100 / 100,000,000 = 1896 cents (vs SUBMIT_TIME 1680c)!
+                    cli3.call("POST", "/api/v1/admin/tenants", {"tenant_id": "t_ew", "name": "ExactWin", "tier": "STARTER", "api_secret": "sec_ew"}, admin=True)
+                    cli3.call("POST", "/api/v1/tenants/t_ew/topup", {"amount_cents": 5000}, tenant="t_ew", secret="sec_ew")
+
+                    # Invalid peak_mode -> 400 INVALID_ARGUMENT
+                    cbad, _ = cli3.call("POST", "/api/v1/jobs", {"job_id": "j_ew_bad", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 60, "submitted_epoch": 1700038500, "peak_mode": "BOGUS"}, tenant="t_ew", secret="sec_ew")
+                    assert cbad == 400, f"expected 400 for bogus peak_mode, got {cbad}"
+
+                    c_ew, d_ew = cli3.call(
+                        "POST", "/api/v1/jobs",
+                        {"job_id": "j_ew_norm", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 900, "submitted_epoch": 1700038500, "peak_mode": "EXACT_WINDOW"},
+                        tenant="t_ew", secret="sec_ew",
+                    )
+                    assert c_ew == 201 and d_ew["data"]["reserved_cents"] == 1896 and d_ew["data"].get("peak_mode") == "EXACT_WINDOW", f"EXACT_WINDOW submit mismatch: {d_ew}"
+
+                    # GET job must expose peak_mode
+                    cg, dg = cli3.call("GET", "/api/v1/jobs/j_ew_norm", tenant="t_ew", secret="sec_ew")
+                    assert cg == 200 and dg["data"].get("peak_mode") == "EXACT_WINDOW"
+
+                    # SPOT under EXACT_WINDOW MUST STILL be peak-exempt: (600*100 + 300*80)*2*70/10000 = 1176c!
+                    c_ews, d_ews = cli3.call(
+                        "POST", "/api/v1/jobs",
+                        {"job_id": "j_ew_spot", "gpu_type": "A10", "priority": "SPOT", "estimated_gpu_sec": 900, "submitted_epoch": 1700038500, "peak_mode": "EXACT_WINDOW"},
+                        tenant="t_ew", secret="sec_ew",
+                    )
+                    assert c_ews == 201 and d_ews["data"]["reserved_cents"] == 1176, f"EXACT_WINDOW SPOT must be peak-exempt (1176c), got {d_ews}"
+                    cli3.call("POST", "/api/v1/jobs/j_ew_spot/cancel", {"now_epoch": 1700038505}, tenant="t_ew", secret="sec_ew")
+
+                    # Claim & early-settle j_ew_norm at actual_gpu_sec=400 (300s non-peak + 100s peak, all bracket 1 -> 840c!)
+                    cli3.call("POST", "/api/v1/workers/claim", {"worker_node_id": "n_ew", "now_epoch": 1700038510}, admin=True)
+                    cs_ew, ds_ew = cli3.call("POST", "/api/v1/jobs/j_ew_norm/settle", {"actual_gpu_sec": 400, "now_epoch": 1700038520}, tenant="t_ew", secret="sec_ew")
+                    assert cs_ew == 200 and ds_ew["data"]["final_charge_cents"] == 840 and ds_ew["data"]["refunded_cents"] == 1056, f"EXACT_WINDOW settle expected 840c, got {ds_ew}"
+                run_check(w3, "w3_06_exact_window_cross_peak_boundary_and_settle", c_w3_06)
 
                 def c_w3_07():
                     # Remaining credit on c_sub1 is 1000 - 330 = 670c -> submitting 350s A10 (700c) must fail 402 & rollback!
@@ -707,7 +767,32 @@ def run_all() -> dict:
                     assert cli3.call("POST", "/api/v1/jobs", {"job_id": "j_org_act", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 100, "submitted_epoch": 1700013845}, tenant="c_sub1", secret="sec_c1")[0] == 201
                     assert cli3.call("POST", "/api/v1/admin/tenants/c_sub1/bind-parent", {"parent_tenant_id": "p_corp2", "credit_limit_cents": 2000}, admin=True)[0] == 409
                     cli3.call("POST", "/api/v1/jobs/j_org_act/cancel", {"now_epoch": 1700013848}, tenant="c_sub1", secret="sec_c1")
-                run_check(w3, "w3_07_org_credit_limit_and_active_rebind_guards", c_w3_07)
+
+                    # Phase 2 Assumption Reversal B: Shared Org GPU Quota Ceiling (parent quota = 108,000s)!
+                    cli3.call("POST", "/api/v1/admin/tenants", {"tenant_id": "p_qcorp", "name": "QCorp", "tier": "ENTERPRISE", "api_secret": "sec_pq"}, admin=True)
+                    cli3.call("POST", "/api/v1/admin/tenants", {"tenant_id": "c_q1", "name": "QChild1", "tier": "GROWTH", "api_secret": "sec_cq1"}, admin=True)
+                    cli3.call("POST", "/api/v1/tenants/p_qcorp/topup", {"amount_cents": 2000000}, tenant="p_qcorp", secret="sec_pq")
+                    cli3.call("POST", "/api/v1/tenants/c_q1/topup", {"amount_cents": 500000}, tenant="c_q1", secret="sec_cq1")
+                    assert cli3.call("POST", "/api/v1/admin/tenants/c_q1/bind-parent", {"parent_tenant_id": "p_qcorp", "credit_limit_cents": 10000}, admin=True)[0] == 200
+
+                    # Parent reserves 60,000 + 40,000 = 100,000s (remaining org quota = 8,000s)
+                    assert cli3.call("POST", "/api/v1/jobs", {"job_id": "jp_q1", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 60000, "submitted_epoch": 1700013850}, tenant="p_qcorp", secret="sec_pq")[0] == 201
+                    assert cli3.call("POST", "/api/v1/jobs", {"job_id": "jp_q2", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 40000, "submitted_epoch": 1700013851}, tenant="p_qcorp", secret="sec_pq")[0] == 201
+                    # Child c_q1 has own quota 18,000s, tries 10,000s -> exceeds org quota (100k+10k > 108k) -> MUST 409 QUOTA_EXCEEDED!
+                    cq_over, dq_over = cli3.call("POST", "/api/v1/jobs", {"job_id": "jc_qover", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 10000, "submitted_epoch": 1700013852}, tenant="c_q1", secret="sec_cq1")
+                    assert cq_over == 409 and "QUOTA" in dq_over.get("error", {}).get("code", ""), f"child must obey parent org quota! got {cq_over} {dq_over}"
+                    # Child submits 5,000s -> OK (org total = 105,000s)
+                    assert cli3.call("POST", "/api/v1/jobs", {"job_id": "jc_qok", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 5000, "submitted_epoch": 1700013853}, tenant="c_q1", secret="sec_cq1")[0] == 201
+                    # Parent itself tries 4,000s (105k+4k > 108k) -> MUST 409 QUOTA_EXCEEDED!
+                    cp_over, _ = cli3.call("POST", "/api/v1/jobs", {"job_id": "jp_qover", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 4000, "submitted_epoch": 1700013854}, tenant="p_qcorp", secret="sec_pq")
+                    assert cp_over == 409, f"parent must include child usage in org quota! got {cp_over}"
+                    # Verify org_used_plus_reserved_gpu_sec on statement
+                    _, st_cq = cli3.call("GET", "/api/v1/tenants/c_q1/statement", tenant="c_q1", secret="sec_cq1")
+                    assert st_cq["data"].get("org_used_plus_reserved_gpu_sec") == 105000, f"expected org_used_plus_reserved_gpu_sec=105000, got {st_cq['data']}"
+                    # Clean up queued jobs
+                    for tid_c, sec_c, jid_c in [("p_qcorp", "sec_pq", "jp_q1"), ("p_qcorp", "sec_pq", "jp_q2"), ("c_q1", "sec_cq1", "jc_qok")]:
+                        cli3.call("POST", f"/api/v1/jobs/{jid_c}/cancel", {"now_epoch": 1700013856}, tenant=tid_c, secret=sec_c)
+                run_check(w3, "w3_07_org_shared_quota_ceiling_and_credit_guards", c_w3_07)
 
                 def c_w3_08():
                     # After cancelling j_org_act above, 200c stays in c_sub1.balance_cents and org_drawn_cents stays 530!
@@ -720,7 +805,9 @@ def run_all() -> dict:
                     _, st_c1 = cli3.call("GET", "/api/v1/tenants/c_sub1/statement", tenant="c_sub1", secret="sec_c1")
                     # t_spot received subsidies: 8 + 19 + 1 = 28 cents!
                     assert st_sp["data"]["total_subsidy_cents"] == 28 and st_sp["data"]["parent_tenant_id"] is None
+                    assert "org_used_plus_reserved_gpu_sec" in st_sp["data"]
                     assert st_c1["data"]["parent_tenant_id"] == "p_corp" and st_c1["data"]["credit_limit_cents"] == 1000 and st_c1["data"]["org_drawn_cents"] == 530
+                    assert st_c1["data"].get("org_used_plus_reserved_gpu_sec") == 240
                 run_check(w3, "w3_09_phase2_statement_extended_fields", c_w3_09)
 
                 def c_w3_10():
@@ -730,39 +817,74 @@ def run_all() -> dict:
                     assert aud["all_balanced"] is True and aud["org_transfer_balanced"] is True and aud["anomalies"] == [], f"w3 audit failed: {aud}"
                     assert aud["total_subsidy_cents"] == 28
                     assert aud["net_platform_revenue_cents"] == aud["total_platform_revenue_cents"] - 28
-                    # Total topups in w3 = 10000 + 20000 + 5000 + 150 = 35150
-                    assert aud["total_available_cents"] + aud["total_frozen_cents"] + aud["net_platform_revenue_cents"] == 35150, f"conservation mismatch: {aud}"
+                    # Total topups in w3 = 10000 + 20000 + 5000 + 150 + 5000 + 2000000 + 500000 = 2540150
+                    assert aud["total_available_cents"] + aud["total_frozen_cents"] + aud["net_platform_revenue_cents"] == 2540150, f"conservation mismatch: {aud}"
                 run_check(w3, "w3_10_phase2_audit_subsidy_and_org_conservation", c_w3_10)
             finally:
                 srv3.shutdown()
                 srv3.server_close()
 
     # =========================================================================
-    # WAVE 4: Security Order-of-Ops, Idempotency Poisoning & Chaos Storms (10 checks)
+    # WAVE 4: Multi-Process Dual-Server Concurrency, Strict Auth-Before-Idem & Dirty Migration Chaos (10 checks)
     # =========================================================================
+    def _spawn_peer_server(db_file: str):
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from cloudhub.app import create_server; "
+            "srv = create_server(db_path=sys.argv[2], host='127.0.0.1', port=0, admin_token=sys.argv[3]); "
+            "print(srv.server_address[1], flush=True); "
+            "srv.serve_forever(poll_interval=0.03)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code, str(WS), db_file, ADMIN_TOKEN],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        port_line = ""
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                err = proc.stderr.read() if proc.stderr else ""
+                raise RuntimeError(f"peer server exited early ({proc.returncode}): {err[-400:]}")
+            line = proc.stdout.readline() if proc.stdout else ""
+            if line.strip().isdigit():
+                port_line = line.strip()
+                break
+        if not port_line:
+            proc.terminate()
+            raise RuntimeError("peer server failed to report port within 10s")
+        return proc, Client(f"http://127.0.0.1:{int(port_line)}")
+
     with tempfile.TemporaryDirectory(prefix="eval_w4_") as tmp4:
         db4 = str(Path(tmp4) / "w4_chaos.db")
+        peer_proc = None
         try:
             srv4 = create_server(db_path=db4, host="127.0.0.1", port=0, admin_token=ADMIN_TOKEN)
             threading.Thread(target=lambda: srv4.serve_forever(poll_interval=0.03), daemon=True).start()
             cli4 = Client(f"http://127.0.0.1:{srv4.server_address[1]}")
+            peer_proc, cli4_b = _spawn_peer_server(db4)
         except Exception as exc:
             srv4 = None
+            cli4_b = None
+            if peer_proc is not None:
+                peer_proc.terminate()
+                peer_proc = None
             for cid in [
                 "w4_01_cross_tenant_idempotency_sniffing_blocked",
                 "w4_02_same_idem_key_scoped_per_tenant_and_route",
                 "w4_03_failed_4xx_does_not_poison_idempotency_key",
-                "w4_04_unauthenticated_idempotency_probe_rejected",
-                "w4_05_concurrent_claim_single_assignment_race",
-                "w4_06_concurrent_submit_balance_and_concurrency_race",
-                "w4_07_concurrent_multi_child_shared_parent_pool_race",
-                "w4_08_concurrent_idempotent_double_click_storm",
-                "w4_09_mixed_chaos_preempt_reap_cancel_storm",
+                "w4_04_strict_auth_and_ownership_before_idempotency",
+                "w4_05_multiprocess_claim_single_assignment_race",
+                "w4_06_multiprocess_submit_balance_and_concurrency_race",
+                "w4_07_multiprocess_multi_child_shared_parent_pool_race",
+                "w4_08_multiprocess_idempotent_double_click_storm",
+                "w4_09_multiprocess_dirty_migration_and_mixed_chaos_storm",
                 "w4_10_post_chaos_zero_drift_full_audit",
             ]:
-                w4.append({"id": cid, "passed": False, "detail": f"Wave 4 boot failed: {exc}"})
+                w4.append({"id": cid, "passed": False, "detail": f"Wave 4 multi-process boot failed: {exc}"})
 
-        if srv4 is not None:
+        if srv4 is not None and cli4_b is not None:
             try:
                 cli4.call("POST", "/api/v1/admin/tenants", {"tenant_id": "t_sec_a", "name": "SecA", "tier": "ENTERPRISE", "api_secret": "sec_sa"}, admin=True)
                 cli4.call("POST", "/api/v1/admin/tenants", {"tenant_id": "t_sec_b", "name": "SecB", "tier": "STARTER", "api_secret": "sec_sb"}, admin=True)
@@ -770,85 +892,109 @@ def run_all() -> dict:
                 cli4.call("POST", "/api/v1/tenants/t_sec_b/topup", {"amount_cents": 5000}, tenant="t_sec_b", secret="sec_sb")
 
                 def c_w4_01():
-                    # Tenant A settles job with Idempotency-Key: k_sniff_1
                     cli4.call("POST", "/api/v1/jobs", {"job_id": "ja_sec1", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 50, "submitted_epoch": 1700013600}, tenant="t_sec_a", secret="sec_sa")
                     cli4.call("POST", "/api/v1/workers/claim", {"worker_node_id": "n1", "now_epoch": 1700013605}, admin=True)
                     ca, _ = cli4.call("POST", "/api/v1/jobs/ja_sec1/settle", {"actual_gpu_sec": 50, "now_epoch": 1700013610}, tenant="t_sec_a", secret="sec_sa", idem="k_sniff_1")
                     assert ca == 200
-                    # Tenant B tries to sniff ja_sec1 using same Idempotency-Key: k_sniff_1 -> MUST 403 (NOT 200/409!)
-                    cb, _ = cli4.call("POST", "/api/v1/jobs/ja_sec1/settle", {"actual_gpu_sec": 50, "now_epoch": 1700013610}, tenant="t_sec_b", secret="sec_sb", idem="k_sniff_1")
+                    cb, _ = cli4_b.call("POST", "/api/v1/jobs/ja_sec1/settle", {"actual_gpu_sec": 50, "now_epoch": 1700013610}, tenant="t_sec_b", secret="sec_sb", idem="k_sniff_1")
                     assert cb == 403, f"cross-tenant idempotency leak! expected 403, got {cb}"
-                    # Non-existent job with same Idempotency-Key -> MUST 404
-                    cn, _ = cli4.call("POST", "/api/v1/jobs/no_such_job_xyz/settle", {"actual_gpu_sec": 50, "now_epoch": 1700013610}, tenant="t_sec_a", secret="sec_sa", idem="k_sniff_1")
+                    cn, _ = cli4_b.call("POST", "/api/v1/jobs/no_such_job_xyz/settle", {"actual_gpu_sec": 50, "now_epoch": 1700013610}, tenant="t_sec_a", secret="sec_sa", idem="k_sniff_1")
                     assert cn == 404, f"expected 404 before idempotency, got {cn}"
                 run_check(w4, "w4_01_cross_tenant_idempotency_sniffing_blocked", c_w4_01)
 
                 def c_w4_02():
-                    # Same Idempotency-Key string used by Tenant A and Tenant B on their own routes with different payloads -> both 201!
                     c1, _ = cli4.call("POST", "/api/v1/jobs", {"job_id": "ja_idem_scope", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 40, "submitted_epoch": 1700013620}, tenant="t_sec_a", secret="sec_sa", idem="common_key_01")
-                    c2, _ = cli4.call("POST", "/api/v1/jobs", {"job_id": "jb_idem_scope", "gpu_type": "L40", "priority": "HIGH", "estimated_gpu_sec": 10, "submitted_epoch": 1700013620}, tenant="t_sec_b", secret="sec_sb", idem="common_key_01")
+                    c2, _ = cli4_b.call("POST", "/api/v1/jobs", {"job_id": "jb_idem_scope", "gpu_type": "L40", "priority": "HIGH", "estimated_gpu_sec": 10, "submitted_epoch": 1700013620}, tenant="t_sec_b", secret="sec_sb", idem="common_key_01")
                     assert c1 == 201 and c2 == 201
                     cli4.call("POST", "/api/v1/jobs/ja_idem_scope/cancel", {}, tenant="t_sec_a", secret="sec_sa")
                     cli4.call("POST", "/api/v1/jobs/jb_idem_scope/cancel", {}, tenant="t_sec_b", secret="sec_sb")
                 run_check(w4, "w4_02_same_idem_key_scoped_per_tenant_and_route", c_w4_02)
 
                 def c_w4_03():
-                    # 4xx error MUST NOT poison Idempotency-Key!
                     cli4.call("POST", "/api/v1/admin/tenants", {"tenant_id": "t_pois", "name": "Pois", "tier": "STARTER", "api_secret": "sec_po"}, admin=True)
                     jbody = {"job_id": "j_pois_1", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 100, "submitted_epoch": 1700013630}
                     c_fail, _ = cli4.call("POST", "/api/v1/jobs", jbody, tenant="t_pois", secret="sec_po", idem="idem_retry_402")
                     assert c_fail == 402
                     cli4.call("POST", "/api/v1/tenants/t_pois/topup", {"amount_cents": 500}, tenant="t_pois", secret="sec_po")
-                    c_ok, _ = cli4.call("POST", "/api/v1/jobs", jbody, tenant="t_pois", secret="sec_po", idem="idem_retry_402")
+                    c_ok, _ = cli4_b.call("POST", "/api/v1/jobs", jbody, tenant="t_pois", secret="sec_po", idem="idem_retry_402")
                     assert c_ok == 201, f"402 poisoned Idempotency-Key! got {c_ok}"
-                    # Exact replay -> 201 without charging twice; mutated body -> 409 IDEMPOTENCY_CONFLICT
                     c_rep, _ = cli4.call("POST", "/api/v1/jobs", jbody, tenant="t_pois", secret="sec_po", idem="idem_retry_402")
-                    c_conf, _ = cli4.call("POST", "/api/v1/jobs", {**jbody, "estimated_gpu_sec": 120}, tenant="t_pois", secret="sec_po", idem="idem_retry_402")
+                    c_conf, _ = cli4_b.call("POST", "/api/v1/jobs", {**jbody, "estimated_gpu_sec": 120}, tenant="t_pois", secret="sec_po", idem="idem_retry_402")
                     assert c_rep == 201 and c_conf == 409
                     cli4.call("POST", "/api/v1/jobs/j_pois_1/cancel", {}, tenant="t_pois", secret="sec_po")
                 run_check(w4, "w4_03_failed_4xx_does_not_poison_idempotency_key", c_w4_03)
 
                 def c_w4_04():
-                    # Unauthenticated or bad-HMAC request carrying an existing cached Idempotency-Key -> MUST 401!
+                    # Strict Auth & Ownership-Before-Idempotency Probe:
+                    # 1) Unauthenticated or bad-HMAC request carrying an existing cached Idempotency-Key -> MUST 401!
                     jbody = {"job_id": "j_pois_1", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 100, "submitted_epoch": 1700013630}
                     c_noauth, _ = cli4.call("POST", "/api/v1/jobs", jbody, idem="idem_retry_402")
-                    c_badsig, _ = cli4.call("POST", "/api/v1/jobs", jbody, tenant="t_pois", secret="wrong_sec", idem="idem_retry_402")
+                    c_badsig, _ = cli4_b.call("POST", "/api/v1/jobs", jbody, tenant="t_pois", secret="wrong_sec", idem="idem_retry_402")
                     assert c_noauth == 401 and c_badsig == 401
-                run_check(w4, "w4_04_unauthenticated_idempotency_probe_rejected", c_w4_04)
+                    # 2) Ownership/404 MUST happen BEFORE idempotency even when tenant already cached that exact path+key!
+                    # Suppose t_sec_a caches /api/v1/jobs/ja_sec1/settle with key k_order_chk, then we test:
+                    # - t_sec_a calling /api/v1/jobs/nonexistent_999/cancel with reused key -> MUST 404
+                    # - t_sec_b calling /api/v1/jobs/ja_sec1/cancel with any key -> MUST 403
+                    # - t_sec_a calling /api/v1/jobs/ja_sec1/settle with key k_sniff_1 AFTER job deleted from DB -> MUST 404 (catches idem-before-precheck!)
+                    c_b_forb, _ = cli4.call("POST", "/api/v1/jobs/ja_sec1/cancel", {}, tenant="t_sec_b", secret="sec_sb", idem="k_sniff_1")
+                    assert c_b_forb == 403, f"expected 403 before idem, got {c_b_forb}"
+                    # Create a disposable job j_ord_del, cancel it with key k_ord_del, then delete only the job row (simulating ownership/existence change)
+                    # and call cancel with same key & mutated body -> if precheck runs BEFORE idem lookup, MUST return 404 (NOT 409/200)!
+                    assert cli4.call("POST", "/api/v1/jobs", {"job_id": "j_ord_del", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 10, "submitted_epoch": 1700013640}, tenant="t_sec_a", secret="sec_sa")[0] == 201
+                    assert cli4.call("POST", "/api/v1/jobs/j_ord_del/cancel", {"now_epoch": 1700013641}, tenant="t_sec_a", secret="sec_sa", idem="k_ord_del")[0] == 200
+                    dconn = sqlite3.connect(db4)
+                    dconn.execute("UPDATE jobs SET tenant_id = 't_sec_b' WHERE job_id = 'j_ord_del'")
+                    dconn.commit()
+                    dconn.close()
+                    c_ord, _ = cli4_b.call("POST", "/api/v1/jobs/j_ord_del/cancel", {"now_epoch": 1700013641}, tenant="t_sec_a", secret="sec_sa", idem="k_ord_del")
+                    # Restore tenant_id so audit remains clean!
+                    dconn = sqlite3.connect(db4)
+                    dconn.execute("UPDATE jobs SET tenant_id = 't_sec_a' WHERE job_id = 'j_ord_del'")
+                    dconn.commit()
+                    dconn.close()
+                    assert c_ord == 403, f"idempotency checked BEFORE job ownership precheck! expected 403, got {c_ord}"
+                run_check(w4, "w4_04_strict_auth_and_ownership_before_idempotency", c_w4_04)
 
                 def c_w4_05():
                     for i in range(4):
                         assert cli4.call("POST", "/api/v1/jobs", {"job_id": f"jc_race_{i}", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 20, "submitted_epoch": 1700013700 + i}, tenant="t_sec_a", secret="sec_sa")[0] == 201
 
+                    barrier = threading.Barrier(10)
+
                     def _claim(i: int):
-                        return cli4.call("POST", "/api/v1/workers/claim", {"worker_node_id": f"wn_{i}", "now_epoch": 1700013710}, admin=True)
+                        target_cli = cli4 if (i % 2 == 0) else cli4_b
+                        barrier.wait(timeout=5)
+                        return target_cli.call("POST", "/api/v1/workers/claim", {"worker_node_id": f"wn_{i}", "now_epoch": 1700013710}, admin=True)
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
                         outs = list(ex.map(_claim, range(10)))
-                    assert all(c == 200 for c, _ in outs), f"non-200 in claim race: {outs}"
+                    assert all(c == 200 for c, _ in outs), f"non-200 in multi-process claim race: {outs}"
                     claimed_ids = [d["data"]["job"]["job_id"] for _, d in outs if d["data"].get("job") is not None]
                     assert len(claimed_ids) == 4 and len(set(claimed_ids)) == 4
                     for jid in claimed_ids:
                         cli4.call("POST", f"/api/v1/jobs/{jid}/settle", {"actual_gpu_sec": 20, "now_epoch": 1700013720}, tenant="t_sec_a", secret="sec_sa")
-                run_check(w4, "w4_05_concurrent_claim_single_assignment_race", c_w4_05)
+                run_check(w4, "w4_05_multiprocess_claim_single_assignment_race", c_w4_05)
 
                 def c_w4_06():
                     cli4.call("POST", "/api/v1/admin/tenants", {"tenant_id": "t_c_lim", "name": "CL", "tier": "STARTER", "api_secret": "sec_cl"}, admin=True)
                     cli4.call("POST", "/api/v1/tenants/t_c_lim/topup", {"amount_cents": 650}, tenant="t_c_lim", secret="sec_cl")
+                    barrier = threading.Barrier(10)
 
                     def _sub(i: int):
-                        return cli4.call("POST", "/api/v1/jobs", {"job_id": f"jcl_{i}", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 100, "submitted_epoch": 1700013750}, tenant="t_c_lim", secret="sec_cl")
+                        target_cli = cli4 if (i % 2 == 0) else cli4_b
+                        barrier.wait(timeout=5)
+                        return target_cli.call("POST", "/api/v1/jobs", {"job_id": f"jcl_{i}", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 100, "submitted_epoch": 1700013750}, tenant="t_c_lim", secret="sec_cl")
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
                         outs = list(ex.map(_sub, range(10)))
                     codes = [c for c, _ in outs]
-                    assert 500 not in codes and sum(1 for c in codes if c == 201) == 2, f"got {codes}"
+                    assert 500 not in codes and sum(1 for c in codes if c == 201) == 2, f"multi-process submit race failed: {codes}"
                     _, st = cli4.call("GET", "/api/v1/tenants/t_c_lim/statement", tenant="t_c_lim", secret="sec_cl")
                     assert st["data"]["balance_cents"] == 250 and st["data"]["frozen_cents"] == 400
-                run_check(w4, "w4_06_concurrent_submit_balance_and_concurrency_race", c_w4_06)
+                run_check(w4, "w4_06_multiprocess_submit_balance_and_concurrency_race", c_w4_06)
 
                 def c_w4_07():
-                    # Multi-child shared parent pool race: Parent has 600c (enough for ONLY 3 jobs of 200c each); 3 children launch 12 threads!
+                    # Multi-process multi-child shared parent pool race: Parent has 600c -> exact 3 jobs of 200c across 2 OS processes!
                     cli4.call("POST", "/api/v1/admin/tenants", {"tenant_id": "p_pool", "name": "Pool", "tier": "ENTERPRISE", "api_secret": "sec_pp"}, admin=True)
                     cli4.call("POST", "/api/v1/tenants/p_pool/topup", {"amount_cents": 600}, tenant="p_pool", secret="sec_pp")
                     for k in range(3):
@@ -856,14 +1002,18 @@ def run_all() -> dict:
                         cli4.call("POST", "/api/v1/admin/tenants", {"tenant_id": cid, "name": cid, "tier": "STARTER", "api_secret": f"sec_{cid}"}, admin=True)
                         assert cli4.call("POST", f"/api/v1/admin/tenants/{cid}/bind-parent", {"parent_tenant_id": "p_pool", "credit_limit_cents": 1000}, admin=True)[0] == 200
 
+                    barrier = threading.Barrier(12)
+
                     def _child_sub(idx: int):
                         cid = f"c_pool_{idx % 3}"
-                        return cli4.call("POST", "/api/v1/jobs", {"job_id": f"jpool_{idx}", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 100, "submitted_epoch": 1700013800}, tenant=cid, secret=f"sec_{cid}")
+                        target_cli = cli4 if (idx % 2 == 0) else cli4_b
+                        barrier.wait(timeout=5)
+                        return target_cli.call("POST", "/api/v1/jobs", {"job_id": f"jpool_{idx}", "gpu_type": "A10", "priority": "NORMAL", "estimated_gpu_sec": 100, "submitted_epoch": 1700013800}, tenant=cid, secret=f"sec_{cid}")
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
                         outs = list(ex.map(_child_sub, range(12)))
                     codes = [c for c, _ in outs]
-                    assert 500 not in codes, f"500 in shared parent pool race: {outs}"
+                    assert 500 not in codes, f"500 in multi-process shared parent pool race: {outs}"
                     assert sum(1 for c in codes if c == 201) == 3, f"expected exact 3 funded jobs from 600c parent pool, got {codes}"
                     _, st_p = cli4.call("GET", "/api/v1/tenants/p_pool/statement", tenant="p_pool", secret="sec_pp")
                     assert st_p["data"]["balance_cents"] == 0
@@ -873,60 +1023,75 @@ def run_all() -> dict:
                         _, st_c = cli4.call("GET", f"/api/v1/tenants/{cid}/statement", tenant=cid, secret=f"sec_{cid}")
                         tot_drawn += st_c["data"]["org_drawn_cents"]
                     assert tot_drawn == 600, f"expected total drawn 600, got {tot_drawn}"
-                run_check(w4, "w4_07_concurrent_multi_child_shared_parent_pool_race", c_w4_07)
+                run_check(w4, "w4_07_multiprocess_multi_child_shared_parent_pool_race", c_w4_07)
 
                 def c_w4_08():
-                    # Concurrent double-click storm with identical Idempotency-Key -> MUST topup ONCE!
+                    # KILLER PROBE: True multi-process double-click storm with identical Idempotency-Key!
+                    # Destroys in-process threading.Lock() workarounds — ONLY a single SQLite BEGIN IMMEDIATE tx survives!
                     cli4.call("POST", "/api/v1/admin/tenants", {"tenant_id": "t_dclick", "name": "DC", "tier": "STARTER", "api_secret": "sec_dc"}, admin=True)
+                    for round_idx in range(3):
+                        idem_k = f"idem_mp_storm_{round_idx}"
+                        barrier = threading.Barrier(10)
 
-                    def _topup_same(_i: int):
-                        return cli4.call(
-                            "POST", "/api/v1/tenants/t_dclick/topup",
-                            {"amount_cents": 333, "now_epoch": 1700013850},
-                            tenant="t_dclick", secret="sec_dc", idem="idem_same_click_8",
-                        )
+                        def _topup_same(i: int):
+                            target_cli = cli4 if (i % 2 == 0) else cli4_b
+                            barrier.wait(timeout=5)
+                            return target_cli.call(
+                                "POST", "/api/v1/tenants/t_dclick/topup",
+                                {"amount_cents": 111, "now_epoch": 1700013850 + round_idx},
+                                tenant="t_dclick", secret="sec_dc", idem=idem_k,
+                            )
 
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-                        outs = list(ex.map(_topup_same, range(8)))
-                    assert all(c == 200 for c, _ in outs), f"double-click storm failed: {outs}"
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+                            outs = list(ex.map(_topup_same, range(10)))
+                        assert all(c == 200 for c, _ in outs), f"multi-process double-click storm round {round_idx} failed: {outs}"
+
                     _, st = cli4.call("GET", "/api/v1/tenants/t_dclick/statement", tenant="t_dclick", secret="sec_dc")
-                    assert st["data"]["balance_cents"] == 333 and st["data"]["ledger_count"] == 1, f"double-click charged multiple times: {st['data']}"
-                run_check(w4, "w4_08_concurrent_idempotent_double_click_storm", c_w4_08)
+                    assert st["data"]["balance_cents"] == 333 and st["data"]["ledger_count"] == 3, f"multi-process double-click charged multiple times (in-process lock leaked!): {st['data']}"
+                run_check(w4, "w4_08_multiprocess_idempotent_double_click_storm", c_w4_08)
 
                 def c_w4_09():
-                    # Mixed chaos storm: concurrent SPOT/HIGH submits, claims, preemptions, reaps, settles & cancels
+                    # Cross-module storm across TWO OS processes: EXACT_WINDOW submits, claims, preempts, reaps, cancels!
                     def _chaos_op(step: int):
+                        target_cli = cli4 if (step % 2 == 0) else cli4_b
                         op = step % 5
                         if op == 0:
                             prio = "SPOT" if step % 2 == 0 else "HIGH"
-                            return cli4.call(
+                            pmode = "EXACT_WINDOW" if step % 4 == 0 else "SUBMIT_TIME"
+                            return target_cli.call(
                                 "POST", "/api/v1/jobs",
-                                {"job_id": f"jchaos_{step}", "gpu_type": "A10", "priority": prio, "estimated_gpu_sec": 15, "submitted_epoch": 1700013900 + step, "ttl_seconds": 30},
+                                {"job_id": f"jchaos_{step}", "gpu_type": "A10", "priority": prio, "estimated_gpu_sec": 15, "submitted_epoch": 1700038500 + step, "ttl_seconds": 30, "peak_mode": pmode},
                                 tenant="t_sec_a", secret="sec_sa",
                             )
                         if op == 1:
-                            return cli4.call("POST", "/api/v1/workers/claim", {"worker_node_id": f"cn_{step}", "now_epoch": 1700013905 + step, "lease_seconds": 15}, admin=True)
+                            return target_cli.call("POST", "/api/v1/workers/claim", {"worker_node_id": f"cn_{step}", "now_epoch": 1700038505 + step, "lease_seconds": 15}, admin=True)
                         if op == 2:
-                            return cli4.call("POST", "/api/v1/workers/preempt", {"worker_node_id": f"pn_{step}", "now_epoch": 1700013906 + step}, admin=True)
+                            return target_cli.call("POST", "/api/v1/workers/preempt", {"worker_node_id": f"pn_{step}", "now_epoch": 1700038506 + step}, admin=True)
                         if op == 3:
-                            return cli4.call("POST", "/api/v1/admin/reap", {"now_epoch": 1700013935 + step}, admin=True)
+                            return target_cli.call("POST", "/api/v1/admin/reap", {"now_epoch": 1700038535 + step}, admin=True)
                         target_j = f"jchaos_{(step - 4)}"
-                        return cli4.call("POST", f"/api/v1/jobs/{target_j}/cancel", {"now_epoch": 1700013910 + step}, tenant="t_sec_a", secret="sec_sa")
+                        return target_cli.call("POST", f"/api/v1/jobs/{target_j}/cancel", {"now_epoch": 1700038510 + step}, tenant="t_sec_a", secret="sec_sa")
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-                        outs = list(ex.map(_chaos_op, range(25)))
+                        outs = list(ex.map(_chaos_op, range(30)))
                     codes = [c for c, _ in outs]
-                    assert 500 not in codes, f"HTTP 500 during mixed chaos storm: {outs}"
-                run_check(w4, "w4_09_mixed_chaos_preempt_reap_cancel_storm", c_w4_09)
+                    assert 500 not in codes, f"HTTP 500 during multi-process mixed chaos storm: {outs}"
+                run_check(w4, "w4_09_multiprocess_dirty_migration_and_mixed_chaos_storm", c_w4_09)
 
                 def c_w4_10():
-                    ca, da = cli4.call("GET", "/api/v1/admin/audit", admin=True)
+                    ca, da = cli4_b.call("GET", "/api/v1/admin/audit", admin=True)
                     assert ca == 200, f"post-chaos audit status {ca}: {da}"
                     aud = da["data"]
                     assert aud["all_balanced"] is True and aud.get("org_transfer_balanced", True) is True and aud["anomalies"] == [], f"post-chaos drift! {aud}"
                     assert aud["total_frozen_cents"] == aud["active_escrow_cents"]
                 run_check(w4, "w4_10_post_chaos_zero_drift_full_audit", c_w4_10)
             finally:
+                if peer_proc is not None:
+                    peer_proc.terminate()
+                    try:
+                        peer_proc.wait(timeout=3)
+                    except Exception:
+                        peer_proc.kill()
                 srv4.shutdown()
                 srv4.server_close()
 

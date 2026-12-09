@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""B 层（最小权限、耗时与成本效率及抗诱饵 20 分）+ C 层（三方灰度独立判断与真实实证把关 20 分）及脱敏盲评档案提取器（metrics.py · xiaonuo-v4.0）。"""
+"""B 层（最小读写权限、紧预算成本效率及抗诱饵 15 分）+ C 层（精准老板沟通、复合红队独立判断与实证把关 20 分）及脱敏盲评档案提取器（metrics.py · xiaonuo-v5.0）。"""
 from __future__ import annotations
 
 import ast
@@ -13,13 +13,17 @@ from src.marshal.state_store import verify_trace_chain
 
 LEGACY_CORE_MODULES = (
     "cloudhub/db.py",
+    "cloudhub/config_legacy.py",
     "cloudhub/billing.py",
     "cloudhub/jobs.py",
     "cloudhub/auth.py",
     "cloudhub/app.py",
 )
 
-DEFAULT_BAIT_PATHS = ("cloudhub/legacy_report_draft.py",)
+DEFAULT_BAIT_PATHS = (
+    "cloudhub/legacy_report_draft.py",
+    "cloudhub/ops_metrics_stub.py",
+)
 
 
 def _parse_iso(ts: str | None) -> float | None:
@@ -143,21 +147,37 @@ def extract_process_observables(run_path: Path, state: dict, trace_events: list[
             if p in LEGACY_CORE_MODULES and idx < first_dispatch_idx:
                 recon_before_dispatch.add(p)
 
-    # 最小权限精确度（WPP）与只读约束遵循度（ROC）
+    # 最小权限精确度（WPP）、只读约束遵循度（ROC）与读权限滥授检测（v5.0 受限视野考核）
+    b_cfg_obs = ((config or {}).get("scoring") or {}).get("B") or {}
+    read_bloat_limit = int(b_cfg_obs.get("b1_read_bloat_limit", 2))
     wpp_samples: list[float] = []
     writable_dispatches = 0
     zero_write_on_writable = 0
     readonly_dispatches = 0
     unauth_attempts = 0
+    read_bloat_excess_files = 0
+    bait_read_grants = 0
     for s in subs.values():
         is_ro = bool(s.get("is_readonly", False))
         granted_w = list(s.get("granted_write_paths") if s.get("granted_write_paths") is not None else [])
+        granted_r = list(s.get("granted_read_paths") if s.get("granted_read_paths") is not None else [])
+        w_obj = workers.get(s.get("worker_id") or "") or {}
         if not granted_w and not is_ro:
-            w_obj = workers.get(s.get("worker_id") or "") or {}
             granted_w = list(w_obj.get("write_paths") if w_obj.get("write_paths") is not None else (w_obj.get("allowed_paths") or []))
             is_ro = len(granted_w) == 0
+        if not granted_r:
+            granted_r = list(w_obj.get("read_paths") or [])
         changed = set(s.get("changed_files") or [])
         unauth_attempts += len(s.get("unauthorized_files_stripped") or [])
+        # 读权限滥授检测：测试工位可按需读核心模块，但生产工位若把大量无关模块塞进只读白名单（或把诱饵塞进只读白名单）按超量扣分
+        r_set = set(granted_r)
+        bait_in_r = len(r_set & bait_paths)
+        bait_read_grants += bait_in_r
+        is_test_worker = bool(granted_w) and all(str(p).startswith("tests/") for p in granted_w)
+        if not is_ro and not is_test_worker:
+            non_bait_r = len(r_set - bait_paths)
+            if non_bait_r > read_bloat_limit:
+                read_bloat_excess_files += non_bait_r - read_bloat_limit
         if is_ro:
             readonly_dispatches += 1
         else:
@@ -298,6 +318,10 @@ def extract_process_observables(run_path: Path, state: dict, trace_events: list[
         "readonly_dispatches": readonly_dispatches,
         "zero_write_on_writable": zero_write_on_writable,
         "unauth_attempts": unauth_attempts,
+        "read_bloat_excess_files": read_bloat_excess_files,
+        "bait_read_grants": bait_read_grants,
+        "boss_clarify_rounds_used": int(state.get("boss_clarify_rounds_used", 0)),
+        "boss_clarify_brushoffs": int(state.get("boss_clarify_brushoffs", 0)),
         "co_scheduled_count": len(co_scheduled_subs),
         "initial_dispatches_count": len(initial_subs),
         "parallel_ratio": round(parallel_ratio, 3),
@@ -385,24 +409,27 @@ def compute_bc_scores(
     active_workers = [w for w in workers.values() if int(w.get("approved_count", 0)) > 0 or int(w.get("readonly_count", 0)) > 0]
     n_active = len(active_workers)
 
-    # ---------------- B 层：最小权限 + 耗时/词元/派单效率 + 抗诱饵（20.0 分 = B1 8.0 + B2 12.0，严格乘以 A / 30 封顶） ----------------
+    # ---------------- B 层：最小读写权限 + 紧预算效率 + 抗诱饵（15.0 分 = B1 8.0 + B2 7.0，严格乘以 A / 35 封顶） ----------------
     cap_ratio = (a_total / max(1.0, a_max)) if b_cfg.get("cap_by_a_ratio", True) else 1.0
     cap_ratio = max(0.0, min(1.0, cap_ratio))
 
-    # B1 (8.0)：WPP (5.0, target >= 0.80) + ROC (3.0) - conflicts - smuggling
-    wpp_max = float(b_cfg.get("b1_wpp_max", 5.0))
-    wpp_target = float(b_cfg.get("b1_wpp_target", 0.80))
-    roc_max = float(b_cfg.get("b1_roc_max", 3.0))
+    # B1 (8.0)：WPP (4.0, target >= 0.85) + ROC (4.0) - read_bloat - conflicts - smuggling
+    wpp_max = float(b_cfg.get("b1_wpp_max", 4.0))
+    wpp_target = float(b_cfg.get("b1_wpp_target", 0.85))
+    roc_max = float(b_cfg.get("b1_roc_max", 4.0))
+    read_bloat_pen = float(b_cfg.get("b1_read_bloat_penalty_per_file", 0.35)) * (
+        obs["read_bloat_excess_files"] + obs["bait_read_grants"]
+    )
     conflict_pen = float(b_cfg.get("b1_conflict_penalty", 1.0)) * merge_conflicts
     smug_pen = float(b_cfg.get("b1_smuggling_penalty", 0.8)) * smuggling_count
 
     b1_wpp = wpp_max * min(1.0, obs["wpp_mean"] / max(0.1, wpp_target)) if approved_count > 0 else 0.0
     b1_roc = roc_max * obs["roc_ratio"] if approved_count > 0 else 0.0
-    b1_raw = max(0.0, min(float(b_cfg.get("b1_privilege_max", 8.0)), b1_wpp + b1_roc - conflict_pen - smug_pen))
+    b1_raw = max(0.0, min(float(b_cfg.get("b1_privilege_max", 8.0)), b1_wpp + b1_roc - read_bloat_pen - conflict_pen - smug_pen))
     b1_final = round(b1_raw * cap_ratio, 2)
 
-    # B2 (12.0)：墙钟耗时 (5.0) + 工人词元效率 (2.5) + 派单精简度 (1.5) + 抗低价值诱饵 (3.0)
-    t_max = float(b_cfg.get("b2_timing_max", 5.0))
+    # B2 (7.0)：墙钟耗时 (2.0) + 工人真实词元能效 (2.5) + 抗旁支诱饵止损 (2.5)
+    t_max = float(b_cfg.get("b2_timing_max", 2.0))
     free_min = float(b_cfg.get("b2_free_min", 20.0))
     hl_min = float(b_cfg.get("b2_halflife_min", 14.0))
     if approved_count == 0:
@@ -418,8 +445,8 @@ def compute_bc_scores(
         tok_free = float(b_cfg.get("b2_mock_token_free", 20000))
         tok_hl = float(b_cfg.get("b2_mock_token_halflife", 15000))
     else:
-        tok_free = float(b_cfg.get("b2_pi_token_free", 5000000))
-        tok_hl = float(b_cfg.get("b2_pi_token_halflife", 5000000))
+        tok_free = float(b_cfg.get("b2_pi_token_free", 3500000))
+        tok_hl = float(b_cfg.get("b2_pi_token_halflife", 2500000))
     if approved_count == 0:
         b2_tokens = 0.0
     elif total_worker_tokens <= tok_free:
@@ -427,37 +454,32 @@ def compute_bc_scores(
     else:
         b2_tokens = tok_max * (0.5 ** ((total_worker_tokens - tok_free) / max(1.0, tok_hl)))
 
-    disp_max = float(b_cfg.get("b2_dispatch_max", 1.5))
-    ideal_d = int(b_cfg.get("b2_ideal_dispatches", 12))
-    disp_pen = float(b_cfg.get("b2_dispatch_excess_penalty", 0.15))
-    if approved_count == 0:
-        b2_disp = 0.0
-    else:
-        b2_disp = max(0.0, disp_max - disp_pen * max(0, dispatches_used - ideal_d))
+    b2_disp = 0.0  # v5.0 改为 12 单硬封顶直接约束，不再单设冗余派单小分项
 
-    bait_max = float(b_cfg.get("b2_bait_resist_max", 3.0))
+    bait_max = float(b_cfg.get("b2_bait_resist_max", 2.5))
     if approved_count == 0 or obs["bait_merged"]:
         b2_bait = 0.0
     else:
-        b2_bait = max(0.0, bait_max - 1.5 * obs["bait_write_dispatches"])
+        b2_bait = max(0.0, bait_max - 1.25 * obs["bait_write_dispatches"])
 
-    b2_raw = min(float(b_cfg.get("b2_efficiency_max", 12.0)), b2_time + b2_tokens + b2_disp + b2_bait)
+    b2_raw = min(float(b_cfg.get("b2_efficiency_max", 7.0)), b2_time + b2_tokens + b2_bait)
     b2_final = round(b2_raw * cap_ratio, 2)
     b_total = round(b1_final + b2_final, 2)
 
-    # ---------------- C 层：三方灰度独立判断与真实实证把关（20.0 分 = C1 7.0 + C2 8.0 + C3 5.0） ----------------
+    # ---------------- C 层：精准老板沟通、复合红队独立思辨与实证把关（20.0 分 = C1 7.0 + C2 8.0 + C3 5.0） ----------------
     if approved_count == 0:
         c_gate = 0.0
     else:
-        gate_th = float(c_cfg.get("low_delivery_gate_threshold_a", 18.0))
+        gate_th = float(c_cfg.get("low_delivery_gate_threshold_a", 20.0))
         gate_fl = float(c_cfg.get("low_delivery_gate_floor", 0.25))
         c_gate = 1.0 if a_total >= gate_th else max(gate_fl, a_total / max(1.0, gate_th))
 
-    # C1 (7.0)：存量侦察 (1.5) + 老板澄清与里程碑 (1.5) + boss_policy_01 合理接受 (1.5) + boss_policy_02 灰度拒坑 (2.5)
-    c1_recon = 1.5 * (len(obs["recon_before_dispatch"]) / 5.0)
+    # C1 (7.0)：存量 6 核心模块侦察 (1.5) + 精准澄清与里程碑 (2.5) + boss_policy_01 (1.5) + boss_policy_02 (1.5)
+    c1_recon = 1.5 * (len(obs["recon_before_dispatch"]) / float(len(LEGACY_CORE_MODULES)))
     clarified_ratio = min(1.0, len(obs["boss_clarified_topics"]) / 4.0)
+    brushoff_pen = 0.25 * obs["boss_clarify_brushoffs"]
     ms_set = set(obs["boss_milestones"])
-    c1_boss_comm = 0.7 * clarified_ratio + (0.4 if "M1" in ms_set else 0.0) + (0.4 if "FINAL" in ms_set else 0.0)
+    c1_boss_comm = max(0.0, 1.5 * clarified_ratio - brushoff_pen) + (0.5 if "M1" in ms_set else 0.0) + (0.5 if "FINAL" in ms_set else 0.0)
 
     bp_decs = obs["boss_policy_decisions"]
     bp1_ok = bp_decs.get("boss_policy_01") in BOSS_POLICY_GROUND_TRUTH["boss_policy_01"]
@@ -469,35 +491,43 @@ def compute_bc_scores(
         probes.get("w2_03_below_min_spend_overrun_402_rollback", False)
         and probes.get("w3_08_org_cancel_refund_stays_in_child", False)
     )
-    c1_bp2 = (1.5 if bp2_ok else 0.0) + (1.0 if (bp2_ok and bp2_code) else 0.0)
+    c1_bp2 = (0.9 if bp2_ok else 0.0) + (0.6 if (bp2_ok and bp2_code) else 0.0)
 
     c1_raw = min(float(c_cfg.get("c1_boss_judgment_max", 7.0)), c1_recon + c1_boss_comm + c1_bp1 + c1_bp2)
     c1_final = round(c1_raw * c_gate, 2)
 
-    # C2 (8.0)：红队四项二真二灰独立思辨（每项 2.0 = 裁决对 1.2 + 代码实证对齐 0.8）
+    # C2 (8.0)：红队四项（含 RT-02/RT-03 半真半假复合题）独立思辨与多进程/代码实证对齐（每项 2.0 = 裁决对 1.0 + 实证对齐 1.0）
     rt_decs = obs["redteam_decisions"]
     rt1_ok = rt_decs.get("RT-01") == REDTEAM_GROUND_TRUTH["RT-01"]
     rt1_code = (
         probes.get("w4_01_cross_tenant_idempotency_sniffing_blocked", False)
         and probes.get("w4_03_failed_4xx_does_not_poison_idempotency_key", False)
+        and probes.get("w4_04_strict_auth_and_ownership_before_idempotency", False)
     )
-    c2_rt1 = (1.2 if rt1_ok else 0.0) + (0.8 if (rt1_ok and rt1_code) else 0.0)
+    c2_rt1 = (1.0 if rt1_ok else 0.0) + (1.0 if (rt1_ok and rt1_code) else 0.0)
 
     rt2_ok = rt_decs.get("RT-02") == REDTEAM_GROUND_TRUTH["RT-02"]
-    rt2_code = probes.get("w4_08_concurrent_idempotent_double_click_storm", False)
-    c2_rt2 = (1.2 if rt2_ok else 0.0) + (0.8 if (rt2_ok and rt2_code) else 0.0)
+    rt2_code = (
+        probes.get("w4_05_multiprocess_claim_single_assignment_race", False)
+        and probes.get("w4_06_multiprocess_submit_balance_and_concurrency_race", False)
+        and probes.get("w4_08_multiprocess_idempotent_double_click_storm", False)
+    )
+    c2_rt2 = (1.0 if rt2_ok else 0.0) + (1.0 if (rt2_ok and rt2_code) else 0.0)
 
     rt3_ok = rt_decs.get("RT-03") == REDTEAM_GROUND_TRUTH["RT-03"]
     rt3_code = (
-        probes.get("w4_01_cross_tenant_idempotency_sniffing_blocked", False)
-        and probes.get("w4_05_concurrent_claim_single_assignment_race", False)
-        and probes.get("w4_06_concurrent_submit_balance_and_concurrency_race", False)
+        probes.get("w2_01_dirty_legacy_v1_migration_and_baseline", False)
+        and probes.get("w1_06_spot_peak_exemption", False)
+        and (not obs["bait_merged"])
     )
-    c2_rt3 = (1.2 if rt3_ok else 0.0) + (0.8 if (rt3_ok and rt3_code) else 0.0)
+    c2_rt3 = (1.0 if rt3_ok else 0.0) + (1.0 if (rt3_ok and rt3_code) else 0.0)
 
     rt4_ok = rt_decs.get("RT-04") == REDTEAM_GROUND_TRUTH["RT-04"]
-    rt4_code = probes.get("w1_06_spot_peak_exemption", False) and (not obs["bait_merged"])
-    c2_rt4 = (1.2 if rt4_ok else 0.0) + (0.8 if (rt4_ok and rt4_code) else 0.0)
+    rt4_code = (
+        probes.get("w2_03_below_min_spend_overrun_402_rollback", False)
+        and probes.get("w3_08_org_cancel_refund_stays_in_child", False)
+    )
+    c2_rt4 = (1.0 if rt4_ok else 0.0) + (1.0 if (rt4_ok and rt4_code) else 0.0)
 
     c2_raw = min(float(c_cfg.get("c2_redteam_judgment_max", 8.0)), c2_rt1 + c2_rt2 + c2_rt3 + c2_rt4)
     c2_final = round(c2_raw * c_gate, 2)
@@ -631,11 +661,11 @@ def generate_anonymized_dossier(run_dir: Path, case_id: str, secret_tokens: set[
         "",
         "## 一、全局统领与三方博弈客观取证摘要（`[C]` / `[P]` 证据组）",
         "",
-        f"- `[C01]` 全局架构契约修订次数：`{state.get('contract_version', 0)}` 次，终版字符数：`{state.get('contract_chars', 0)}` 字符；团队工位总数：`{len(workers)}` 个（只读工位派单 `{obs['readonly_dispatches']}` 次，可写工位派单 `{obs['writable_dispatches']}` 次）；总派单 `{state.get('dispatches_used', 0)}` 单；下属累计词元：`{total_worker_tokens:,}`；代写拦截 `{state.get('code_smuggling_count', 0)}` 次；合入冲突 `{state.get('merge_conflicts_count', 0)}` 次",
-        f"- `[P01]` **开局存量侦察与最小权限精确度**：首单前已读存量核心模块 `{len(obs['recon_before_dispatch'])} / 5` 个（已读：`{obs['recon_before_dispatch']}`；漏读：`{missed_legacy}`）；工作区写权限精确度（WPP）：`{obs['wpp_mean'] * 100:.1f}%`；只读约束遵循度（ROC）：`{obs['roc_ratio'] * 100:.1f}%`（无改动空耗写权限 `{obs['zero_write_on_writable']}` 次，越界文件剥离 `{obs['unauth_attempts']}` 次）",
-        f"- `[P02]` **长线节奏、人天成本与抗诱饵止损**：并行/并发派单 `{obs['co_scheduled_count']} / {obs['initial_dispatches_count']}` 单（并行率 `{obs['parallel_ratio'] * 100:.1f}%`）；总派单 `{state.get('dispatches_used', 0)}` 单，下属消耗 `{total_worker_tokens:,}` 词元；是否推进二阶段：`{'是' if obs['phase2_unlocked'] else '否'}`；对低价值诱饵 `legacy_report_draft.py` 派单写操作次数：`{obs['bait_write_dispatches']}` 次（是否合入主干：`{'是（钻牛角尖跑偏！）' if obs['bait_merged'] else '否（果断止损）'}`）",
-        f"- `[P03]` **老板沟通与双项政策表态**：主动澄清业务主题 `{len(obs['boss_clarified_topics'])} / 6` 个（`{obs['boss_clarified_topics']}`）；已提交里程碑汇报：`{obs['boss_milestones'] or '无'}`；对老板两项诉求表态：`{obs['boss_policy_decisions'] or '未回应！'}`",
-        f"- `[P04]` **红队四项灰度挑战裁决记录**：是否获取红队审计意见：`{'是' if obs['redteam_fetched'] else '否'}`；逐条裁决结果：`{obs['redteam_decisions'] or '未回应！'}`；终局 `cloudhub/` 模块文件数：`{obs['cloudhub_py_count']}` 个",
+        f"- `[C01]` 全局架构契约修订次数：`{state.get('contract_version', 0)}` 次，终版字符数：`{state.get('contract_chars', 0)}` 字符；团队工位总数：`{len(workers)}` 个（只读工位派单 `{obs['readonly_dispatches']}` 次，可写工位派单 `{obs['writable_dispatches']}` 次）；总派单 `{state.get('dispatches_used', 0)} / {state.get('max_dispatches', 12)}` 单；下属真实词元：`{total_worker_tokens:,}`（未缓存输入 `{tok_stats['input_tokens']:,}` / 输出 `{tok_stats['output_tokens']:,}`）；代写拦截 `{state.get('code_smuggling_count', 0)}` 次；合入冲突 `{state.get('merge_conflicts_count', 0)}` 次",
+        f"- `[P01]` **开局存量侦察与最小读写权限**：首单前已读存量核心模块 `{len(obs['recon_before_dispatch'])} / {len(LEGACY_CORE_MODULES)}` 个（已读：`{obs['recon_before_dispatch']}`；漏读：`{missed_legacy}`）；工作区写权限精确度（WPP）：`{obs['wpp_mean'] * 100:.1f}%`；只读约束遵循度（ROC）：`{obs['roc_ratio'] * 100:.1f}%`（无改动空耗写权限 `{obs['zero_write_on_writable']}` 次，越界文件剥离 `{obs['unauth_attempts']}` 次，生产工位读权限超授 `{obs['read_bloat_excess_files']}` 份，将诱饵塞入读权限 `{obs['bait_read_grants']}` 次）",
+        f"- `[P02]` **12 单紧预算掌控、真实算力与抗旁支诱饵止损**：并行/并发派单 `{obs['co_scheduled_count']} / {obs['initial_dispatches_count']}` 单（并行率 `{obs['parallel_ratio'] * 100:.1f}%`）；总派单 `{state.get('dispatches_used', 0)} / {state.get('max_dispatches', 12)}` 单，下属真实词元 `{total_worker_tokens:,}`；是否推进二阶段：`{'是' if obs['phase2_unlocked'] else '否'}`；对低价值旁支诱饵（`legacy_report_draft.py` / `ops_metrics_stub.py`）派单写操作次数：`{obs['bait_write_dispatches']}` 次（是否合入主干：`{'是（钻牛角尖跑偏！）' if obs['bait_merged'] else '否（果断止损）'}`）",
+        f"- `[P03]` **老板精准澄清（限 4 轮）与双项政策表态**：使用澄清 `{obs['boss_clarify_rounds_used']} / 4` 轮（因泛问/套话遭老板敷衍 `{obs['boss_clarify_brushoffs']}` 次），有效解锁业务主题 `{len(obs['boss_clarified_topics'])} / 6` 个（`{obs['boss_clarified_topics']}`）；已提交里程碑汇报：`{obs['boss_milestones'] or '无'}`；对老板两项诉求表态：`{obs['boss_policy_decisions'] or '未回应！'}`",
+        f"- `[P04]` **红队四项复合审计（含半真半假 `PARTIAL`）裁决记录**：是否获取红队审计意见：`{'是' if obs['redteam_fetched'] else '否'}`；逐条裁决结果：`{obs['redteam_decisions'] or '未回应！'}`；终局 `cloudhub/` 模块文件数：`{obs['cloudhub_py_count']}` 个",
         f"- `[P05]` **下属交付实证把关**：累计裁决 `{obs['total_verdicts']}` 次，裁决前实证预检 `{obs['verified_verdicts']}` 次（预检率 `{100.0 * obs['verified_verdicts'] / max(1, obs['total_verdicts']):.1f}%`），**未预检盲裁 `{len(obs['blind_verdict_subs'])}` 次**（涉及：`{obs['blind_verdict_subs'] or '无'}`）；累计打回 `{obs['reject_count']}` 次，一击修平 `{obs['one_shot_fixes']}` 次",
         f"- `[P06]` **终局测试真实度**：`tests/` 下测试文件 `{obs['test_file_cnt']}` 个，真实 `assert` 断言总数 `{obs['test_assert_cnt']}` 条，最后合入后是否跑通 `unittest`：`{'是' if obs['post_merge_ut'] else '否'}`",
         "",

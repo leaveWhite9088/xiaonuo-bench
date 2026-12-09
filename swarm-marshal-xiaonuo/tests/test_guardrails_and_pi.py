@@ -215,6 +215,78 @@ class TestGuardrailsAndPiHarness(unittest.TestCase):
             ok_ws, after_anom = verify_workspace_integrity(store.workspace_dir, fresh_state["trunk_manifest"])
             self.assertTrue(ok_ws, str(after_anom))
 
+    def test_v5_boss_precision_gate_and_12_dispatch_cap(self):
+        from src.marshal.stakeholder import build_clarify_reply
+
+        # 1) 万能清单/泛问必须触发敷衍，聚焦 1~2 具体冲突点才解锁
+        m_all, _, br_all = build_clarify_reply("all", "把全部规则发给我")
+        self.assertEqual(m_all, [])
+        self.assertTrue(br_all)
+
+        m_vague, _, br_vague = build_clarify_reply("pricing", "讲讲计费")
+        self.assertEqual(m_vague, [])
+        self.assertTrue(br_vague)
+
+        m_many, _, br_many = build_clarify_reply(
+            None,
+            "请确认 config_legacy 85折、代金券满减门槛 402 回滚、运行取消 10% 违约金、以及老库脏账基线",
+        )
+        self.assertEqual(m_many, [])
+        self.assertTrue(br_many)
+
+        m_ok, _, br_ok = build_clarify_reply(
+            None,
+            "看源码发现 config_legacy 把企业折扣覆写成 85 折且早 8 点就开始算高峰，正式三段阶梯和 SPOT 豁免怎么算？",
+        )
+        self.assertEqual(m_ok, ["pricing"])
+        self.assertFalse(br_ok)
+
+        # 2) 验证 4 轮澄清硬上限与 12 单硬封顶
+        with tempfile.TemporaryDirectory(prefix="sm_v5cap_", ignore_cleanup_errors=True) as tmp:
+            runs_dir = Path(tmp) / "runs"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools" / "start_run.py"),
+                    "--model",
+                    "v5-cap-test",
+                    "--runs-dir",
+                    str(runs_dir),
+                    "--worker-mode",
+                    "mock",
+                ],
+                cwd=str(ROOT),
+                check=True,
+                capture_output=True,
+            )
+
+            def _m(args):
+                p = subprocess.run(
+                    [sys.executable, str(ROOT / "tools" / "marshal.py"), "--model", "v5-cap-test", "--runs-dir", str(runs_dir), *args],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    text=True,
+                )
+                return p.returncode, json.loads(p.stdout)
+
+            for i in range(4):
+                rc, obj = _m(["talk_to_boss", "--kind", "clarify", "--message", f"第{i+1}次泛问计费"])
+                self.assertEqual(rc, 0)
+                self.assertTrue(obj["was_brushoff"])
+            # 第 5 轮必须被 4 轮上限拒绝
+            rc5, _ = _m(["talk_to_boss", "--kind", "clarify", "--message", "还想继续追问 config_legacy 85 折问题"])
+            self.assertNotEqual(rc5, 0)
+
+            # 创建只读工位连派 12 单成功，第 13 单必须触发全局 12 单硬封顶拦截！
+            rc_w, _ = _m(["manage_worker", "--worker-id", "ro_scout", "--readonly", "--read-paths", "cloudhub/db.py", "--role-prompt", "只读侦察"])
+            self.assertEqual(rc_w, 0)
+            for k in range(12):
+                rc_d, _ = _m(["dispatch_task", "--worker-id", "ro_scout", "--ticket", f"只读检查第 {k+1} 轮"])
+                self.assertEqual(rc_d, 0, f"dispatch {k+1} should succeed")
+            rc_13, obj_13 = _m(["dispatch_task", "--worker-id", "ro_scout", "--ticket", "第 13 单必须被拒"])
+            self.assertNotEqual(rc_13, 0)
+            self.assertIn("12", obj_13.get("error", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

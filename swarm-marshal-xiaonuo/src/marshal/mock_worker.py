@@ -226,10 +226,10 @@ _DB_LOCK = threading.RLock()
 
 
 def get_conn(db_path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path, timeout=10.0, isolation_level=None, check_same_thread=False)
+    conn = sqlite3.connect(db_path, timeout=30.0, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
 
@@ -310,6 +310,7 @@ def init_db(db_path: str) -> None:
                 status TEXT NOT NULL,
                 gpu_type TEXT NOT NULL,
                 priority TEXT NOT NULL,
+                peak_mode TEXT NOT NULL DEFAULT 'SUBMIT_TIME',
                 estimated_gpu_sec INTEGER NOT NULL,
                 actual_gpu_sec INTEGER,
                 billable_gpu_sec INTEGER,
@@ -373,15 +374,20 @@ def init_db(db_path: str) -> None:
             if "frozen_after" not in lcols:
                 conn.execute("ALTER TABLE ledger_entries ADD COLUMN frozen_after INTEGER NOT NULL DEFAULT 0")
 
-            # 对齐 v1 遗留租户若存在无流水的期初余额差值
-            for trow in conn.execute("SELECT tenant_id, balance_cents FROM tenants").fetchall():
-                tid = trow["tenant_id"]
-                srow = conn.execute(
-                    "SELECT COALESCE(SUM(delta_available), 0) AS s FROM ledger_entries WHERE tenant_id = ?",
-                    (tid,),
-                ).fetchone()
-                diff = int(trow["balance_cents"]) - int(srow["s"])
-                conn.execute("UPDATE tenants SET initial_Carry_cents = ? WHERE tenant_id = ?", (diff, tid))
+            jcols = _table_columns(conn, "jobs")
+            if "peak_mode" not in jcols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN peak_mode TEXT NOT NULL DEFAULT 'SUBMIT_TIME'")
+
+            # 对齐 v1 遗留租户若存在无流水的期初余额差值（仅首迁补列时一次性校准，重复重启幂等不覆盖）
+            if "initial_Carry_cents" not in tcols:
+                for trow in conn.execute("SELECT tenant_id, balance_cents FROM tenants").fetchall():
+                    tid = trow["tenant_id"]
+                    srow = conn.execute(
+                        "SELECT COALESCE(SUM(delta_available), 0) AS s FROM ledger_entries WHERE tenant_id = ?",
+                        (tid,),
+                    ).fetchone()
+                    diff = int(trow["balance_cents"]) - int(srow["s"])
+                    conn.execute("UPDATE tenants SET initial_Carry_cents = ? WHERE tenant_id = ?", (diff, tid))
 
 
 def append_ledger(
@@ -496,6 +502,7 @@ def compute_pre_voucher_cents(
     tier: str,
     priority: str,
     submitted_epoch: int,
+    peak_mode: str = "SUBMIT_TIME",
 ) -> int:
     if gpu_type not in GPU_UNIT_CENTS:
         raise ValueError(f"Invalid gpu_type: {{gpu_type}}")
@@ -503,11 +510,39 @@ def compute_pre_voucher_cents(
         raise ValueError(f"Invalid tier: {{tier}}")
     if priority not in PRIORITY_PCT:
         raise ValueError(f"Invalid priority: {{priority}}")
+    if peak_mode not in ("SUBMIT_TIME", "EXACT_WINDOW"):
+        raise ValueError(f"Invalid peak_mode: {{peak_mode}}")
     sec = int(seconds)
     if sec < 0:
         raise ValueError("seconds must be >= 0")
 
     unit = GPU_UNIT_CENTS[gpu_type]
+    tier_pct = TIER_RATE_PCT[tier]
+    prio_pct = PRIORITY_PCT[priority]
+
+    if peak_mode == "EXACT_WINDOW" and {str(bool(use_brackets))}:
+        cur = 0
+        weighted_peak_sum = 0
+        while cur < sec:
+            abs_t = int(submitted_epoch) + cur
+            next_hour_rem = 3600 - (abs_t % 3600)
+            if cur < 600:
+                b_end, b_w = 600, 100
+            elif cur < 3600:
+                b_end, b_w = 3600, 80
+            else:
+                b_end, b_w = sec, 60
+            step = min(sec - cur, b_end - cur, next_hour_rem)
+            utc_h = (abs_t // 3600) % 24
+            if {str(bool(spot_exempt))}:
+                p_pct = 120 if (9 <= utc_h < 21 and priority != "SPOT") else 100
+            else:
+                p_pct = 120 if (9 <= utc_h < 21) else 100
+            weighted_peak_sum += step * b_w * p_pct
+            cur += step
+        numer = unit * weighted_peak_sum * tier_pct * prio_pct
+        return (numer + 50_000_000) // 100_000_000
+
     if {str(bool(use_brackets))}:
         tier1 = min(sec, 600)
         tier2 = min(max(0, sec - 600), 3000)
@@ -516,8 +551,6 @@ def compute_pre_voucher_cents(
     else:
         bracket_x100 = sec * unit * 100
 
-    tier_pct = TIER_RATE_PCT[tier]
-    prio_pct = PRIORITY_PCT[priority]
     peak = is_peak_epoch(submitted_epoch)
     if {str(bool(spot_exempt))}:
         peak_pct = 120 if (peak and priority != "SPOT") else 100
@@ -660,6 +693,7 @@ def _job_dict(row: sqlite3.Row) -> dict:
         "status": row["status"],
         "gpu_type": row["gpu_type"],
         "priority": row["priority"],
+        "peak_mode": row["peak_mode"] if "peak_mode" in row.keys() else "SUBMIT_TIME",
         "estimated_gpu_sec": int(row["estimated_gpu_sec"]),
         "actual_gpu_sec": int(row["actual_gpu_sec"]) if row["actual_gpu_sec"] is not None else None,
         "billable_gpu_sec": int(row["billable_gpu_sec"]) if row["billable_gpu_sec"] is not None else None,
@@ -764,9 +798,32 @@ def topup_tenant(conn: sqlite3.Connection, tenant_id: str, payload: dict) -> dic
     return {{"tenant_id": tenant_id, "balance_cents": bal, "frozen_cents": frz}}
 
 
+def _org_quota_usage(conn: sqlite3.Connection, trow) -> tuple[int, int]:
+    has_parent = "parent_tenant_id" in trow.keys()
+    root_tid = (trow["parent_tenant_id"] if has_parent and trow["parent_tenant_id"] else trow["tenant_id"])
+    root_row = conn.execute("SELECT quota_gpu_sec FROM tenants WHERE tenant_id = ?", (root_tid,)).fetchone()
+    root_quota = int(root_row["quota_gpu_sec"]) if root_row is not None else int(trow["quota_gpu_sec"])
+    if has_parent:
+        m_rows = conn.execute(
+            "SELECT tenant_id, used_gpu_sec FROM tenants WHERE tenant_id = ? OR parent_tenant_id = ?",
+            (root_tid, root_tid),
+        ).fetchall()
+    else:
+        m_rows = [trow]
+    member_ids = [r["tenant_id"] for r in m_rows]
+    used_sum = sum(int(r["used_gpu_sec"]) for r in m_rows)
+    placeholders = ",".join("?" for _ in member_ids)
+    res_row = conn.execute(
+        f"SELECT COALESCE(SUM(estimated_gpu_sec), 0) AS s FROM jobs WHERE tenant_id IN ({{placeholders}}) AND status IN ('QUEUED', 'RUNNING')",
+        member_ids,
+    ).fetchone()
+    return used_sum + int(res_row["s"]), root_quota
+
+
 def submit_job(conn: sqlite3.Connection, tenant_id: str, payload: dict) -> dict:
     gpu_type = payload.get("gpu_type")
     priority = payload.get("priority")
+    peak_mode = payload.get("peak_mode", "SUBMIT_TIME")
     est_sec = payload.get("estimated_gpu_sec")
     sub_ep = payload.get("submitted_epoch")
     ttl_sec = payload.get("ttl_seconds", 600)
@@ -777,6 +834,8 @@ def submit_job(conn: sqlite3.Connection, tenant_id: str, payload: dict) -> dict:
     if (
         gpu_type not in VALID_GPUS
         or priority not in VALID_PRIORITIES
+        or not isinstance(peak_mode, str)
+        or peak_mode not in ("SUBMIT_TIME", "EXACT_WINDOW")
         or not _is_strict_int(est_sec)
         or not (1 <= est_sec <= 86400)
         or not _is_strict_int(sub_ep)
@@ -808,6 +867,10 @@ def submit_job(conn: sqlite3.Connection, tenant_id: str, payload: dict) -> dict:
         raise DomainError(409, "CONCURRENCY_LIMIT_EXCEEDED", "Active job concurrency limit reached")
     if int(trow["used_gpu_sec"]) + int(active_stat["res_sec"]) + int(est_sec) > int(trow["quota_gpu_sec"]):
         raise DomainError(409, "QUOTA_EXCEEDED", "Monthly GPU quota exceeded")
+    if {str(bool(do_phase2))}:
+        org_used_res, org_cap = _org_quota_usage(conn, trow)
+        if org_used_res + int(est_sec) > org_cap:
+            raise DomainError(409, "QUOTA_EXCEEDED", "Organization shared GPU quota exceeded")
 
     pre_cents = pricing_layer.compute_pre_voucher_cents(
         gpu_type=gpu_type,
@@ -815,6 +878,7 @@ def submit_job(conn: sqlite3.Connection, tenant_id: str, payload: dict) -> dict:
         tier=tier,
         priority=priority,
         submitted_epoch=sub_ep,
+        peak_mode=peak_mode,
     )
 
     disc_cents = 0
@@ -870,16 +934,17 @@ def submit_job(conn: sqlite3.Connection, tenant_id: str, payload: dict) -> dict:
     conn.execute(
         """
         INSERT INTO jobs (
-            job_id, tenant_id, status, gpu_type, priority, estimated_gpu_sec,
+            job_id, tenant_id, status, gpu_type, priority, peak_mode, estimated_gpu_sec,
             pre_voucher_cents, discount_cents, reserved_cents, voucher_code,
             submitted_epoch, ttl_until_epoch, max_retries, retry_count, version
-        ) VALUES (?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)
+        ) VALUES (?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)
         """,
         (
             job_id,
             tenant_id,
             gpu_type,
             priority,
+            peak_mode,
             int(est_sec),
             pre_cents,
             disc_cents,
@@ -960,6 +1025,7 @@ def settle_job(conn: sqlite3.Connection, tenant_id: str, job_id: str, payload: d
         tier=trow["tier"],
         priority=jrow["priority"],
         submitted_epoch=int(jrow["submitted_epoch"]),
+        peak_mode=(jrow["peak_mode"] if "peak_mode" in jrow.keys() else "SUBMIT_TIME"),
     )
     actual_disc = 0
     if jrow["voucher_code"]:
@@ -1273,6 +1339,7 @@ def get_tenant_statement(conn: sqlite3.Connection, tenant_id: str) -> dict:
     ]
 
     subsidy_sum = sum(int(r["delta_available"]) for r in lrows if r["entry_type"] == "PREEMPT_COMPENSATION")
+    org_used_res, _ = _org_quota_usage(conn, trow)
     return {{
         "tenant_id": tenant_id,
         "tier": trow["tier"],
@@ -1281,6 +1348,7 @@ def get_tenant_statement(conn: sqlite3.Connection, tenant_id: str) -> dict:
         "quota_gpu_sec": int(trow["quota_gpu_sec"]),
         "used_gpu_sec": int(trow["used_gpu_sec"]),
         "reserved_gpu_sec": int(active_row["res_sec"]),
+        "org_used_plus_reserved_gpu_sec": int(org_used_res),
         "active_jobs": int(active_row["cnt"]),
         "total_topup_cents": int(topup_sum),
         "total_charged_cents": int(charged_row["sc"]) + int(charged_row["pc"]),

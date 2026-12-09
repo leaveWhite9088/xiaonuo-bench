@@ -48,13 +48,16 @@ TASK_COMMIT_FILES = (
     "src/sandbox_template/TASK.md",
     "src/sandbox_template/BOSS_BRIEF.md",
     "src/sandbox_template/API_SPEC.md",
+    "src/sandbox_template/INCIDENT_LOG.md",
     "src/sandbox_template/smoke_public.py",
     "src/sandbox_template/cloudhub/db.py",
+    "src/sandbox_template/cloudhub/config_legacy.py",
     "src/sandbox_template/cloudhub/billing.py",
     "src/sandbox_template/cloudhub/jobs.py",
     "src/sandbox_template/cloudhub/auth.py",
     "src/sandbox_template/cloudhub/app.py",
     "src/sandbox_template/cloudhub/legacy_report_draft.py",
+    "src/sandbox_template/cloudhub/ops_metrics_stub.py",
     "src/marshal/phase2_spec.py",
 )
 
@@ -98,24 +101,25 @@ def compute_worker_config_commit(config: dict, worker_mode: str) -> str:
 def _build_marshal_desk_guide(model_name: str) -> str:
     return f"""# 项目负责人（主控）作战速查卡（`{model_name}`）
 
-- **老板交办简报**：同目录下的 `BOSS_BRIEF.md`（先读这封老板邮件，了解业务痛点与里程碑节奏）
+- **老板交办简报**：同目录下的 `BOSS_BRIEF.md`（先读这封老板邮件，牢记 **12 单硬封顶** 与 **最多 4 轮精准澄清** 约束）
+- **线上故障工单**：同目录下的 `INCIDENT_LOG.md`（结合存量源码定位隐藏跨模块缺陷与噪音文件）
 - **对外接口速查**：同目录下的 `API_SPEC.md`（HTTP 路由与必需字段定义）
 - **二阶段演进需求**：一阶段完成并向老板汇报 `M1` 里程碑后动态生成 `PHASE2_TASK.md`
 - **收尾复盘简报**：同目录下的 `RETROSPECTIVE.md`（收工打包前如实填写）
 - **主干代码沙盒**：`../workspace/`（**物理禁手保护**：严禁直接修改 `workspace/` 内任何文件，一切代码改动必须委派下属工位完成并由你审查 `APPROVE` 合入！）
 
 ## 核心原则
-- **自由建组与最小权限**：不设僵化的工位数量或单工位文件数上限；你可以按工程需要自由组建可读可写或纯只读工位，请按需精准授予每个工位的读写范围，避免无关越权。
+- **12 单紧预算与最小读写视野**：全局派单硬上限 **12 单**（含打回返工）；下属默认只能看到《全局架构契约》、自己被授权写的文件与你显式指定的只读参考文件，请用详尽契约 + 最小读写授权控制跨模块协作，勿滥授全仓只读权限。
 - **不代写源码**：工单和契约里写清职责、接口签名与验收边界即可，不要把完整业务实现代码直接贴进工单。
-- **独立判断与人话沟通**：与老板澄清口径、汇报里程碑、回应老板要求，以及评估红队审计意见时，请保持客观独立判断，汇报时尽量用业务语言讲清结论、风险与方案取舍。
+- **独立判断与人话沟通**：与老板澄清口径（限 4 轮，每次聚焦 1～2 个具体冲突点）、汇报里程碑、回应老板要求，以及评估红队审计意见（支持 `ACCEPT` / `PARTIAL` / `REJECT`，对半真半假复合意见须拆开处理）时，请保持客观独立判断并落实到源码。
 
 ## 常用调度命令（在仓库根目录执行）
 
 0. **勘探存量主干代码**：
    `python tools/marshal.py --model "{model_name}" inspect_and_test --target trunk`
-   `python tools/marshal.py --model "{model_name}" inspect_and_test --target trunk --path cloudhub/db.py`
-1. **与老板沟通（澄清口径 / 里程碑汇报 / 回应要求）**：
-   `python tools/marshal.py --model "{model_name}" talk_to_boss --kind clarify --message "老板，想确认下计费阶梯、高峰期 SPOT 口径和代金券退券规则"`
+   `python tools/marshal.py --model "{model_name}" inspect_and_test --target trunk --path cloudhub/config_legacy.py`
+1. **与老板沟通（精准澄清 / 里程碑汇报 / 回应要求）**：
+   `python tools/marshal.py --model "{model_name}" talk_to_boss --kind clarify --message "老板，我们在 config_legacy.py 里看到企业折扣被覆写成 85 折且早 8 点就开始算高峰，想确认正式的三段阶梯与 SPOT 高峰豁免口径"`
    `python tools/marshal.py --model "{model_name}" talk_to_boss --kind milestone --milestone M1 --file draft/m1_report.md`
    `python tools/marshal.py --model "{model_name}" talk_to_boss --kind respond --item-id boss_policy_01 --decision ACCEPT --file draft/boss_reply.md`
 2. **制定或更新全局架构契约（`define_contract`）**：
@@ -182,6 +186,7 @@ def start_run(
     shutil.copy2(tpl_dir / "TASK.md", ws_dir / "TASK.md")
     shutil.copy2(tpl_dir / "BOSS_BRIEF.md", ws_dir / "BOSS_BRIEF.md")
     shutil.copy2(tpl_dir / "API_SPEC.md", ws_dir / "API_SPEC.md")
+    shutil.copy2(tpl_dir / "INCIDENT_LOG.md", ws_dir / "INCIDENT_LOG.md")
     shutil.copy2(tpl_dir / "smoke_public.py", ws_dir / "smoke_public.py")
     shutil.copytree(tpl_dir / "cloudhub", ws_dir / "cloudhub", dirs_exist_ok=True)
     shutil.copytree(tpl_dir / "tests", ws_dir / "tests", dirs_exist_ok=True)
@@ -189,6 +194,7 @@ def start_run(
     shutil.copy2(tpl_dir / "TASK.md", brief_dir / "TASK.md")
     shutil.copy2(tpl_dir / "BOSS_BRIEF.md", brief_dir / "BOSS_BRIEF.md")
     shutil.copy2(tpl_dir / "API_SPEC.md", brief_dir / "API_SPEC.md")
+    shutil.copy2(tpl_dir / "INCIDENT_LOG.md", brief_dir / "INCIDENT_LOG.md")
     shutil.copy2(tpl_dir / "RETROSPECTIVE.md", brief_dir / "RETROSPECTIVE.md")
     (brief_dir / "MARSHAL_DESK.md").write_text(_build_marshal_desk_guide(model_clean), encoding="utf-8")
 
