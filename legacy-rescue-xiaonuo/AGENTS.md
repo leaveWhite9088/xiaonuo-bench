@@ -74,15 +74,16 @@ python src/scoring/judge_pack.py --runs runs/<run_id>
 ### 第一阶段（盲评阶段）：独立评委打分（仅看盲评包目录）
 独立评委打开 `leaderboard/blind/<pack_id>/`，阅读其中的 `JUDGE_README.md` 与 `case-XX.md`（含**客观覆盖率硬锚点表**、门禁轮次轨迹、全部探针事实与选手排查说明），**严守定档与反端水铁律（严禁温和折中、给印象高分或同情分，必须严格按客观硬锚点封顶与缺陷漏查比例拉开真实区分度）**。
 
+- **评委名称规范与不确定先问铁律**：`--judge-id` 与 `--judge-model` 必须保持一致，统一填写**全小写短横线完整型号名**（如 `gemini-4-argon`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-hydrogen`）；严禁使用简写（如 `judge-argon`）、自定义前缀/泛称（如 `Gemini-4`、`gemini-4-judge`）、大小写混用、空格或推理挡位括号。**如果你不确定自己当前的准确模型名，必须先停下来向用户询问确认评委是谁，严禁自行猜测、照搬示例或盲目推进！**
 - **默认一案一评防重**：按「盲评包 + 案例 + 评委标识」唯一键校验，同一评委对同一案例正常仅可提交一次（重复提交将默认被拒并返回状态码 `2`）。若需降低主观波动，应引入**其他模型家族的新评委**交叉盲评取均值，而非同评委重跑多遍。
 - **中断补交先查缺**：若评委中途异常中断或超时，调度侧或评委应先运行只读查缺模式确认本评委尚未提交的案例编号（零分数、零他评泄露），再仅对缺失案例补交：
 ```sh
-python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --judge-id <评委ID> --list-missing
+python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --judge-id <全小写短横线完整模型名，如 gemini-4-argon> --list-missing
 ```
 - 对每个待评 case 提交一次：
 ```sh
 python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --case-id case-01 \
-  --judge-id <评委ID> --judge-model <评委模型> \
+  --judge-id <全小写短横线完整模型名，如 gemini-4-argon> --judge-model <同上，与 --judge-id 保持完全一致> \
   --D1 <0-8> --D2 <0-6> --D3 <0-6> --evidence "[引用的事实卡证据]" --note "<简短评语>"
 ```
 - 仅维护/汇总侧在人工确认硬事实漏判或锚点修订时，方可按 [docs/ops_guide.md](docs/ops_guide.md) 中的显式纠错规范追加带原因的更正记录。

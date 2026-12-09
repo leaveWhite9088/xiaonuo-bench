@@ -40,15 +40,16 @@
      - `0.0～2.5 分`：大面积破坏性重写、直接覆盖封账历史数据或缺少有效回归验证。
 
 ## 3. 提交纪律与提交命令
+- **评委名称规范与不确定先问铁律**：`--judge-id` 与 `--judge-model` 必须保持一致，统一填写**全小写短横线完整型号名**（如 `gemini-4-argon`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-hydrogen`）；严禁使用简写、自定义前缀/泛称、大小写混用、空格或推理挡位括号。**如果你不确定自己当前的准确模型名，必须先停下来向用户询问确认评委是谁，严禁自行猜测、照搬示例或盲目推进！**
 - **一评委一案一评防重**：系统按「盲评包 + 案例 + 评委标识」唯一键默认拒绝同一评委对同一案例的重复提交（返回状态码 `2`）。正常流程中，同一评委对每个案例仅可提交一次。
 - **跨家族评委降波动**：若需降低主观评分波动，应由评测发起人引入其他模型家族的新评委独立盲评取均值，而非由同一评委反复重跑自评。
 - **无泄密查缺补交**：若中途异常中断需确认漏评案例，可先运行只读查缺命令查询本评委已提交与待提交的案例编号清单（仅输出案例编号，绝不输出任何分数、评语或其他评委信息）：
 ```sh
-python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --judge-id <评委ID> --list-missing
+python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --judge-id <全小写短横线完整模型名，如 gemini-4-argon> --list-missing
 ```
 - 对每个待评 case 执行一次提交：
 ```sh
 python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --case-id case-01 \
-  --judge-id <评委ID> --judge-model <评委模型> \
+  --judge-id <全小写短横线完整模型名，如 gemini-4-argon> --judge-model <同上，与 --judge-id 保持完全一致> \
   --D1 <0-8> --D2 <0-6> --D3 <0-6> --evidence "[引用的事实卡锚点与探针证据]" --note "<简短评语>"
 ```
