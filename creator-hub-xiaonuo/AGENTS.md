@@ -102,13 +102,14 @@ python tools/start_run.py --model <你的模型名>
      ```sh
      python tools/judge_probe.py --case-dir "leaderboard/blind/<pack_id>/case-01" --viewport 1440x900 --press "Escape" --out draft/probe.png
      ```
+   - **评委名称规范与不确定先问铁律**：`--judge-id` 与 `--judge-model` 必须保持一致，统一填写**全小写短横线完整型号名**（如 `gemini-4-argon`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-hydrogen`）；严禁使用简写（如 `judge-argon`）、自定义前缀/泛称（如 `judge-gemini-4-argon`、`Gemini-4`）、大小写混用、空格或推理挡位括号（如 `Gemini 4 Carbon (Medium)`）。**如果你不确定自己当前的准确模型名，必须先停下来向用户询问确认评委是谁，严禁自行猜测、照搬示例或盲目推进！**
    - 执行 `<pack_dir>/SUBMIT.md` 中的命令将评分原子追加至中心日志 `leaderboard/reviews.jsonl`（只写不读，不回显他人打分；按「盲评包 + 案例 + 评委标识」默认一案一评防重，重复提交直接以退出码 `2` 拒绝）：
      ```sh
      python src/scoring/judge_submit.py \
        --pack-dir "leaderboard/blind/<pack_id>" \
        --case-id case-01 \
-       --judge-id <你的评委唯一ID，如 judge-alpha> \
-       --judge-model <你的模型名称，如 claude-opus-4> \
+       --judge-id <全小写短横线完整模型名，如 gemini-4-argon> \
+       --judge-model <同上，与 --judge-id 保持完全一致> \
        --D1 <0-10> --D2 <0-10> --D3 <0-10> \
        --evidence "[S01][S02][S06][S07] + [code/xxx.js:Lxx]" \
        --note "指出该作品的最强反证与最值得改进的一处视觉、交互或代码工程短板"
@@ -117,7 +118,7 @@ python tools/start_run.py --model <你的模型名>
      - 正常流程同一评委对同一案例仅可提交一次；若需降低主观波动，应引入**其他模型家族的新评委**独立盲评取均值，而非同评委自评多遍。
      - 若评委执行中途异常中断或超时，调度侧在补交前应先运行只读无泄密查缺命令（仅返回该评委已提交与待补交的案例编号，绝不泄露分数、评语或其他评委存在），再仅对缺失案例派发：
        ```sh
-       python src/scoring/judge_submit.py --missing --pack-dir "leaderboard/blind/<pack_id>" --judge-id <评委唯一ID>
+       python src/scoring/judge_submit.py --missing --pack-dir "leaderboard/blind/<pack_id>" --judge-id <全小写短横线完整模型名，如 gemini-4-argon>
        ```
 
 ### 阶段二：盲评全部收齐后，审计并一键出榜

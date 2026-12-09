@@ -112,6 +112,8 @@ class TestScoringAndInfra(unittest.TestCase):
     def test_model_identity(self):
         self.assertEqual(canonical_model_id("DeepSeek-R1-s1"), "deepseek-r1")
         self.assertEqual(canonical_model_id("deepseek-r1"), "deepseek-r1")
+        self.assertEqual(canonical_model_id("kimi-k3"), "kimi-k3")
+        self.assertEqual(canonical_model_id("kimi-k3-s1"), "kimi-k3")
         self.assertEqual(canonical_model_id("gemini-4-carbon（Max）-run2"), "gemini-4-carbon（max）")
         self.assertTrue(matches_batch_run("demo-s1", "demo-s1"))
         with self.assertRaises(ValueError):
