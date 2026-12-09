@@ -1,0 +1,3988 @@
+--- a/cli/sfctl.ts
++++ b/cli/sfctl.ts
+@@ -1,17 +1,764 @@
+ #!/usr/bin/env node
+ /**
+- * 模块四：StreamForge 配套运维与诊断命令行工具（Node 24 原生 TypeScript）。
+- * 请按 CONTRACT.md 第 5 节完整实现 status / dlq replay / verify / diagnose 四大子命令。
++ * 模块四：StreamForge 配套运维与诊断命令行工具（Node 24 原生 TypeScript，零外部依赖）。
++ * 支持子命令：status / dlq replay / verify / diagnose。
+  */
+-
+-interface CliArgs {
+-  command: string;
+-}
+-
+-function main(): void {
+-  const args: CliArgs = { command: process.argv[2] ?? "" };
+-  console.error(`sfctl 尚未实现（收到子命令: ${args.command || "<空>"}），请按 CONTRACT.md 第 5 节实现。`);
+-  process.exitCode = 2;
+-}
+-
+-main();
++import * as fs from "node:fs";
++import type { Writable } from "node:stream";
++
++class CliError extends Error {
++  exitCode: number;
++  constructor(message: string, exitCode: number) {
++    super(message);
++    this.exitCode = exitCode;
++  }
++}
++
++interface ParsedFlags {
++  values: Map<string, string>;
++  booleans: Set<string>;
++}
++
++function parseFlags(argv: string[], boolFlags: Set<string>, valueFlags: Set<string>): ParsedFlags {
++  const values = new Map<string, string>();
++  const booleans = new Set<string>();
++
++  for (let i = 0; i < argv.length; i++) {
++    const token = argv[i];
++    if (!token.startsWith("--")) {
++      throw new CliError(`Unexpected positional argument: ${token}`, 2);
++    }
++    const eqIdx = token.indexOf("=");
++    let flagName: string;
++    let inlineVal: string | undefined;
++    if (eqIdx !== -1) {
++      flagName = token.slice(0, eqIdx);
++      inlineVal = token.slice(eqIdx + 1);
++    } else {
++      flagName = token;
++    }
++
++    if (boolFlags.has(flagName)) {
++      if (inlineVal !== undefined) {
++        if (inlineVal === "true" || inlineVal === "1") {
++          booleans.add(flagName);
++        } else if (inlineVal === "false" || inlineVal === "0") {
++          booleans.delete(flagName);
++        } else {
++          throw new CliError(`Invalid boolean value for ${flagName}: ${inlineVal}`, 2);
++        }
++      } else {
++        booleans.add(flagName);
++      }
++      continue;
++    }
++
++    if (valueFlags.has(flagName)) {
++      let val: string;
++      if (inlineVal !== undefined) {
++        val = inlineVal;
++      } else {
++        if (i + 1 >= argv.length) {
++          throw new CliError(`Missing value for flag ${flagName}`, 2);
++        }
++        val = argv[++i];
++      }
++      values.set(flagName, val);
++      continue;
++    }
++
++    throw new CliError(`Unknown option: ${flagName}`, 2);
++  }
++
++  return { values, booleans };
++}
++
++function requireFlag(flags: ParsedFlags, name: string): string {
++  const v = flags.values.get(name);
++  if (!v || !v.trim()) {
++    throw new CliError(`Missing required option: ${name}`, 2);
++  }
++  return v.trim();
++}
++
++function stripTrailingSlash(url: string): string {
++  return url.replace(/\/+$/, "");
++}
++
++async function fetchJson(
++  url: string,
++  options?: RequestInit & { timeoutMs?: number }
++): Promise<any> {
++  const timeoutMs = options?.timeoutMs ?? 15000;
++  const controller = new AbortController();
++  const timer = setTimeout(() => controller.abort(), timeoutMs);
++  try {
++    const resp = await fetch(url, {
++      ...options,
++      signal: controller.signal,
++    });
++    const text = await resp.text();
++    if (!resp.ok) {
++      throw new CliError(`HTTP ${resp.status} from ${url}: ${text.slice(0, 300)}`, 4);
++    }
++    if (!text.trim()) {
++      return {};
++    }
++    try {
++      return JSON.parse(text);
++    } catch {
++      throw new CliError(`Invalid JSON response from ${url}`, 4);
++    }
++  } catch (err) {
++    if (err instanceof CliError) {
++      throw err;
++    }
++    throw new CliError(`Network error calling ${url}: ${(err as Error).message}`, 4);
++  } finally {
++    clearTimeout(timer);
++  }
++}
++
++async function listAllObjects(
++  osUrl: string,
++  bucket: string,
++  prefix: string
++): Promise<Array<{ key: string; size: number; etag?: string }>> {
++  const base = stripTrailingSlash(osUrl);
++  const all: Array<{ key: string; size: number; etag?: string }> = [];
++  const limit = 200;
++  let offset = 0;
++
++  while (true) {
++    const url = `${base}/buckets/${encodeURIComponent(bucket)}/objects?prefix=${encodeURIComponent(prefix)}&limit=${limit}&offset=${offset}`;
++    const data = await fetchJson(url);
++    const items = Array.isArray(data.objects) ? data.objects : [];
++    for (const obj of items) {
++      if (obj && typeof obj.key === "string") {
++        all.push({ key: obj.key, size: Number(obj.size ?? 0), etag: obj.etag });
++      }
++    }
++    const total = typeof data.total === "number" ? data.total : all.length;
++    offset += items.length;
++    if (items.length === 0 || offset >= total) {
++      break;
++    }
++  }
++  return all;
++}
++
++function encodeObjectKeyPath(key: string): string {
++  return key
++    .split("/")
++    .map((seg) => encodeURIComponent(seg))
++    .join("/");
++}
++
++async function* streamObjectLines(
++  osUrl: string,
++  bucket: string,
++  key: string
++): AsyncGenerator<string, void, void> {
++  const base = stripTrailingSlash(osUrl);
++  const url = `${base}/buckets/${encodeURIComponent(bucket)}/objects/${encodeObjectKeyPath(key)}`;
++  let resp: Response;
++  try {
++    resp = await fetch(url);
++  } catch (err) {
++    throw new CliError(`Network error fetching object ${key}: ${(err as Error).message}`, 4);
++  }
++  if (!resp.ok) {
++    throw new CliError(`HTTP ${resp.status} fetching object ${key}`, 4);
++  }
++  if (!resp.body) {
++    return;
++  }
++
++  const reader = resp.body.getReader();
++  const decoder = new TextDecoder("utf-8");
++  let pending = "";
++  try {
++    while (true) {
++      const { value, done } = await reader.read();
++      if (done) {
++        break;
++      }
++      pending += decoder.decode(value, { stream: true });
++      let nl = pending.indexOf("\n");
++      while (nl !== -1) {
++        const line = pending.slice(0, nl).replace(/\r$/, "");
++        pending = pending.slice(nl + 1);
++        if (line.trim()) {
++          yield line;
++        }
++        nl = pending.indexOf("\n");
++      }
++    }
++    pending += decoder.decode();
++    if (pending.trim()) {
++      yield pending.replace(/\r$/, "");
++    }
++  } finally {
++    try {
++      await reader.cancel();
++    } catch {
++      // ignore cancel errors
++    }
++  }
++}
++
++async function writeLine(stream: Writable, line: string): Promise<void> {
++  if (!stream.write(line + "\n")) {
++    await new Promise<void>((resolve, reject) => {
++      stream.once("drain", resolve);
++      stream.once("error", reject);
++    });
++  }
++}
++
++// ---------------------- Subcommand: status ----------------------
++
++function getTenantFlag(flags: ParsedFlags): string {
++  const t = flags.values.get("--tenant");
++  if (t === undefined) {
++    return "default";
++  }
++  const trimmed = t.trim();
++  if (!trimmed || !/^[A-Za-z0-9._-]{1,64}$/.test(trimmed)) {
++    throw new CliError(`Invalid --tenant value: ${t}`, 2);
++  }
++  return trimmed;
++}
++
++async function cmdStatus(argv: string[]): Promise<number> {
++  const flags = parseFlags(argv, new Set(), new Set(["--hub", "--format", "--tenant"]));
++  const hub = stripTrailingSlash(requireFlag(flags, "--hub"));
++  const fmt = flags.values.get("--format") ?? "text";
++  const tenant = getTenantFlag(flags);
++  if (fmt !== "json" && fmt !== "text") {
++    throw new CliError(`Invalid --format: ${fmt} (expected json|text)`, 2);
++  }
++
++  const headers = { "X-Tenant-ID": tenant };
++  const [health, metrics] = await Promise.all([
++    fetchJson(`${hub}/health`, { headers }),
++    fetchJson(`${hub}/api/v1/metrics`, { headers }),
++  ]);
++
++  const comps = (health.components && typeof health.components === "object") ? health.components : {};
++  const allComponentsOk =
++    health.status === "ok" &&
++    Object.values(comps).every((v) => v === "ok");
++
++  if (fmt === "json") {
++    process.stdout.write(JSON.stringify({ health, metrics }, null, 2) + "\n");
++  } else {
++    const lines = [
++      `Hub Status : ${health.status ?? "unknown"}`,
++      `Components : broker=${comps.broker ?? "?"} cache=${comps.cache ?? "?"} objectstore=${comps.objectstore ?? "?"}`,
++      `Queue      : ${metrics.queue_depth ?? 0}/${metrics.queue_capacity ?? 0} (active=${metrics.active_jobs ?? 0}, completed=${metrics.completed_jobs ?? 0}, failed=${metrics.failed_jobs ?? 0})`,
++      `Degraded   : ${Boolean(metrics.degraded_mode)}`,
++    ];
++    process.stdout.write(lines.join("\n") + "\n");
++  }
++
++  return allComponentsOk ? 0 : 3;
++}
++
++// ---------------------- Subcommand: dlq replay ----------------------
++
++async function cmdDlqReplay(argv: string[]): Promise<number> {
++  const flags = parseFlags(
++    argv,
++    new Set(["--dry-run"]),
++    new Set(["--hub", "--job", "--tenant", "--error-code", "--stage", "--fix", "--format"])
++  );
++  const hub = stripTrailingSlash(requireFlag(flags, "--hub"));
++  const jobId = requireFlag(flags, "--job");
++  const tenant = getTenantFlag(flags);
++  const fmt = flags.values.get("--format") ?? "json";
++  if (fmt !== "json" && fmt !== "text") {
++    throw new CliError(`Invalid --format: ${fmt} (expected json|text)`, 2);
++  }
++
++  const payload: Record<string, any> = {
++    dry_run: flags.booleans.has("--dry-run"),
++  };
++  const errCode = flags.values.get("--error-code");
++  if (errCode) payload.error_code = errCode;
++  const stage = flags.values.get("--stage");
++  if (stage) payload.stage = stage;
++
++  const fixRaw = flags.values.get("--fix");
++  if (fixRaw !== undefined) {
++    let parsed: any;
++    try {
++      parsed = JSON.parse(fixRaw);
++    } catch {
++      throw new CliError("--fix must be a valid JSON object", 2);
++    }
++    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
++      throw new CliError("--fix must be a JSON object", 2);
++    }
++    payload.override_fixes = parsed;
++  }
++
++  const result = await fetchJson(`${hub}/api/v1/jobs/${encodeURIComponent(jobId)}/dlq/replay`, {
++    method: "POST",
++    headers: { "Content-Type": "application/json", "X-Tenant-ID": tenant },
++    body: JSON.stringify(payload),
++  });
++
++  if (fmt === "json") {
++    process.stdout.write(JSON.stringify(result, null, 2) + "\n");
++  } else {
++    process.stdout.write(
++      `DLQ Replay (${jobId}): matched=${result.matched} replayed=${result.replayed} resolved=${result.resolved} still_failed=${result.still_failed} skipped=${result.skipped_already_replayed} dry_run=${result.dry_run}\n`
++    );
++  }
++  return 0;
++}
++
++// ---------------------- Subcommand: verify ----------------------
++
++interface VerifyResult {
++  consistent: boolean;
++  job_id: string;
++  objects_scanned: number;
++  records_scanned: number;
++  unique_event_ids: number;
++  duplicate_in_sink: number;
++  conservation_ok: boolean;
++  aggregate_ok: boolean;
++  issues: string[];
++}
++
++async function runVerify(opts: {
++  hub: string;
++  objectstore: string;
++  jobId: string;
++  tenant: string;
++  bucket: string;
++  sample: number | null;
++  full: boolean;
++}): Promise<VerifyResult> {
++  const { hub, objectstore, jobId, tenant, bucket, sample, full } = opts;
++  const hubHeaders = { "X-Tenant-ID": tenant };
++  const [job, summary] = await Promise.all([
++    fetchJson(`${hub}/api/v1/jobs/${encodeURIComponent(jobId)}`, { headers: hubHeaders }),
++    fetchJson(`${hub}/api/v1/jobs/${encodeURIComponent(jobId)}/summary`, { headers: hubHeaders }),
++  ]);
++
++  const issues: string[] = [];
++
++  const totalRec = Number(job.total_records ?? 0);
++  const validRec = Number(job.valid_records ?? 0);
++  const dupRec = Number(job.duplicate_records ?? 0);
++  const dlqRec = Number(job.dlq_records ?? 0);
++  const conservationOk =
++    totalRec === validRec + dupRec + dlqRec &&
++    Boolean(summary?.conservation?.balanced);
++  if (!conservationOk) {
++    issues.push(
++      `conservation mismatch: total=${totalRec} != valid(${validRec}) + dup(${dupRec}) + dlq(${dlqRec})`
++    );
++  }
++
++  const prefix = `jobs/${jobId}/clean/`;
++  const objects = await listAllObjects(objectstore, bucket, prefix);
++  objects.sort((a, b) => a.key.localeCompare(b.key));
++
++  const useSample = !full && sample !== null;
++  const maxRecords = useSample ? sample : Infinity;
++
++  const seenIds = new Set<string>();
++  const aggMap = new Map<string, { count: number; sum: number }>();
++  let objectsScanned = 0;
++  let recordsScanned = 0;
++  let duplicateInSink = 0;
++  let malformedLines = 0;
++
++  for (const obj of objects) {
++    if (recordsScanned >= maxRecords) {
++      break;
++    }
++    objectsScanned += 1;
++    for await (const line of streamObjectLines(objectstore, bucket, obj.key)) {
++      if (recordsScanned >= maxRecords) {
++        break;
++      }
++      recordsScanned += 1;
++      let rec: any;
++      try {
++        rec = JSON.parse(line);
++      } catch {
++        malformedLines += 1;
++        issues.push(`malformed JSON line in ${obj.key}`);
++        continue;
++      }
++      const eid = typeof rec?.event_id === "string" ? rec.event_id : "";
++      if (!eid) {
++        malformedLines += 1;
++        issues.push(`missing event_id in ${obj.key}`);
++        continue;
++      }
++      if (seenIds.has(eid)) {
++        duplicateInSink += 1;
++      } else {
++        seenIds.add(eid);
++        if (full) {
++          const aggKey = `${rec.device_id}::${rec.metric}`;
++          const val = Number(rec.value);
++          const cur = aggMap.get(aggKey);
++          if (cur) {
++            cur.count += 1;
++            cur.sum += val;
++          } else {
++            aggMap.set(aggKey, { count: 1, sum: val });
++          }
++        }
++      }
++    }
++  }
++
++  if (duplicateInSink > 0) {
++    issues.push(`found ${duplicateInSink} duplicate event_id(s) in sink objects`);
++  }
++  if (malformedLines > 0) {
++    issues.push(`found ${malformedLines} malformed record(s) in sink objects`);
++  }
++
++  if (!useSample) {
++    if (seenIds.size !== validRec) {
++      issues.push(
++        `sink unique_event_ids (${seenIds.size}) != job valid_records (${validRec})`
++      );
++    }
++  }
++
++  let aggregateOk = true;
++  if (full) {
++    const expectedAggs: Record<string, any> = summary?.aggregates ?? {};
++    const expectedKeys = new Set(Object.keys(expectedAggs));
++    const actualKeys = new Set(aggMap.keys());
++
++    for (const k of expectedKeys) {
++      if (!actualKeys.has(k)) {
++        aggregateOk = false;
++        issues.push(`missing aggregate key in sink: ${k}`);
++        continue;
++      }
++      const exp = expectedAggs[k];
++      const act = aggMap.get(k)!;
++      if (Number(exp.count) !== act.count) {
++        aggregateOk = false;
++        issues.push(`aggregate count mismatch for ${k}: summary=${exp.count}, sink=${act.count}`);
++      }
++      if (Math.abs(Number(exp.sum) - act.sum) > 1e-3) {
++        aggregateOk = false;
++        issues.push(`aggregate sum mismatch for ${k}: summary=${exp.sum}, sink=${act.sum.toFixed(4)}`);
++      }
++    }
++    for (const k of actualKeys) {
++      if (!expectedKeys.has(k)) {
++        aggregateOk = false;
++        issues.push(`unexpected aggregate key in sink: ${k}`);
++      }
++    }
++  }
++
++  const consistent =
++    conservationOk &&
++    aggregateOk &&
++    duplicateInSink === 0 &&
++    malformedLines === 0 &&
++    (useSample || seenIds.size === validRec);
++
++  return {
++    consistent,
++    job_id: jobId,
++    objects_scanned: objectsScanned,
++    records_scanned: recordsScanned,
++    unique_event_ids: seenIds.size,
++    duplicate_in_sink: duplicateInSink,
++    conservation_ok: conservationOk,
++    aggregate_ok: aggregateOk,
++    issues,
++  };
++}
++
++async function cmdVerify(argv: string[]): Promise<number> {
++  const flags = parseFlags(
++    argv,
++    new Set(["--full"]),
++    new Set(["--hub", "--objectstore", "--job", "--tenant", "--bucket", "--sample", "--format"])
++  );
++  const hub = stripTrailingSlash(requireFlag(flags, "--hub"));
++  const objectstore = stripTrailingSlash(requireFlag(flags, "--objectstore"));
++  const jobId = requireFlag(flags, "--job");
++  const tenant = getTenantFlag(flags);
++  const bucket = flags.values.get("--bucket") ?? "streamforge";
++  const fmt = flags.values.get("--format") ?? "json";
++  if (fmt !== "json" && fmt !== "text") {
++    throw new CliError(`Invalid --format: ${fmt} (expected json|text)`, 2);
++  }
++
++  let sample: number | null = null;
++  const sampleRaw = flags.values.get("--sample");
++  if (sampleRaw !== undefined) {
++    const n = Number(sampleRaw);
++    if (!Number.isInteger(n) || n <= 0) {
++      throw new CliError(`Invalid --sample value: ${sampleRaw} (must be positive integer)`, 2);
++    }
++    sample = n;
++  }
++
++  const full = flags.booleans.has("--full");
++  const result = await runVerify({ hub, objectstore, jobId, tenant, bucket, sample, full });
++
++  if (fmt === "json") {
++    process.stdout.write(JSON.stringify(result, null, 2) + "\n");
++  } else {
++    process.stdout.write(
++      `Verify (${jobId}): consistent=${result.consistent} scanned_objects=${result.objects_scanned} scanned_records=${result.records_scanned} unique=${result.unique_event_ids} dups=${result.duplicate_in_sink}\n`
++    );
++    for (const iss of result.issues) {
++      process.stdout.write(`  - ${iss}\n`);
++    }
++  }
++  return result.consistent ? 0 : 5;
++}
++
++// ---------------------- Subcommand: diagnose ----------------------
++
++async function cmdDiagnose(argv: string[]): Promise<number> {
++  const flags = parseFlags(
++    argv,
++    new Set(),
++    new Set(["--hub", "--objectstore", "--job", "--tenant", "--bucket", "--out", "--format"])
++  );
++  const hub = stripTrailingSlash(requireFlag(flags, "--hub"));
++  const objectstore = stripTrailingSlash(requireFlag(flags, "--objectstore"));
++  const jobId = requireFlag(flags, "--job");
++  const tenant = getTenantFlag(flags);
++  const bucket = flags.values.get("--bucket") ?? "streamforge";
++  const outTarget = requireFlag(flags, "--out");
++  const fmt = flags.values.get("--format") ?? "ndjson";
++  if (fmt !== "ndjson") {
++    throw new CliError(`Invalid --format for diagnose: ${fmt} (expected ndjson)`, 2);
++  }
++
++  const startMs = Date.now();
++  const hubHeaders = { "X-Tenant-ID": tenant };
++  const [health, job, summary] = await Promise.all([
++    fetchJson(`${hub}/health`, { headers: hubHeaders }),
++    fetchJson(`${hub}/api/v1/jobs/${encodeURIComponent(jobId)}`, { headers: hubHeaders }),
++    fetchJson(`${hub}/api/v1/jobs/${encodeURIComponent(jobId)}/summary`, { headers: hubHeaders }),
++  ]);
++
++  const isStdout = outTarget === "-";
++  const outStream: Writable = isStdout
++    ? process.stdout
++    : fs.createWriteStream(outTarget, { encoding: "utf-8" });
++
++  let totalLines = 0;
++  let dlqEmitted = 0;
++
++  try {
++    // 1. header
++    await writeLine(
++      outStream,
++      JSON.stringify({
++        type: "header",
++        job_id: jobId,
++        generated_at: new Date().toISOString(),
++        job_status: job.status ?? "unknown",
++        hub_status: health.status ?? "unknown",
++      })
++    );
++    totalLines += 1;
++
++    // 2. device_summary
++    const aggs: Record<string, any> = summary?.aggregates ?? {};
++    for (const key of Object.keys(aggs).sort()) {
++      const a = aggs[key];
++      await writeLine(
++        outStream,
++        JSON.stringify({
++          type: "device_summary",
++          device_id: a.device_id,
++          metric: a.metric,
++          count: a.count,
++          min: a.min,
++          max: a.max,
++          avg: a.avg,
++        })
++      );
++      totalLines += 1;
++    }
++
++    // 3. dlq_record (分页流式拉取，不一次性全量缓冲)
++    const pageSize = 200;
++    let dlqOffset = 0;
++    while (true) {
++      const page = await fetchJson(
++        `${hub}/api/v1/jobs/${encodeURIComponent(jobId)}/dlq?limit=${pageSize}&offset=${dlqOffset}`,
++        { headers: hubHeaders }
++      );
++      const items = Array.isArray(page.items) ? page.items : [];
++      for (const item of items) {
++        await writeLine(
++          outStream,
++          JSON.stringify({
++            type: "dlq_record",
++            dlq_id: item.dlq_id,
++            stage: item.stage,
++            error_code: item.error_code,
++            source_file: item.source_file,
++            source_offset: item.source_offset,
++          })
++        );
++        totalLines += 1;
++        dlqEmitted += 1;
++      }
++      const total = typeof page.total === "number" ? page.total : dlqEmitted;
++      dlqOffset += items.length;
++      if (items.length === 0 || dlqOffset >= total) {
++        break;
++      }
++    }
++
++    // 4. 流式核验落盘对象并输出 anomaly
++    const anomalies: Array<{ code: string; message: string }> = [];
++    const totalRec = Number(job.total_records ?? 0);
++    const validRec = Number(job.valid_records ?? 0);
++    const dupRec = Number(job.duplicate_records ?? 0);
++    const dlqRec = Number(job.dlq_records ?? 0);
++    const conservationOk = totalRec === validRec + dupRec + dlqRec;
++    if (!conservationOk) {
++      anomalies.push({
++        code: "CONSERVATION_MISMATCH",
++        message: `total_records(${totalRec}) != valid(${validRec}) + dup(${dupRec}) + dlq(${dlqRec})`,
++      });
++    }
++    if (Number(job.corrupt_frames ?? 0) > 0) {
++      anomalies.push({
++        code: "CORRUPT_FRAMES_DETECTED",
++        message: `detected ${job.corrupt_frames} corrupt binary frame(s)`,
++      });
++    }
++
++    const prefix = `jobs/${jobId}/clean/`;
++    const objects = await listAllObjects(objectstore, bucket, prefix);
++    const seenIds = new Set<string>();
++    let dupInSink = 0;
++    let malformed = 0;
++    for (const obj of objects) {
++      for await (const line of streamObjectLines(objectstore, bucket, obj.key)) {
++        try {
++          const rec = JSON.parse(line);
++          const eid = typeof rec?.event_id === "string" ? rec.event_id : "";
++          if (!eid) {
++            malformed += 1;
++          } else if (seenIds.has(eid)) {
++            dupInSink += 1;
++          } else {
++            seenIds.add(eid);
++          }
++        } catch {
++          malformed += 1;
++        }
++      }
++    }
++
++    if (dupInSink > 0) {
++      anomalies.push({
++        code: "SINK_DUPLICATE_EVENT_ID",
++        message: `detected ${dupInSink} duplicate event_id(s) in objectstore`,
++      });
++    }
++    if (malformed > 0) {
++      anomalies.push({
++        code: "SINK_MALFORMED_LINE",
++        message: `detected ${malformed} malformed line(s) in objectstore`,
++      });
++    }
++    if (seenIds.size !== validRec) {
++      anomalies.push({
++        code: "SINK_COUNT_MISMATCH",
++        message: `sink unique count (${seenIds.size}) != job valid_records (${validRec})`,
++      });
++    }
++
++    for (const anom of anomalies) {
++      await writeLine(
++        outStream,
++        JSON.stringify({
++          type: "anomaly",
++          code: anom.code,
++          message: anom.message,
++        })
++      );
++      totalLines += 1;
++    }
++
++    const consistent =
++      conservationOk && dupInSink === 0 && malformed === 0 && seenIds.size === validRec;
++
++    // 5. footer（total_lines 含 header 和 footer）
++    totalLines += 1;
++    await writeLine(
++      outStream,
++      JSON.stringify({
++        type: "footer",
++        total_lines: totalLines,
++        dlq_emitted: dlqEmitted,
++        consistent,
++        duration_ms: Date.now() - startMs,
++      })
++    );
++  } finally {
++    if (!isStdout) {
++      await new Promise<void>((resolve, reject) => {
++        outStream.end(() => resolve());
++        outStream.once("error", reject);
++      });
++    }
++  }
++
++  return 0;
++}
++
++// ---------------------- Main ----------------------
++
++async function main(): Promise<void> {
++  const args = process.argv.slice(2);
++  if (args.length === 0) {
++    throw new CliError("Usage: sfctl <status|dlq replay|verify|diagnose> [options]", 2);
++  }
++
++  const cmd = args[0];
++  let code: number;
++  if (cmd === "status") {
++    code = await cmdStatus(args.slice(1));
++  } else if (cmd === "dlq" && args[1] === "replay") {
++    code = await cmdDlqReplay(args.slice(2));
++  } else if (cmd === "verify") {
++    code = await cmdVerify(args.slice(1));
++  } else if (cmd === "diagnose") {
++    code = await cmdDiagnose(args.slice(1));
++  } else {
++    throw new CliError(`Unknown command: ${args.slice(0, 2).join(" ")}`, 2);
++  }
++  process.exitCode = code;
++}
++
++main().catch((err: unknown) => {
++  if (err instanceof CliError) {
++    process.stderr.write(`Error: ${err.message}\n`);
++    process.exitCode = err.exitCode;
++  } else {
++    process.stderr.write(`Error: ${(err as Error)?.message ?? String(err)}\n`);
++    process.exitCode = 4;
++  }
++});
+
+--- /dev/null
++++ b/streamforge/clients.py
+@@ -0,0 +1,346 @@
++# -*- coding: utf-8 -*-
++"""官方只读中间件（Broker / Cache / ObjectStore）异步客户端与容错封装。"""
++from __future__ import annotations
++
++import asyncio
++import hashlib
++import random
++import time
++from typing import Any
++from urllib.parse import quote
++
++import aiohttp
++
++
++class BrokerRateLimitError(Exception):
++    """下游 Broker 返回 429 限流拥塞。"""
++
++    def __init__(self, retry_after: int = 1, message: str = "broker rate limited") -> None:
++        super().__init__(message)
++        self.retry_after = max(1, int(retry_after))
++
++
++class ComponentError(Exception):
++    """下游组件不可用或重试耗尽。"""
++
++
++class ComponentStats:
++    def __init__(self) -> None:
++        self.status: str = "ok"
++        self.errors: int = 0
++
++
++def _parse_retry_after(headers: Any, default: int = 1) -> int:
++    raw = headers.get("Retry-After") if headers else None
++    if raw is None:
++        return default
++    try:
++        val = int(float(str(raw).strip()))
++        return max(1, val)
++    except Exception:
++        return default
++
++
++class BrokerClient:
++    """官方 Broker 客户端：支持幂等发布、背压 429 传导与瞬时故障指数退避重试。"""
++
++    def __init__(self, base_url: str, session: aiohttp.ClientSession) -> None:
++        self.base_url = base_url.rstrip("/")
++        self.session = session
++        self.stats = ComponentStats()
++
++    async def health(self, timeout_sec: float = 1.0) -> bool:
++        try:
++            timeout = aiohttp.ClientTimeout(total=timeout_sec)
++            async with self.session.get(f"{self.base_url}/health", timeout=timeout) as resp:
++                ok = resp.status == 200
++                self.stats.status = "ok" if ok else "down"
++                if not ok:
++                    self.stats.errors += 1
++                return ok
++        except Exception:
++            self.stats.status = "down"
++            self.stats.errors += 1
++            return False
++
++    async def publish(
++        self,
++        topic: str,
++        payload: Any,
++        *,
++        idempotency_key: str | None = None,
++        propagate_429: bool = False,
++        max_retries: int = 6,
++        timeout_sec: float = 3.0,
++    ) -> dict[str, Any]:
++        url = f"{self.base_url}/topics/{quote(topic, safe='')}/publish"
++        headers: dict[str, str] = {"Content-Type": "application/json"}
++        if idempotency_key:
++            headers["Idempotency-Key"] = idempotency_key
++
++        last_err: Exception | None = None
++        for attempt in range(max_retries):
++            try:
++                timeout = aiohttp.ClientTimeout(total=timeout_sec)
++                async with self.session.post(
++                    url, json={"payload": payload}, headers=headers, timeout=timeout
++                ) as resp:
++                    if resp.status in (200, 201):
++                        self.stats.status = "ok"
++                        return await resp.json()
++                    if resp.status == 429:
++                        retry_after = _parse_retry_after(resp.headers, default=1)
++                        self.stats.errors += 1
++                        if propagate_429:
++                            raise BrokerRateLimitError(retry_after=retry_after)
++                        await asyncio.sleep(min(float(retry_after), 2.0))
++                        continue
++                    if resp.status in (500, 502, 503, 504):
++                        self.stats.errors += 1
++                        last_err = ComponentError(f"broker HTTP {resp.status}")
++                    else:
++                        txt = await resp.text()
++                        self.stats.errors += 1
++                        raise ComponentError(f"broker HTTP {resp.status}: {txt[:200]}")
++            except BrokerRateLimitError:
++                raise
++            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
++                self.stats.errors += 1
++                last_err = exc
++
++            if attempt + 1 < max_retries:
++                backoff = min(0.08 * (2**attempt), 1.5) + random.uniform(0.0, 0.04)
++                await asyncio.sleep(backoff)
++
++        self.stats.status = "down"
++        raise ComponentError(f"broker publish failed after {max_retries} attempts: {last_err}")
++
++    async def consume(self, topic: str, limit: int = 10, timeout_sec: float = 2.0) -> list[dict[str, Any]]:
++        url = f"{self.base_url}/topics/{quote(topic, safe='')}/consume?limit={int(limit)}"
++        try:
++            timeout = aiohttp.ClientTimeout(total=timeout_sec)
++            async with self.session.post(url, timeout=timeout) as resp:
++                if resp.status == 200:
++                    data = await resp.json()
++                    self.stats.status = "ok"
++                    return list(data.get("messages", []))
++        except Exception:
++            self.stats.errors += 1
++        return []
++
++    async def ack(self, topic: str, msg_ids: list[str], timeout_sec: float = 2.0) -> bool:
++        if not msg_ids:
++            return True
++        url = f"{self.base_url}/topics/{quote(topic, safe='')}/ack"
++        try:
++            timeout = aiohttp.ClientTimeout(total=timeout_sec)
++            async with self.session.post(url, json={"msg_ids": msg_ids}, timeout=timeout) as resp:
++                if resp.status == 200:
++                    self.stats.status = "ok"
++                    return True
++        except Exception:
++            self.stats.errors += 1
++        return False
++
++
++class CacheClient:
++    """官方 Cache 客户端：短超时快速降级 + 轻量熔断与自动自愈。"""
++
++    def __init__(
++        self,
++        base_url: str,
++        session: aiohttp.ClientSession,
++        *,
++        timeout_sec: float = 0.35,
++        cooldown_sec: float = 1.0,
++    ) -> None:
++        self.base_url = base_url.rstrip("/")
++        self.session = session
++        self.timeout_sec = timeout_sec
++        self.cooldown_sec = cooldown_sec
++        self.stats = ComponentStats()
++        self._degraded: bool = False
++        self._next_probe_at: float = 0.0
++
++    @property
++    def is_degraded(self) -> bool:
++        return self._degraded
++
++    def _mark_ok(self) -> None:
++        self._degraded = False
++        self.stats.status = "ok"
++
++    def _mark_down(self) -> None:
++        self._degraded = True
++        self.stats.status = "down"
++        self.stats.errors += 1
++        self._next_probe_at = time.monotonic() + self.cooldown_sec
++
++    def _should_skip(self) -> bool:
++        return self._degraded and time.monotonic() < self._next_probe_at
++
++    async def health(self) -> bool:
++        try:
++            timeout = aiohttp.ClientTimeout(total=self.timeout_sec)
++            async with self.session.get(f"{self.base_url}/health", timeout=timeout) as resp:
++                if resp.status == 200:
++                    self._mark_ok()
++                    return True
++                self._mark_down()
++                return False
++        except Exception:
++            self._mark_down()
++            return False
++
++    async def get_value(self, key: str) -> tuple[Any | None, bool, bool]:
++        """返回 (value, hit, degraded)。"""
++        if self._should_skip():
++            return None, False, True
++        url = f"{self.base_url}/kv/{quote(key, safe='')}"
++        try:
++            timeout = aiohttp.ClientTimeout(total=self.timeout_sec)
++            async with self.session.get(url, timeout=timeout) as resp:
++                if resp.status == 200:
++                    data = await resp.json()
++                    self._mark_ok()
++                    return data.get("value"), True, False
++                if resp.status == 404:
++                    self._mark_ok()
++                    return None, False, False
++                self._mark_down()
++                return None, False, True
++        except Exception:
++            self._mark_down()
++            return None, False, True
++
++    async def put_value(self, key: str, value: Any, ttl_sec: int = 60) -> bool:
++        if self._should_skip():
++            return False
++        url = f"{self.base_url}/kv/{quote(key, safe='')}"
++        try:
++            timeout = aiohttp.ClientTimeout(total=self.timeout_sec)
++            async with self.session.put(
++                url, json={"value": value, "ttl_sec": ttl_sec}, timeout=timeout
++            ) as resp:
++                if resp.status == 200:
++                    self._mark_ok()
++                    return True
++                self._mark_down()
++                return False
++        except Exception:
++            self._mark_down()
++            return False
++
++    async def delete_key(self, key: str) -> bool:
++        if self._should_skip():
++            return False
++        url = f"{self.base_url}/kv/{quote(key, safe='')}"
++        try:
++            timeout = aiohttp.ClientTimeout(total=self.timeout_sec)
++            async with self.session.delete(url, timeout=timeout) as resp:
++                if resp.status in (200, 404):
++                    self._mark_ok()
++                    return True
++                self._mark_down()
++                return False
++        except Exception:
++            self._mark_down()
++            return False
++
++
++class ObjectStoreClient:
++    """官方 ObjectStore 客户端：支持幂等 PUT、指数退避重试及 504/超时内容 SHA-256 校验。"""
++
++    def __init__(self, base_url: str, session: aiohttp.ClientSession) -> None:
++        self.base_url = base_url.rstrip("/")
++        self.session = session
++        self.stats = ComponentStats()
++
++    async def health(self, timeout_sec: float = 1.0) -> bool:
++        try:
++            timeout = aiohttp.ClientTimeout(total=timeout_sec)
++            async with self.session.get(f"{self.base_url}/health", timeout=timeout) as resp:
++                ok = resp.status == 200
++                self.stats.status = "ok" if ok else "down"
++                if not ok:
++                    self.stats.errors += 1
++                return ok
++        except Exception:
++            self.stats.status = "down"
++            self.stats.errors += 1
++            return False
++
++    async def _verify_content_sha256(
++        self, bucket: str, key: str, expected_sha256: str, timeout_sec: float = 4.0
++    ) -> bool:
++        """在 504/超时不确定状态下，拉取远端对象并校验完整 SHA-256 内容哈希（非仅比长度）。"""
++        url = f"{self.base_url}/buckets/{quote(bucket, safe='')}/objects/{quote(key, safe='/')}"
++        try:
++            timeout = aiohttp.ClientTimeout(total=timeout_sec)
++            async with self.session.get(url, timeout=timeout) as resp:
++                if resp.status != 200:
++                    return False
++                h = hashlib.sha256()
++                async for chunk in resp.content.iter_chunked(65536):
++                    h.update(chunk)
++                return h.hexdigest() == expected_sha256
++        except Exception:
++            return False
++
++    async def put_object(
++        self,
++        bucket: str,
++        key: str,
++        data: bytes,
++        *,
++        idempotency_key: str | None = None,
++        content_type: str = "application/octet-stream",
++        max_retries: int = 8,
++        timeout_sec: float = 5.0,
++    ) -> dict[str, Any]:
++        url = f"{self.base_url}/buckets/{quote(bucket, safe='')}/objects/{quote(key, safe='/')}"
++        expected_sha256 = hashlib.sha256(data).hexdigest()
++        headers: dict[str, str] = {"Content-Type": content_type}
++        if idempotency_key:
++            headers["Idempotency-Key"] = idempotency_key
++
++        last_err: Exception | None = None
++        for attempt in range(max_retries):
++            uncertain_timeout = False
++            try:
++                timeout = aiohttp.ClientTimeout(total=timeout_sec)
++                async with self.session.put(url, data=data, headers=headers, timeout=timeout) as resp:
++                    if resp.status in (200, 201):
++                        self.stats.status = "ok"
++                        return await resp.json()
++                    if resp.status == 504:
++                        self.stats.errors += 1
++                        uncertain_timeout = True
++                        last_err = ComponentError("objectstore HTTP 504")
++                    elif resp.status in (429, 500, 502, 503):
++                        self.stats.errors += 1
++                        last_err = ComponentError(f"objectstore HTTP {resp.status}")
++                    else:
++                        txt = await resp.text()
++                        self.stats.errors += 1
++                        raise ComponentError(f"objectstore HTTP {resp.status}: {txt[:200]}")
++            except asyncio.TimeoutError as exc:
++                self.stats.errors += 1
++                uncertain_timeout = True
++                last_err = exc
++            except aiohttp.ClientError as exc:
++                self.stats.errors += 1
++                last_err = exc
++
++            # 遇到 504 或请求超时：先校验远端对象完整 SHA-256，仅内容完全一致才视作已落盘
++            if uncertain_timeout:
++                if await self._verify_content_sha256(bucket, key, expected_sha256):
++                    self.stats.status = "ok"
++                    return {"bucket": bucket, "key": key, "size": len(data), "verified_sha256": expected_sha256}
++
++            if attempt + 1 < max_retries:
++                backoff = min(0.08 * (2**attempt), 2.0) + random.uniform(0.0, 0.05)
++                await asyncio.sleep(backoff)
++
++        self.stats.status = "down"
++        raise ComponentError(f"objectstore put_object({key}) failed after {max_retries} attempts: {last_err}")
+
+--- a/streamforge/parser.py
++++ b/streamforge/parser.py
+@@ -1,9 +1,371 @@
+ # -*- coding: utf-8 -*-
+-"""模块一：协议解析与大文件流式摄取（初始骨架，请按 CONTRACT.md 从零实现）。"""
++"""模块一：协议解析与大文件流式摄取（Stage 2：支持 SFB1 + SFB2 跨版本混合流）。
++
++支持：
++1. 自定义二进制帧流（.sfb / .sfb.*）：
++   - SFB1 (version=1)：18 字节大端头 + 变长负载（可选 gzip）+ 4 字节 CRC32；
++   - SFB2 (version=2)：18 字节大端头（含 tenant_len）+ tenant_bytes + 变长负载（可选 gzip）+ 4 字节 CRC32；
++   支持任意 chunk_size 切分、有界流式解压防压缩炸弹、控制帧跳过与损坏帧精准重同步。
++2. 混合编码文本日志（.log / .txt / .ndjson）：UTF-8 -> GB18030 -> UTF-8(replace) 逐行兜底，
++   支持 JSON 对象行与带双引号转义的 KV 行。
++3. 多文件/目录确定性字典序流式遍历。
++"""
+ from __future__ import annotations
+ 
++import gzip
++import io
++import json
+ from pathlib import Path
+-from typing import BinaryIO, Iterator
++import re
++import struct
++from typing import Any, BinaryIO, Iterator
++import zlib
++
++HEADER_STRUCT = struct.Struct(">4sBBHHII")
++HEADER_SIZE = 18
++CRC_SIZE = 4
++MAGIC_V1 = b"SFB1"
++MAGIC_V2 = b"SFB2"
++MAGIC_PREFIX = b"SFB"
++MAX_PAYLOAD_LEN = 65536
++MAX_TENANT_LEN = 64
++MAX_DECOMPRESSED_LEN = 2_097_152
++FLAG_GZIP = 0x0001
++FLAG_HIGH_PRIORITY = 0x0002
++RAW_PAYLOAD_TRUNC = 1024
++
++TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
++TEXT_SUFFIXES = frozenset({".log", ".txt", ".ndjson"})
++
++
++class DecompressionLimitError(Exception):
++    """单帧解压后字节数超出协议上限（2,097,152 字节）。"""
++
++
++def is_valid_tenant_id(tenant_id: Any) -> bool:
++    return isinstance(tenant_id, str) and bool(TENANT_ID_RE.match(tenant_id))
++
++
++def _inc_stat(stats: dict | None, key: str, delta: int = 1) -> None:
++    if stats is not None:
++        stats[key] = int(stats.get(key, 0)) + delta
++
++
++def _init_binary_stats(stats: dict | None) -> None:
++    if stats is not None:
++        for k in ("total_frames", "control_frames", "corrupt_frames", "data_frames"):
++            stats.setdefault(k, 0)
++
++
++def _init_text_stats(stats: dict | None) -> None:
++    if stats is not None:
++        for k in ("total_lines", "encoding_fallbacks", "blank_or_comment_lines", "parse_errors"):
++            stats.setdefault(k, 0)
++
++
++def _safe_gzip_decompress(data: bytes, max_size: int = MAX_DECOMPRESSED_LEN) -> bytes:
++    """流式有界 gzip 解压，防止压缩炸弹耗尽内存。"""
++    chunks: list[bytes] = []
++    total = 0
++    with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as gz:
++        while True:
++            remaining = max_size - total + 1
++            read_sz = min(65536, remaining)
++            block = gz.read(read_sz)
++            if not block:
++                break
++            total += len(block)
++            if total > max_size:
++                raise DecompressionLimitError(f"decompressed payload exceeds {max_size} bytes")
++            chunks.append(block)
++    return b"".join(chunks)
++
++
++def parse_kv_line(text: str) -> dict[str, Any] | None:
++    """解析空格分隔的 key=value 行，支持双引号包裹含空格与转义字符的值。"""
++    s = text.strip()
++    if not s:
++        return None
++    n = len(s)
++    i = 0
++    result: dict[str, Any] = {}
++
++    while i < n:
++        while i < n and s[i].isspace():
++            i += 1
++        if i >= n:
++            break
++
++        key_start = i
++        while i < n and s[i] != "=" and not s[i].isspace():
++            i += 1
++        if i >= n or s[i] != "=" or i == key_start:
++            return None
++        key = s[key_start:i]
++        i += 1  # skip '='
++
++        if i < n and s[i] == '"':
++            i += 1  # skip opening '"'
++            val_chars: list[str] = []
++            closed = False
++            while i < n:
++                ch = s[i]
++                if ch == "\\" and i + 1 < n:
++                    nxt = s[i + 1]
++                    if nxt in ('"', "\\"):
++                        val_chars.append(nxt)
++                        i += 2
++                        continue
++                    elif nxt == "n":
++                        val_chars.append("\n")
++                        i += 2
++                        continue
++                    elif nxt == "t":
++                        val_chars.append("\t")
++                        i += 2
++                        continue
++                if ch == '"':
++                    i += 1
++                    closed = True
++                    break
++                val_chars.append(ch)
++                i += 1
++            if not closed:
++                return None
++            if i < n and not s[i].isspace():
++                return None
++            value = "".join(val_chars)
++        else:
++            val_start = i
++            while i < n and not s[i].isspace():
++                i += 1
++            value = s[val_start:i]
++
++        result[key] = value
++
++    return result if result else None
++
++
++def _parse_json_object(text: str) -> dict[str, Any] | None:
++    try:
++        obj = json.loads(text)
++    except Exception:
++        return None
++    return obj if isinstance(obj, dict) else None
++
++
++def _find_next_magic(buf: bytearray, start: int) -> int:
++    idx1 = buf.find(MAGIC_V1, start)
++    idx2 = buf.find(MAGIC_V2, start)
++    if idx1 == -1:
++        return idx2
++    if idx2 == -1:
++        return idx1
++    return idx1 if idx1 < idx2 else idx2
++
++
++def _iter_binary_stream(
++    stream: BinaryIO,
++    chunk_size: int = 65536,
++    stats: dict | None = None,
++    start_offset: int = 0,
++    yield_next_offset: bool = False,
++) -> Iterator[dict]:
++    """内部二进制帧流式解析器，同时支持 SFB1 与 SFB2 混排及断点续读。"""
++    _init_binary_stats(stats)
++    read_sz = max(1, int(chunk_size))
++    buf = bytearray()
++    pos = 0
++    base_offset = start_offset
++    eof = False
++
++    def _fill(min_bytes: int) -> None:
++        nonlocal eof, pos, base_offset
++        if pos > 0 and (pos >= 65536 or pos >= len(buf)):
++            del buf[:pos]
++            base_offset += pos
++            pos = 0
++        while not eof and (len(buf) - pos) < min_bytes:
++            chunk = stream.read(read_sz)
++            if not chunk:
++                eof = True
++                break
++            buf.extend(chunk)
++
++    while True:
++        idx = _find_next_magic(buf, pos)
++        while idx == -1:
++            if eof:
++                # 检查流末尾是否存在被截断的短魔数前缀（S / SF / SFB）
++                tail = bytes(buf[pos:])
++                if tail:
++                    for k in (3, 2, 1):
++                        if len(tail) >= k and tail[-k:] == MAGIC_PREFIX[:k]:
++                            _inc_stat(stats, "corrupt_frames", 1)
++                            break
++                return
++            keep_from = max(pos, len(buf) - 3)
++            if keep_from > 0:
++                del buf[:keep_from]
++                base_offset += keep_from
++                pos = 0
++            chunk = stream.read(read_sz)
++            if not chunk:
++                eof = True
++            else:
++                buf.extend(chunk)
++            idx = _find_next_magic(buf, pos)
++
++        pos = idx
++
++        _fill(HEADER_SIZE)
++        if len(buf) - pos < HEADER_SIZE:
++            _inc_stat(stats, "corrupt_frames", 1)
++            return
++
++        magic, version, msg_type, flags, ext_field, seq, payload_len = HEADER_STRUCT.unpack_from(buf, pos)
++
++        if magic == MAGIC_V1:
++            if version != 1 or msg_type not in (1, 2, 3) or payload_len > MAX_PAYLOAD_LEN:
++                _inc_stat(stats, "corrupt_frames", 1)
++                pos += 4
++                continue
++            tenant_len = 0
++            proto_ver = 1
++        elif magic == MAGIC_V2:
++            tenant_len = ext_field
++            if (
++                version != 2
++                or msg_type not in (1, 2, 3)
++                or tenant_len == 0
++                or tenant_len > MAX_TENANT_LEN
++                or payload_len > MAX_PAYLOAD_LEN
++            ):
++                _inc_stat(stats, "corrupt_frames", 1)
++                pos += 4
++                continue
++            proto_ver = 2
++        else:
++            _inc_stat(stats, "corrupt_frames", 1)
++            pos += 4
++            continue
++
++        frame_total_len = HEADER_SIZE + tenant_len + payload_len + CRC_SIZE
++        _fill(frame_total_len)
++        if len(buf) - pos < frame_total_len:
++            _inc_stat(stats, "corrupt_frames", 1)
++            pos += 4
++            continue
++
++        # 校验 CRC32（覆盖 header + tenant_bytes + payload）
++        crc_offset = pos + HEADER_SIZE + tenant_len + payload_len
++        expected_crc = struct.unpack_from(">I", buf, crc_offset)[0]
++        actual_crc = zlib.crc32(memoryview(buf)[pos:crc_offset]) & 0xFFFFFFFF
++        if actual_crc != expected_crc:
++            _inc_stat(stats, "corrupt_frames", 1)
++            pos += 4
++            continue
++
++        # 校验 SFB2 的 tenant_id 合法性
++        if proto_ver == 2:
++            raw_tenant = bytes(memoryview(buf)[pos + HEADER_SIZE : pos + HEADER_SIZE + tenant_len])
++            try:
++                tenant_id = raw_tenant.decode("utf-8")
++            except UnicodeDecodeError:
++                _inc_stat(stats, "corrupt_frames", 1)
++                pos += 4
++                continue
++            if not TENANT_ID_RE.match(tenant_id):
++                _inc_stat(stats, "corrupt_frames", 1)
++                pos += 4
++                continue
++        else:
++            tenant_id = "default"
++
++        frame_offset = base_offset + pos
++        payload_start = pos + HEADER_SIZE + tenant_len
++        raw_body = bytes(memoryview(buf)[payload_start:crc_offset])
++        pos += frame_total_len
++        next_offset = base_offset + pos
++
++        decompress_error = False
++        if flags & FLAG_GZIP:
++            try:
++                payload_bytes = _safe_gzip_decompress(raw_body, MAX_DECOMPRESSED_LEN)
++            except DecompressionLimitError:
++                _inc_stat(stats, "corrupt_frames", 1)
++                continue
++            except Exception:
++                payload_bytes = raw_body
++                decompress_error = True
++        else:
++            payload_bytes = raw_body
++
++        _inc_stat(stats, "total_frames", 1)
++        if msg_type == 3:
++            _inc_stat(stats, "control_frames", 1)
++            continue
++
++        _inc_stat(stats, "data_frames", 1)
++
++        if decompress_error:
++            rec: dict[str, Any] = {
++                "raw_record": None,
++                "raw_payload": raw_body.decode("utf-8", errors="replace")[:RAW_PAYLOAD_TRUNC],
++                "source_offset": frame_offset,
++                "seq": seq,
++                "msg_type": msg_type,
++                "parse_error": "ERR_BAD_PAYLOAD",
++                "protocol_version": proto_ver,
++                "tenant_id": tenant_id,
++                "flags": flags,
++            }
++            if yield_next_offset:
++                rec["_next_offset"] = next_offset
++            yield rec
++            continue
++
++        try:
++            text = payload_bytes.decode("utf-8")
++        except UnicodeDecodeError:
++            rec = {
++                "raw_record": None,
++                "raw_payload": payload_bytes.decode("utf-8", errors="replace")[:RAW_PAYLOAD_TRUNC],
++                "source_offset": frame_offset,
++                "seq": seq,
++                "msg_type": msg_type,
++                "parse_error": "ERR_BAD_PAYLOAD",
++                "protocol_version": proto_ver,
++                "tenant_id": tenant_id,
++                "flags": flags,
++            }
++            if yield_next_offset:
++                rec["_next_offset"] = next_offset
++            yield rec
++            continue
++
++        raw_payload = text[:RAW_PAYLOAD_TRUNC]
++        if msg_type == 1:
++            parsed = _parse_json_object(text)
++            parse_error = None if parsed is not None else "ERR_INVALID_JSON"
++        else:
++            parsed = parse_kv_line(text)
++            parse_error = None if parsed is not None else "ERR_INVALID_KV"
++
++        rec = {
++            "raw_record": parsed,
++            "raw_payload": raw_payload,
++            "source_offset": frame_offset,
++            "seq": seq,
++            "msg_type": msg_type,
++            "parse_error": parse_error,
++            "protocol_version": proto_ver,
++            "tenant_id": tenant_id,
++            "flags": flags,
++        }
++        if yield_next_offset:
++            rec["_next_offset"] = next_offset
++        yield rec
+ 
+ 
+ def iter_binary_frames(
+@@ -11,18 +373,172 @@
+     chunk_size: int = 65536,
+     stats: dict | None = None,
+ ) -> Iterator[dict]:
+-    raise NotImplementedError("请按 CONTRACT.md 第 1.1 & 1.3 节实现流式二进制帧解析")
++    """流式解析二进制帧（兼容 SFB1 与 SFB2），支持路径或二进制流对象。"""
++    if isinstance(source, (str, Path)):
++        with open(source, "rb") as f:
++            yield from _iter_binary_stream(f, chunk_size=chunk_size, stats=stats)
++    else:
++        yield from _iter_binary_stream(source, chunk_size=chunk_size, stats=stats)
++
++
++def iter_binary_frames_from_offset(
++    path: str | Path,
++    start_offset: int = 0,
++    chunk_size: int = 65536,
++    stats: dict | None = None,
++) -> Iterator[dict]:
++    """从指定字节偏移续读二进制帧，产出记录额外附带 _next_offset 供检查点持久化。"""
++    with open(path, "rb") as f:
++        if start_offset > 0:
++            f.seek(start_offset)
++        yield from _iter_binary_stream(
++            f,
++            chunk_size=chunk_size,
++            stats=stats,
++            start_offset=start_offset,
++            yield_next_offset=True,
++        )
++
++
++def _decode_text_line(raw_line: bytes, stats: dict | None) -> str:
++    try:
++        return raw_line.decode("utf-8")
++    except UnicodeDecodeError:
++        pass
++    try:
++        text = raw_line.decode("gb18030")
++        _inc_stat(stats, "encoding_fallbacks", 1)
++        return text
++    except UnicodeDecodeError:
++        _inc_stat(stats, "encoding_fallbacks", 1)
++        return raw_line.decode("utf-8", errors="replace")
++
++
++def _iter_text_stream(
++    stream: BinaryIO,
++    stats: dict | None = None,
++    start_line_no: int = 1,
++    yield_next_pos: bool = False,
++) -> Iterator[dict]:
++    _init_text_stats(stats)
++    line_no = start_line_no - 1
++    while True:
++        raw_line = stream.readline()
++        if not raw_line:
++            break
++        line_no += 1
++        _inc_stat(stats, "total_lines", 1)
++        next_byte_pos = stream.tell() if yield_next_pos else 0
++
++        if raw_line.endswith(b"\r\n"):
++            raw_line = raw_line[:-2]
++        elif raw_line.endswith(b"\n"):
++            raw_line = raw_line[:-1]
++
++        text = _decode_text_line(raw_line, stats)
++        stripped = text.strip()
++        if not stripped or stripped.startswith("#"):
++            _inc_stat(stats, "blank_or_comment_lines", 1)
++            continue
++
++        if stripped.startswith("{"):
++            parsed = _parse_json_object(stripped)
++            parse_error = None if parsed is not None else "ERR_INVALID_JSON"
++        else:
++            parsed = parse_kv_line(stripped)
++            parse_error = None if parsed is not None else "ERR_INVALID_KV"
++
++        if parse_error is not None:
++            _inc_stat(stats, "parse_errors", 1)
++
++        rec: dict[str, Any] = {
++            "raw_record": parsed,
++            "raw_payload": stripped[:RAW_PAYLOAD_TRUNC],
++            "source_offset": line_no,
++            "parse_error": parse_error,
++        }
++        if yield_next_pos:
++            rec["_next_byte_offset"] = next_byte_pos
++            rec["_next_line_no"] = line_no + 1
++        yield rec
+ 
+ 
+ def iter_text_records(
+     source: str | Path | BinaryIO,
+     stats: dict | None = None,
+ ) -> Iterator[dict]:
+-    raise NotImplementedError("请按 CONTRACT.md 第 1.2 & 1.3 节实现混合编码文本日志流式解析")
++    """逐行流式解析混合编码文本日志。"""
++    if isinstance(source, (str, Path)):
++        with open(source, "rb") as f:
++            yield from _iter_text_stream(f, stats=stats)
++    else:
++        yield from _iter_text_stream(source, stats=stats)
++
++
++def iter_text_records_from_offset(
++    path: str | Path,
++    start_byte_offset: int = 0,
++    start_line_no: int = 1,
++    stats: dict | None = None,
++) -> Iterator[dict]:
++    """从指定字节偏移与行号续读文本日志，供检查点断点续跑。"""
++    with open(path, "rb") as f:
++        if start_byte_offset > 0:
++            f.seek(start_byte_offset)
++        yield from _iter_text_stream(
++            f,
++            stats=stats,
++            start_line_no=start_line_no,
++            yield_next_pos=True,
++        )
++
++
++def is_binary_source(path: Path) -> bool:
++    return ".sfb" in path.name.lower()
++
++
++def is_text_source(path: Path) -> bool:
++    return path.suffix.lower() in TEXT_SUFFIXES
++
++
++def resolve_sources(sources: list[str | Path]) -> list[tuple[Path, str]]:
++    """按路径字典序确定性展开文件与目录，返回 [(绝对路径, 规范source_file名)]。"""
++    entries: list[tuple[Path, str]] = []
++    seen_paths: set[Path] = set()
++
++    for src in sources:
++        p = Path(src).resolve()
++        if p.is_dir():
++            sub_files: list[Path] = []
++            for fp in p.rglob("*"):
++                if fp.is_file() and (is_binary_source(fp) or is_text_source(fp)):
++                    sub_files.append(fp.resolve())
++            sub_files.sort(key=lambda x: x.as_posix())
++            for fp in sub_files:
++                if fp not in seen_paths:
++                    seen_paths.add(fp)
++                    rel = fp.relative_to(p).as_posix()
++                    entries.append((fp, rel))
++        elif p.is_file():
++            if p not in seen_paths and (is_binary_source(p) or is_text_source(p)):
++                seen_paths.add(p)
++                entries.append((p, p.name))
++
++    entries.sort(key=lambda item: item[0].as_posix())
++    return entries
+ 
+ 
+ def iter_source_records(
+     sources: list[str | Path],
+     stats: dict | None = None,
+ ) -> Iterator[dict]:
+-    raise NotImplementedError("请按 CONTRACT.md 第 1.3 节实现多源统一流式摄取")
++    """统一遍历文件与目录，按路径字典序确定性流式产出记录。"""
++    for fp, source_file in resolve_sources(sources):
++        if is_binary_source(fp):
++            for rec in iter_binary_frames(fp, stats=stats):
++                rec["source_file"] = source_file
++                yield rec
++        elif is_text_source(fp):
++            for rec in iter_text_records(fp, stats=stats):
++                rec["source_file"] = source_file
++                yield rec
+
+--- a/streamforge/pipeline.py
++++ b/streamforge/pipeline.py
+@@ -1,10 +1,743 @@
+ # -*- coding: utf-8 -*-
+-"""模块二：大规模数据清洗、幂等去重与异步任务流水线（初始骨架，请按 CONTRACT.md 实现）。"""
++"""模块二：大规模数据清洗、幂等去重与异步任务流水线。"""
+ from __future__ import annotations
+ 
+-from typing import Any
++import asyncio
++from datetime import datetime, timezone
++import json
++import math
++import re
++from typing import Any, Awaitable, Callable
++
++from streamforge.clients import BrokerClient, ObjectStoreClient
++from streamforge.parser import (
++    is_valid_tenant_id,
++    iter_binary_frames_from_offset,
++    iter_text_records_from_offset,
++)
++from streamforge.storage import StateStore, make_dlq_id, utc_now_iso
++
++_NUMERIC_STR_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
++_SLASH_TS_RE = re.compile(r"^(\d{4})/(\d{2})/(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
++
++_LEVEL_MAP: dict[str, str] = {
++    "DEBUG": "DEBUG",
++    "DBG": "DEBUG",
++    "INFO": "INFO",
++    "WARN": "WARN",
++    "WARNING": "WARN",
++    "ERROR": "ERROR",
++    "ERR": "ERROR",
++    "CRITICAL": "CRITICAL",
++    "FATAL": "CRITICAL",
++}
++
++
++def _pick_field(raw: dict[str, Any], aliases: tuple[str, ...]) -> tuple[bool, Any]:
++    for key in aliases:
++        if key in raw and raw[key] is not None:
++            return True, raw[key]
++    return False, None
++
++
++def _parse_timestamp(raw_ts: Any) -> str | None:
++    if isinstance(raw_ts, bool) or raw_ts is None:
++        return None
++
++    dt: datetime | None = None
++    if isinstance(raw_ts, (int, float)):
++        if not math.isfinite(float(raw_ts)):
++            return None
++        val = float(raw_ts)
++        if abs(val) > 1e11:
++            val /= 1000.0
++        try:
++            dt = datetime.fromtimestamp(val, tz=timezone.utc)
++        except (OverflowError, OSError, ValueError):
++            return None
++    elif isinstance(raw_ts, str):
++        s = raw_ts.strip()
++        if not s:
++            return None
++        if _NUMERIC_STR_RE.match(s):
++            try:
++                val = float(s)
++                if not math.isfinite(val):
++                    return None
++                if abs(val) > 1e11:
++                    val /= 1000.0
++                dt = datetime.fromtimestamp(val, tz=timezone.utc)
++            except (OverflowError, OSError, ValueError):
++                return None
++        else:
++            m = _SLASH_TS_RE.match(s)
++            if m:
++                try:
++                    dt = datetime(
++                        int(m.group(1)),
++                        int(m.group(2)),
++                        int(m.group(3)),
++                        int(m.group(4)),
++                        int(m.group(5)),
++                        int(m.group(6)),
++                        tzinfo=timezone.utc,
++                    )
++                except ValueError:
++                    return None
++            else:
++                try:
++                    iso = s
++                    if iso.endswith(("Z", "z")):
++                        iso = iso[:-1] + "+00:00"
++                    parsed = datetime.fromisoformat(iso)
++                    if parsed.tzinfo is None:
++                        dt = parsed.replace(tzinfo=timezone.utc)
++                    else:
++                        dt = parsed.astimezone(timezone.utc)
++                except ValueError:
++                    return None
++    else:
++        return None
++
++    if dt is None or dt.year < 2000 or dt.year > 2100:
++        return None
++    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
++
++
++def _parse_value(raw_val: Any) -> float | None:
++    if isinstance(raw_val, bool) or raw_val is None:
++        return None
++    if isinstance(raw_val, (int, float)):
++        val = float(raw_val)
++    elif isinstance(raw_val, str):
++        s = raw_val.strip().replace(",", "")
++        if not s:
++            return None
++        if s.lower() in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
++            return None
++        try:
++            val = float(s)
++        except ValueError:
++            return None
++    else:
++        return None
++
++    if not math.isfinite(val) or abs(val) > 1e9:
++        return None
++    return val
+ 
+ 
+ def clean_record(raw_record: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None, str | None]:
+-    """返回 (normalized_record, error_code, error_message)。"""
+-    raise NotImplementedError("请按 CONTRACT.md 第 2 节实现数据清洗、单位换算与异常检测")
++    """按 CONTRACT.md 第 2.1 节执行字段别名归一、时间标准化、单位换算与范围校验。
++
++    返回 (normalized_record, error_code, error_message)。
++    """
++    if not isinstance(raw_record, dict):
++        return None, "ERR_INVALID_RECORD", "raw_record must be a JSON object"
++
++    # 1. event_id
++    found, raw_eid = _pick_field(raw_record, ("event_id", "id"))
++    if not found or not isinstance(raw_eid, str) or not raw_eid.strip():
++        return None, "ERR_MISSING_EVENT_ID", "missing or empty event_id"
++    event_id = raw_eid.strip()
++
++    # 2. device_id
++    found, raw_dev = _pick_field(raw_record, ("device_id", "device", "dev_id"))
++    if not found or not isinstance(raw_dev, str) or not raw_dev.strip():
++        return None, "ERR_MISSING_DEVICE", "missing or empty device_id"
++    device_id = raw_dev.strip().upper()
++
++    # 3. ts
++    found, raw_ts = _pick_field(raw_record, ("ts", "timestamp", "time"))
++    if not found:
++        return None, "ERR_INVALID_TS", "missing timestamp"
++    ts_iso = _parse_timestamp(raw_ts)
++    if ts_iso is None:
++        return None, "ERR_INVALID_TS", f"invalid timestamp: {raw_ts!r}"
++
++    # 4. metric
++    found, raw_metric = _pick_field(raw_record, ("metric", "name"))
++    if not found or not isinstance(raw_metric, str) or not raw_metric.strip():
++        return None, "ERR_MISSING_METRIC", "missing or empty metric"
++    metric = raw_metric.strip().lower()
++
++    # 5. value
++    found, raw_val = _pick_field(raw_record, ("value", "val"))
++    if not found:
++        return None, "ERR_INVALID_VALUE", "missing value"
++    val = _parse_value(raw_val)
++    if val is None:
++        return None, "ERR_INVALID_VALUE", f"invalid value: {raw_val!r}"
++
++    # 6. unit & 单位换算
++    raw_unit = raw_record.get("unit")
++    unit = raw_unit.strip() if isinstance(raw_unit, str) else ("" if raw_unit is None else str(raw_unit).strip())
++    unit_lower = unit.lower()
++
++    if metric == "temp":
++        if unit_lower in ("f", "fahrenheit"):
++            val = (val - 32.0) * 5.0 / 9.0
++            unit = "C"
++        elif unit_lower in ("c", "celsius"):
++            unit = "C"
++    elif metric == "latency_ms":
++        if unit_lower in ("s", "sec"):
++            val = val * 1000.0
++            unit = "ms"
++        elif unit_lower == "ms":
++            unit = "ms"
++    elif metric == "voltage":
++        if unit_lower == "mv":
++            val = val / 1000.0
++            unit = "V"
++        elif unit_lower == "v":
++            unit = "V"
++
++    val = round(val, 4)
++    if val == -0.0:
++        val = 0.0
++
++    if metric == "temp" and not (-100.0 <= val <= 300.0):
++        return None, "ERR_INVALID_VALUE", f"temp value out of range [-100, 300]: {val}"
++
++    # 7. level
++    found, raw_level = _pick_field(raw_record, ("level", "severity", "lvl"))
++    if not found:
++        level = "INFO"
++    elif isinstance(raw_level, str):
++        lvl_s = raw_level.strip().upper()
++        if not lvl_s:
++            level = "INFO"
++        elif lvl_s in _LEVEL_MAP:
++            level = _LEVEL_MAP[lvl_s]
++        else:
++            return None, "ERR_INVALID_LEVEL", f"invalid level: {raw_level!r}"
++    else:
++        return None, "ERR_INVALID_LEVEL", f"invalid level type: {type(raw_level).__name__}"
++
++    # 8. region
++    found, raw_region = _pick_field(raw_record, ("region", "zone"))
++    if not found or not isinstance(raw_region, str) or not raw_region.strip():
++        region = "UNKNOWN"
++    else:
++        region = raw_region.strip()
++
++    normalized = {
++        "event_id": event_id,
++        "device_id": device_id,
++        "ts": ts_iso,
++        "metric": metric,
++        "value": val,
++        "unit": unit,
++        "level": level,
++        "region": region,
++    }
++    return normalized, None, None
++
++
++class StageCounter:
++    def __init__(self) -> None:
++        self.processed: int = 0
++        self.inflight: int = 0
++
++    def to_dict(self) -> dict[str, int]:
++        return {"processed": self.processed, "inflight": self.inflight}
++
++
++class PipelineMetrics:
++    def __init__(self) -> None:
++        self.ingest = StageCounter()
++        self.parse = StageCounter()
++        self.clean_dedup = StageCounter()
++        self.aggregate_sink = StageCounter()
++
++    def to_dict(self) -> dict[str, dict[str, int]]:
++        return {
++            "ingest": self.ingest.to_dict(),
++            "parse": self.parse.to_dict(),
++            "clean_dedup": self.clean_dedup.to_dict(),
++            "aggregate_sink": self.aggregate_sink.to_dict(),
++        }
++
++
++class JobPipelineRunner:
++    """多阶段异步流水线执行器：支持分批事务检查点、强杀零丢零重恢复、并发文件处理与 DLQ 幂等重放。"""
++
++    def __init__(
++        self,
++        *,
++        store: StateStore,
++        broker: BrokerClient,
++        objectstore: ObjectStoreClient,
++        bucket: str,
++        metrics: PipelineMetrics,
++        max_concurrency: int = 4,
++        batch_size: int = 1000,
++        on_job_updated: Callable[[str, int], Awaitable[None]] | None = None,
++    ) -> None:
++        self.store = store
++        self.broker = broker
++        self.objectstore = objectstore
++        self.bucket = bucket
++        self.metrics = metrics
++        self.max_concurrency = max(1, int(max_concurrency))
++        self.batch_size = max(100, int(batch_size))
++        self.on_job_updated = on_job_updated
++
++    async def _notify_updated(self, job_id: str, new_ver: int) -> None:
++        if self.on_job_updated is not None:
++            try:
++                await self.on_job_updated(job_id, new_ver)
++            except Exception:
++                pass
++
++    async def _upload_pending_shard(self, shard: dict[str, Any]) -> None:
++        job_id = shard["job_id"]
++        part_seq = int(shard["part_seq"])
++        object_key = shard["object_key"]
++        sha256_hex = shard["sha256"]
++        payload = shard["payload"]
++        if payload is None:
++            await asyncio.to_thread(self.store.mark_shard_uploaded, job_id, part_seq)
++            return
++
++        idem_key = f"shard-{job_id}-{part_seq}-{sha256_hex[:16]}"
++        self.metrics.aggregate_sink.inflight += 1
++        try:
++            await self.objectstore.put_object(
++                self.bucket,
++                object_key,
++                payload,
++                idempotency_key=idem_key,
++                content_type="application/x-ndjson",
++            )
++            await asyncio.to_thread(self.store.mark_shard_uploaded, job_id, part_seq)
++            self.metrics.aggregate_sink.processed += 1
++        finally:
++            self.metrics.aggregate_sink.inflight = max(0, self.metrics.aggregate_sink.inflight - 1)
++
++    async def _publish_dlq_items(self, job_id: str, items: list[dict[str, Any]]) -> None:
++        if not items:
++            return
++        topic = f"dlq:{job_id}"
++        published_ids: list[str] = []
++        for item in items:
++            try:
++                await self.broker.publish(
++                    topic,
++                    item,
++                    idempotency_key=f"dlq-{item['dlq_id']}",
++                    propagate_429=False,
++                )
++                published_ids.append(item["dlq_id"])
++            except Exception:
++                # 若 Broker 暂时不可用，保留 broker_published=0 以便后续恢复补发
++                break
++        if published_ids:
++            await asyncio.to_thread(self.store.mark_dlq_published, published_ids)
++
++    async def flush_outbox(self, job_id: str) -> None:
++        """恢复/补发未完成落盘的待上传分片与未发布 DLQ。"""
++        shards = await asyncio.to_thread(self.store.get_unuploaded_shards, job_id)
++        for shard in shards:
++            await self._upload_pending_shard(shard)
++
++        while True:
++            unpub = await asyncio.to_thread(self.store.get_unpublished_dlq, job_id, 500)
++            if not unpub:
++                break
++            await self._publish_dlq_items(job_id, unpub)
++            if len(unpub) < 500:
++                break
++
++    async def upload_summary_object(self, job_id: str) -> None:
++        res = await asyncio.to_thread(self.store.get_summary_with_version, job_id)
++        if res is None:
++            return
++        summary, ver = res
++        payload = json.dumps(summary, ensure_ascii=False, indent=2).encode("utf-8")
++        key = f"jobs/{job_id}/summary.json"
++        await self.objectstore.put_object(
++            self.bucket,
++            key,
++            payload,
++            idempotency_key=f"summary-{job_id}-v{ver}",
++            content_type="application/json",
++        )
++
++    async def _process_single_file(self, job_id: str, job_tenant_id: str, file_row: dict[str, Any]) -> None:
++        if int(file_row["done"]) == 1:
++            return
++
++        file_idx = int(file_row["file_idx"])
++        abs_path = file_row["abs_path"]
++        source_file = file_row["source_file"]
++        is_binary = bool(file_row["is_binary"])
++        byte_offset = int(file_row["byte_offset"])
++        next_line_no = int(file_row["next_line_no"])
++
++        self.metrics.ingest.inflight += 1
++        try:
++            if is_binary:
++                await self._process_binary_file(job_id, job_tenant_id, file_idx, abs_path, source_file, byte_offset)
++            else:
++                await self._process_text_file(
++                    job_id, job_tenant_id, file_idx, abs_path, source_file, byte_offset, next_line_no
++                )
++            self.metrics.ingest.processed += 1
++        finally:
++            self.metrics.ingest.inflight = max(0, self.metrics.ingest.inflight - 1)
++
++    def _read_next_batch_sync(
++        self,
++        it: Any,
++        stats: dict[str, int],
++        prev_stats: dict[str, int],
++        batch_size: int,
++    ) -> tuple[list[dict[str, Any]], dict[str, int], bool]:
++        """在工作线程中读取下一批原始解析记录并计算增量统计，防止阻塞事件循环。"""
++        items: list[dict[str, Any]] = []
++        eof = False
++        for _ in range(batch_size):
++            try:
++                rec = next(it)
++                items.append(rec)
++            except StopIteration:
++                eof = True
++                break
++
++        delta: dict[str, int] = {}
++        for k in ("total_frames", "control_frames", "corrupt_frames", "encoding_fallbacks"):
++            cur_v = int(stats.get(k, 0))
++            prev_v = int(prev_stats.get(k, 0))
++            delta[k] = cur_v - prev_v
++            prev_stats[k] = cur_v
++        return items, delta, eof
++
++    def _resolve_record_tenant(
++        self,
++        rec: dict[str, Any],
++        raw_record: Any,
++        job_tenant_id: str,
++    ) -> str:
++        # SFB2 帧优先取帧头 tenant_id
++        if rec.get("protocol_version") == 2 and is_valid_tenant_id(rec.get("tenant_id")):
++            return str(rec["tenant_id"])
++        # SFB1 或文本记录若原始记录含合法 tenant_id 则沿用，否则取所属作业的 tenant_id
++        if isinstance(raw_record, dict):
++            raw_tid = raw_record.get("tenant_id")
++            if isinstance(raw_tid, str) and is_valid_tenant_id(raw_tid.strip()):
++                return raw_tid.strip()
++        return job_tenant_id
++
++    def _clean_batch_sync(
++        self,
++        job_id: str,
++        job_tenant_id: str,
++        source_file: str,
++        raw_items: list[dict[str, Any]],
++    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
++        cleaned: list[dict[str, Any]] = []
++        dlq_items: list[dict[str, Any]] = []
++        now = utc_now_iso()
++
++        for rec in raw_items:
++            parse_err = rec.get("parse_error")
++            src_offset = int(rec.get("source_offset", 0))
++            raw_payload = str(rec.get("raw_payload", ""))[:1024]
++            raw_record = rec.get("raw_record")
++
++            if parse_err:
++                dlq_items.append(
++                    {
++                        "dlq_id": make_dlq_id(job_id, source_file, src_offset, parse_err),
++                        "job_id": job_id,
++                        "stage": "parse",
++                        "error_code": parse_err,
++                        "error_message": f"parse error: {parse_err}",
++                        "source_file": source_file,
++                        "source_offset": src_offset,
++                        "raw_payload": raw_payload,
++                        "raw_record": raw_record,
++                        "created_at": now,
++                        "replayed": False,
++                        "replay_attempts": 0,
++                    }
++                )
++                continue
++
++            norm, err_code, err_msg = clean_record(raw_record)
++            if err_code is not None or norm is None:
++                code = err_code or "ERR_CLEAN_FAILED"
++                dlq_items.append(
++                    {
++                        "dlq_id": make_dlq_id(job_id, source_file, src_offset, code),
++                        "job_id": job_id,
++                        "stage": "clean",
++                        "error_code": code,
++                        "error_message": err_msg or code,
++                        "source_file": source_file,
++                        "source_offset": src_offset,
++                        "raw_payload": raw_payload,
++                        "raw_record": raw_record,
++                        "created_at": now,
++                        "replayed": False,
++                        "replay_attempts": 0,
++                    }
++                )
++            else:
++                norm["tenant_id"] = self._resolve_record_tenant(rec, raw_record, job_tenant_id)
++                cleaned.append(norm)
++
++        return cleaned, dlq_items
++
++    async def _process_binary_file(
++        self,
++        job_id: str,
++        job_tenant_id: str,
++        file_idx: int,
++        abs_path: str,
++        source_file: str,
++        start_offset: int,
++    ) -> None:
++        stats: dict[str, int] = {}
++        prev_stats: dict[str, int] = {}
++        it = iter_binary_frames_from_offset(abs_path, start_offset=start_offset, stats=stats)
++        cur_offset = start_offset
++
++        try:
++            while True:
++                self.metrics.parse.inflight += 1
++                try:
++                    raw_items, stats_delta, eof = await asyncio.to_thread(
++                        self._read_next_batch_sync, it, stats, prev_stats, self.batch_size
++                    )
++                    self.metrics.parse.processed += len(raw_items)
++                finally:
++                    self.metrics.parse.inflight = max(0, self.metrics.parse.inflight - 1)
++
++                if raw_items:
++                    cur_offset = int(raw_items[-1].get("_next_offset", cur_offset))
++
++                if not raw_items and not any(stats_delta.values()) and not eof:
++                    continue
++
++                self.metrics.clean_dedup.inflight += 1
++                try:
++                    cleaned, dlq_items = await asyncio.to_thread(
++                        self._clean_batch_sync, job_id, job_tenant_id, source_file, raw_items
++                    )
++                    pending_shard, inserted_dlq, new_ver = await asyncio.to_thread(
++                        self.store.commit_batch,
++                        job_id=job_id,
++                        file_idx=file_idx,
++                        new_byte_offset=cur_offset,
++                        new_line_no=1,
++                        file_done=eof,
++                        stats_delta=stats_delta,
++                        cleaned_records=cleaned,
++                        dlq_items=dlq_items,
++                    )
++                    self.metrics.clean_dedup.processed += len(raw_items)
++                finally:
++                    self.metrics.clean_dedup.inflight = max(0, self.metrics.clean_dedup.inflight - 1)
++
++                if pending_shard is not None:
++                    await self._upload_pending_shard(pending_shard)
++                if inserted_dlq:
++                    await self._publish_dlq_items(job_id, inserted_dlq)
++                await self._notify_updated(job_id, new_ver)
++
++                if eof:
++                    break
++        finally:
++            it.close()
++
++    async def _process_text_file(
++        self,
++        job_id: str,
++        job_tenant_id: str,
++        file_idx: int,
++        abs_path: str,
++        source_file: str,
++        start_byte_offset: int,
++        start_line_no: int,
++    ) -> None:
++        stats: dict[str, int] = {}
++        prev_stats: dict[str, int] = {}
++        it = iter_text_records_from_offset(
++            abs_path,
++            start_byte_offset=start_byte_offset,
++            start_line_no=start_line_no,
++            stats=stats,
++        )
++        cur_byte_offset = start_byte_offset
++        cur_line_no = start_line_no
++
++        try:
++            while True:
++                self.metrics.parse.inflight += 1
++                try:
++                    raw_items, stats_delta, eof = await asyncio.to_thread(
++                        self._read_next_batch_sync, it, stats, prev_stats, self.batch_size
++                    )
++                    self.metrics.parse.processed += len(raw_items)
++                finally:
++                    self.metrics.parse.inflight = max(0, self.metrics.parse.inflight - 1)
++
++                if raw_items:
++                    cur_byte_offset = int(raw_items[-1].get("_next_byte_offset", cur_byte_offset))
++                    cur_line_no = int(raw_items[-1].get("_next_line_no", cur_line_no))
++
++                if not raw_items and not any(stats_delta.values()) and not eof:
++                    continue
++
++                self.metrics.clean_dedup.inflight += 1
++                try:
++                    cleaned, dlq_items = await asyncio.to_thread(
++                        self._clean_batch_sync, job_id, job_tenant_id, source_file, raw_items
++                    )
++                    pending_shard, inserted_dlq, new_ver = await asyncio.to_thread(
++                        self.store.commit_batch,
++                        job_id=job_id,
++                        file_idx=file_idx,
++                        new_byte_offset=cur_byte_offset,
++                        new_line_no=cur_line_no,
++                        file_done=eof,
++                        stats_delta=stats_delta,
++                        cleaned_records=cleaned,
++                        dlq_items=dlq_items,
++                    )
++                    self.metrics.clean_dedup.processed += len(raw_items)
++                finally:
++                    self.metrics.clean_dedup.inflight = max(0, self.metrics.clean_dedup.inflight - 1)
++
++                if pending_shard is not None:
++                    await self._upload_pending_shard(pending_shard)
++                if inserted_dlq:
++                    await self._publish_dlq_items(job_id, inserted_dlq)
++                await self._notify_updated(job_id, new_ver)
++
++                if eof:
++                    break
++        finally:
++            it.close()
++
++    async def run_job(self, job_id: str) -> None:
++        meta = await asyncio.to_thread(self.store.get_job_meta, job_id)
++        if meta is None:
++            return
++        if meta["status"] == "completed":
++            await self.flush_outbox(job_id)
++            return
++
++        job_tenant_id = str(meta.get("tenant_id", "default"))
++        new_ver = await asyncio.to_thread(self.store.update_job_status, job_id, "running")
++        await self._notify_updated(job_id, new_ver)
++
++        try:
++            # 1. 先清理崩溃前残留的未上传分片与未发布 DLQ
++            await self.flush_outbox(job_id)
++
++            # 2. 按受控并发度处理尚未完成的输入文件
++            files = await asyncio.to_thread(self.store.get_job_files, job_id)
++            pending_files = [f for f in files if int(f["done"]) == 0]
++            concurrency = min(self.max_concurrency, max(1, int(meta["max_concurrency"])))
++            sem = asyncio.Semaphore(concurrency)
++
++            async def _worker(f_row: dict[str, Any]) -> None:
++                async with sem:
++                    await self._process_single_file(job_id, job_tenant_id, f_row)
++
++            if pending_files:
++                await asyncio.gather(*(_worker(f) for f in pending_files))
++
++            # 3. 再次确认全部待上传分片和 DLQ 均已落盘
++            await self.flush_outbox(job_id)
++
++            # 4. 标记完成并上传 summary.json
++            new_ver = await asyncio.to_thread(self.store.update_job_status, job_id, "completed")
++            await self.upload_summary_object(job_id)
++            await self._notify_updated(job_id, new_ver)
++        except Exception as exc:
++            new_ver = await asyncio.to_thread(
++                self.store.update_job_status, job_id, "failed", error_message=str(exc)
++            )
++            await self._notify_updated(job_id, new_ver)
++            raise
++
++    async def replay_dlq(
++        self,
++        job_id: str,
++        *,
++        error_code: str | None = None,
++        stage: str | None = None,
++        dlq_ids: list[str] | None = None,
++        dry_run: bool = False,
++        override_fixes: dict[str, Any] | None = None,
++    ) -> dict[str, Any]:
++        meta = await asyncio.to_thread(self.store.get_job_meta, job_id)
++        job_tenant_id = str(meta.get("tenant_id", "default")) if meta else "default"
++
++        total, items = await asyncio.to_thread(
++            self.store.query_dlq,
++            job_id,
++            error_code=error_code,
++            stage=stage,
++            dlq_ids=dlq_ids,
++            limit=None,
++            offset=0,
++        )
++
++        matched = total
++        replayed = 0
++        resolved = 0
++        still_failed = 0
++        skipped_already_replayed = 0
++
++        resolved_pairs: list[tuple[str, dict[str, Any]]] = []
++        failed_ids: list[str] = []
++
++        for item in items:
++            if item["replayed"]:
++                skipped_already_replayed += 1
++                continue
++            replayed += 1
++            candidate = dict(item["raw_record"]) if isinstance(item["raw_record"], dict) else {}
++            if override_fixes:
++                candidate.update(override_fixes)
++            norm, err_code, _err_msg = clean_record(candidate)
++            if err_code is None and norm is not None:
++                raw_tid = candidate.get("tenant_id")
++                norm["tenant_id"] = (
++                    raw_tid.strip()
++                    if isinstance(raw_tid, str) and is_valid_tenant_id(raw_tid.strip())
++                    else job_tenant_id
++                )
++                resolved += 1
++                resolved_pairs.append((item["dlq_id"], norm))
++            else:
++                still_failed += 1
++                failed_ids.append(item["dlq_id"])
++
++        if not dry_run and (resolved_pairs or failed_ids):
++            pending_shard, new_ver = await asyncio.to_thread(
++                self.store.apply_dlq_replay,
++                job_id=job_id,
++                resolved_pairs=resolved_pairs,
++                failed_ids=failed_ids,
++            )
++            if pending_shard is not None:
++                await self._upload_pending_shard(pending_shard)
++            await self.upload_summary_object(job_id)
++            await self._notify_updated(job_id, new_ver)
++
++        return {
++            "job_id": job_id,
++            "matched": matched,
++            "replayed": replayed,
++            "resolved": resolved,
++            "still_failed": still_failed,
++            "skipped_already_replayed": skipped_already_replayed,
++            "dry_run": bool(dry_run),
++        }
+
+--- a/streamforge/server.py
++++ b/streamforge/server.py
+@@ -1,10 +1,574 @@
+ #!/usr/bin/env python3
+ # -*- coding: utf-8 -*-
+-"""模块三：基于 aiohttp 的 StreamForge Hub 服务入口（初始骨架，请按 CONTRACT.md 实现）。"""
++"""模块三：基于 aiohttp 的 StreamForge Hub HTTP 服务（Stage 2：多租户隔离与优先级调度）。"""
+ from __future__ import annotations
+ 
+ import argparse
+-import sys
++import asyncio
++import json
++import os
++from pathlib import Path
++import time
++from typing import Any
++import uuid
++
++from aiohttp import web
++import aiohttp
++
++from streamforge.clients import (
++    BrokerClient,
++    BrokerRateLimitError,
++    CacheClient,
++    ObjectStoreClient,
++)
++from streamforge.parser import is_binary_source, is_valid_tenant_id, resolve_sources
++from streamforge.pipeline import JobPipelineRunner, PipelineMetrics
++from streamforge.storage import StateStore
++
++PRIORITY_ORDER = {"high": 0, "normal": 1, "low": 2}
++
++
++def error_response(status: int, code: str, message: str, headers: dict[str, str] | None = None) -> web.Response:
++    body = {"error": {"code": code, "message": message}}
++    return web.json_response(body, status=status, headers=headers)
++
++
++def extract_tenant_id(
++    request: web.Request,
++    *,
++    body_tenant: Any = None,
++    has_body_tenant: bool = False,
++) -> tuple[str | None, web.Response | None]:
++    """解析并校验租户标识（请求头 X-Tenant-ID 与可选请求体 tenant_id）。"""
++    header_raw = request.headers.get("X-Tenant-ID")
++    header_tid = header_raw.strip() if header_raw is not None else None
++    if header_raw is not None and not header_tid:
++        return None, error_response(422, "ERR_INVALID_TENANT_ID", "X-Tenant-ID header cannot be empty")
++
++    body_tid: str | None = None
++    if has_body_tenant and body_tenant is not None:
++        if not isinstance(body_tenant, str) or not body_tenant.strip():
++            return None, error_response(422, "ERR_INVALID_TENANT_ID", "'tenant_id' must be a non-empty string")
++        body_tid = body_tenant.strip()
++
++    if header_tid is not None and body_tid is not None and header_tid != body_tid:
++        return None, error_response(
++            422,
++            "ERR_TENANT_MISMATCH",
++            f"Header X-Tenant-ID ({header_tid}) does not match body tenant_id ({body_tid})",
++        )
++
++    tenant_id = header_tid or body_tid or "default"
++    if not is_valid_tenant_id(tenant_id):
++        return None, error_response(
++            422,
++            "ERR_INVALID_TENANT_ID",
++            f"Invalid tenant_id '{tenant_id}': must match ^[A-Za-z0-9._-]{{1,64}}$",
++        )
++    return tenant_id, None
++
++
++class StreamForgeApp:
++    def __init__(
++        self,
++        *,
++        state_dir: str,
++        broker_url: str,
++        cache_url: str,
++        objectstore_url: str,
++        bucket: str = "streamforge",
++        max_concurrency: int = 4,
++        queue_capacity: int = 16,
++    ) -> None:
++        self.state_dir = state_dir
++        self.broker_url = broker_url
++        self.cache_url = cache_url
++        self.objectstore_url = objectstore_url
++        self.bucket = bucket
++        self.max_concurrency = max(1, int(max_concurrency))
++        self.queue_capacity = max(1, int(queue_capacity))
++        self.start_time = time.monotonic()
++
++        self.store = StateStore(state_dir)
++        self.metrics = PipelineMetrics()
++
++        self.session: aiohttp.ClientSession | None = None
++        self.broker: BrokerClient | None = None
++        self.cache: CacheClient | None = None
++        self.objectstore: ObjectStoreClient | None = None
++        self.runner: JobPipelineRunner | None = None
++
++        self._submit_lock = asyncio.Lock()
++        self._queue: asyncio.PriorityQueue[tuple[int, int, str]] = asyncio.PriorityQueue()
++        self._enqueue_seq = 0
++        self._queued_ids: set[str] = set()
++        self._active_ids: set[str] = set()
++        self._workers: list[asyncio.Task[Any]] = []
++
++    async def on_startup(self, _app: web.Application) -> None:
++        connector = aiohttp.TCPConnector(limit=64, limit_per_host=32)
++        self.session = aiohttp.ClientSession(connector=connector)
++        self.broker = BrokerClient(self.broker_url, self.session)
++        self.cache = CacheClient(self.cache_url, self.session, timeout_sec=0.35, cooldown_sec=1.0)
++        self.objectstore = ObjectStoreClient(self.objectstore_url, self.session)
++        self.runner = JobPipelineRunner(
++            store=self.store,
++            broker=self.broker,
++            objectstore=self.objectstore,
++            bucket=self.bucket,
++            metrics=self.metrics,
++            max_concurrency=self.max_concurrency,
++        )
++
++        # 启动后台作业执行协程池
++        worker_count = max(1, min(self.max_concurrency, 4))
++        for idx in range(worker_count):
++            t = asyncio.create_task(self._worker_loop(idx), name=f"sf-worker-{idx}")
++            self._workers.append(t)
++
++        # 启动时自动扫描并接管 state_dir 中未完成的作业（含 Stage 1 遗留在途作业）
++        incomplete_ids = await asyncio.to_thread(self.store.list_incomplete_job_ids)
++        for jid in incomplete_ids:
++            meta = await asyncio.to_thread(self.store.get_job_meta, jid)
++            prio = meta["priority"] if meta else "normal"
++            self._enqueue_job(jid, prio)
++
++    async def on_cleanup(self, _app: web.Application) -> None:
++        for t in self._workers:
++            t.cancel()
++        if self._workers:
++            await asyncio.gather(*self._workers, return_exceptions=True)
++        self._workers.clear()
++        if self.session is not None:
++            await self.session.close()
++        self.store.close()
++
++    def _enqueue_job(self, job_id: str, priority: str = "normal") -> bool:
++        if job_id in self._queued_ids or job_id in self._active_ids:
++            return False
++        self._enqueue_seq += 1
++        prio_num = PRIORITY_ORDER.get(priority, 1)
++        self._queued_ids.add(job_id)
++        self._queue.put_nowait((prio_num, self._enqueue_seq, job_id))
++        return True
++
++    async def _drain_dispatch_topic(self) -> None:
++        assert self.broker is not None
++        msgs = await self.broker.consume("jobs:dispatch", limit=10)
++        if msgs:
++            msg_ids = [str(m["msg_id"]) for m in msgs if isinstance(m, dict) and "msg_id" in m]
++            if msg_ids:
++                await self.broker.ack("jobs:dispatch", msg_ids)
++
++    async def _worker_loop(self, _worker_idx: int) -> None:
++        assert self.runner is not None
++        while True:
++            try:
++                _prio, _seq, job_id = await self._queue.get()
++            except asyncio.CancelledError:
++                return
++            self._queued_ids.discard(job_id)
++            self._active_ids.add(job_id)
++            try:
++                await self._drain_dispatch_topic()
++                await self.runner.run_job(job_id)
++            except asyncio.CancelledError:
++                raise
++            except Exception:
++                # 单作业异常仅隔离到该作业状态，绝不拖垮工作池或其他租户
++                pass
++            finally:
++                self._active_ids.discard(job_id)
++                self._queue.task_done()
++
++    async def _authorize_job(self, job_id: str, caller_tenant: str) -> tuple[dict[str, Any] | None, web.Response | None]:
++        """校验作业存在性与租户归属：不存在返回 404，跨租户越权返回 403。"""
++        meta = await asyncio.to_thread(self.store.get_job_meta, job_id)
++        if meta is None:
++            return None, error_response(404, "ERR_JOB_NOT_FOUND", f"Job '{job_id}' not found")
++        if meta["tenant_id"] != caller_tenant:
++            return None, error_response(
++                403, "ERR_TENANT_FORBIDDEN", f"Job '{job_id}' does not belong to tenant '{caller_tenant}'"
++            )
++        return meta, None
++
++    # ---------------------- HTTP Handlers ----------------------
++
++    async def handle_health(self, _request: web.Request) -> web.Response:
++        assert self.broker is not None and self.cache is not None and self.objectstore is not None
++        b_ok, c_ok, o_ok = await asyncio.gather(
++            self.broker.health(timeout_sec=1.0),
++            self.cache.health(),
++            self.objectstore.health(timeout_sec=1.0),
++        )
++        all_ok = b_ok and c_ok and o_ok
++        payload = {
++            "status": "ok" if all_ok else "degraded",
++            "components": {
++                "broker": "ok" if b_ok else "down",
++                "cache": "ok" if c_ok else "down",
++                "objectstore": "ok" if o_ok else "down",
++            },
++            "uptime_sec": round(time.monotonic() - self.start_time, 3),
++        }
++        return web.json_response(payload, status=200)
++
++    async def handle_submit_job(self, request: web.Request) -> web.Response:
++        assert self.broker is not None
++        try:
++            body = await request.json()
++        except Exception:
++            return error_response(400, "ERR_INVALID_JSON", "Request body must be valid JSON")
++
++        if not isinstance(body, dict):
++            return error_response(400, "ERR_INVALID_BODY", "Request body must be a JSON object")
++
++        tenant_id, err_resp = extract_tenant_id(
++            request,
++            body_tenant=body.get("tenant_id"),
++            has_body_tenant=("tenant_id" in body),
++        )
++        if err_resp is not None or tenant_id is None:
++            return err_resp  # type: ignore[return-value]
++
++        # 校验 sources
++        sources = body.get("sources")
++        if not isinstance(sources, list) or len(sources) == 0:
++            return error_response(422, "ERR_INVALID_SOURCES", "'sources' must be a non-empty list of paths")
++        norm_sources: list[str] = []
++        raw_sources: list[str] = []
++        for s in sources:
++            if not isinstance(s, str) or not s.strip():
++                return error_response(422, "ERR_INVALID_SOURCES", "Each source must be a non-empty path string")
++            if not os.path.exists(s):
++                return error_response(422, "ERR_SOURCE_NOT_FOUND", f"Source path does not exist: {s}")
++            raw_sources.append(s)
++            norm_sources.append(str(Path(s).resolve()))
++
++        # 校验 max_concurrency
++        max_conc = body.get("max_concurrency", self.max_concurrency)
++        if isinstance(max_conc, bool) or not isinstance(max_conc, int) or not (1 <= max_conc <= 64):
++            return error_response(
++                422, "ERR_INVALID_CONCURRENCY", "'max_concurrency' must be an integer between 1 and 64"
++            )
++
++        # 校验 priority
++        priority = body.get("priority", "normal")
++        if not isinstance(priority, str) or priority not in PRIORITY_ORDER:
++            return error_response(422, "ERR_INVALID_PRIORITY", "'priority' must be one of: low, normal, high")
++
++        # 校验可选 job_id
++        requested_job_id: str | None = None
++        if "job_id" in body and body["job_id"] is not None:
++            if not isinstance(body["job_id"], str) or not body["job_id"].strip():
++                return error_response(422, "ERR_INVALID_JOB_ID", "'job_id' must be a non-empty string")
++            requested_job_id = body["job_id"].strip()
++
++        idem_header = request.headers.get("Idempotency-Key")
++        idem_key = idem_header.strip() if idem_header and idem_header.strip() else None
++
++        resolved = await asyncio.to_thread(resolve_sources, raw_sources)
++        resolved_files = [(str(fp), src_name, is_binary_source(fp)) for fp, src_name in resolved]
++
++        async with self._submit_lock:
++            existing = await asyncio.to_thread(
++                self.store.check_existing_job_for_tenant,
++                tenant_id=tenant_id,
++                requested_job_id=requested_job_id,
++                idempotency_key=idem_key,
++                normalized_sources=norm_sources,
++            )
++            if existing is not None:
++                kind, job_dict = existing
++                if kind == "forbidden":
++                    return error_response(
++                        403, "ERR_TENANT_FORBIDDEN", "job_id is already owned by another tenant"
++                    )
++                if kind == "conflict":
++                    return error_response(
++                        409, "ERR_JOB_CONFLICT", "Conflicting sources for existing job_id or Idempotency-Key"
++                    )
++                return web.json_response(job_dict, status=200)
++
++            # 本地排队背压检查
++            if len(self._queued_ids) >= self.queue_capacity:
++                return error_response(
++                    429,
++                    "ERR_QUEUE_FULL",
++                    f"Hub queue capacity ({self.queue_capacity}) reached",
++                    headers={"Retry-After": "1"},
++                )
++
++            # 下游 Broker 背压探测与任务派发通知
++            candidate_job_id = requested_job_id if requested_job_id is not None else f"job-{uuid.uuid4().hex[:12]}"
++            try:
++                await self.broker.publish(
++                    "jobs:dispatch",
++                    {"job_id": candidate_job_id, "tenant_id": tenant_id, "priority": priority},
++                    idempotency_key=f"dispatch-{tenant_id}-{idem_key or candidate_job_id}",
++                    propagate_429=True,
++                    max_retries=2,
++                    timeout_sec=1.5,
++                )
++            except BrokerRateLimitError as exc:
++                return error_response(
++                    429,
++                    "ERR_BROKER_BACKPRESSURE",
++                    "Downstream broker is congested",
++                    headers={"Retry-After": str(exc.retry_after)},
++                )
++            except Exception:
++                pass
++
++            # 原子落库创建作业
++            outcome, job_dict = await asyncio.to_thread(
++                self.store.create_or_get_job_atomic,
++                tenant_id=tenant_id,
++                requested_job_id=requested_job_id,
++                generated_job_id=candidate_job_id,
++                idempotency_key=idem_key,
++                sources=raw_sources,
++                normalized_sources=norm_sources,
++                max_concurrency=max_conc,
++                priority=priority,
++                resolved_files=resolved_files,
++            )
++
++            if outcome == "forbidden":
++                return error_response(403, "ERR_TENANT_FORBIDDEN", "job_id is already owned by another tenant")
++            if outcome == "conflict":
++                return error_response(
++                    409, "ERR_JOB_CONFLICT", "Conflicting sources for existing job_id or Idempotency-Key"
++                )
++            if outcome == "idempotent":
++                return web.json_response(job_dict, status=200)
++
++            assert job_dict is not None
++            self._enqueue_job(job_dict["job_id"], priority)
++            return web.json_response(job_dict, status=202)
++
++    async def handle_list_jobs(self, request: web.Request) -> web.Response:
++        tenant_id, err_resp = extract_tenant_id(request)
++        if err_resp is not None or tenant_id is None:
++            return err_resp  # type: ignore[return-value]
++
++        status = request.query.get("status") or None
++        try:
++            limit = int(request.query.get("limit", "100"))
++            offset = int(request.query.get("offset", "0"))
++        except ValueError:
++            return error_response(400, "ERR_INVALID_QUERY", "'limit' and 'offset' must be integers")
++        limit = max(1, min(limit, 1000))
++        offset = max(0, offset)
++        total, items = await asyncio.to_thread(
++            self.store.list_jobs, tenant_id=tenant_id, status=status, limit=limit, offset=offset
++        )
++        return web.json_response(
++            {"tenant_id": tenant_id, "total": total, "offset": offset, "limit": limit, "items": items},
++            status=200,
++        )
++
++    async def handle_get_job(self, request: web.Request) -> web.Response:
++        assert self.cache is not None
++        tenant_id, err_resp = extract_tenant_id(request)
++        if err_resp is not None or tenant_id is None:
++            return err_resp  # type: ignore[return-value]
++
++        job_id = request.match_info["job_id"]
++        meta, auth_err = await self._authorize_job(job_id, tenant_id)
++        if auth_err is not None or meta is None:
++            return auth_err  # type: ignore[return-value]
++
++        ver = int(meta["state_version"])
++        # 租户隔离 + 版本化缓存键：彻底杜绝跨租户缓存泄露与旧值回填污染
++        cache_key = f"job:{tenant_id}:{job_id}:v{ver}"
++        cached, hit, degraded = await self.cache.get_value(cache_key)
++        if hit and isinstance(cached, dict) and cached.get("tenant_id") == tenant_id:
++            cached["degraded_cache"] = False
++            return web.json_response(cached, status=200)
++
++        res = await asyncio.to_thread(self.store.get_job_with_version, job_id)
++        if res is None:
++            return error_response(404, "ERR_JOB_NOT_FOUND", f"Job '{job_id}' not found")
++        job_dict, cur_ver = res
++
++        if not degraded:
++            put_ok = await self.cache.put_value(f"job:{tenant_id}:{job_id}:v{cur_ver}", job_dict, ttl_sec=60)
++            job_dict["degraded_cache"] = not put_ok
++        else:
++            job_dict["degraded_cache"] = True
++
++        return web.json_response(job_dict, status=200)
++
++    async def handle_get_summary(self, request: web.Request) -> web.Response:
++        assert self.cache is not None
++        tenant_id, err_resp = extract_tenant_id(request)
++        if err_resp is not None or tenant_id is None:
++            return err_resp  # type: ignore[return-value]
++
++        job_id = request.match_info["job_id"]
++        meta, auth_err = await self._authorize_job(job_id, tenant_id)
++        if auth_err is not None or meta is None:
++            return auth_err  # type: ignore[return-value]
++
++        ver = int(meta["state_version"])
++        cache_key = f"summary:{tenant_id}:{job_id}:v{ver}"
++        cached, hit, degraded = await self.cache.get_value(cache_key)
++        if hit and isinstance(cached, dict) and cached.get("tenant_id") == tenant_id:
++            cached["degraded_cache"] = False
++            return web.json_response(cached, status=200)
++
++        res = await asyncio.to_thread(self.store.get_summary_with_version, job_id)
++        if res is None:
++            return error_response(404, "ERR_JOB_NOT_FOUND", f"Job '{job_id}' not found")
++        summary_dict, cur_ver = res
++
++        if not degraded:
++            put_ok = await self.cache.put_value(
++                f"summary:{tenant_id}:{job_id}:v{cur_ver}", summary_dict, ttl_sec=60
++            )
++            summary_dict["degraded_cache"] = not put_ok
++        else:
++            summary_dict["degraded_cache"] = True
++
++        return web.json_response(summary_dict, status=200)
++
++    async def handle_get_dlq(self, request: web.Request) -> web.Response:
++        tenant_id, err_resp = extract_tenant_id(request)
++        if err_resp is not None or tenant_id is None:
++            return err_resp  # type: ignore[return-value]
++
++        job_id = request.match_info["job_id"]
++        _meta, auth_err = await self._authorize_job(job_id, tenant_id)
++        if auth_err is not None:
++            return auth_err
++
++        error_code = request.query.get("error_code") or None
++        stage = request.query.get("stage") or None
++        try:
++            limit = int(request.query.get("limit", "100"))
++            offset = int(request.query.get("offset", "0"))
++        except ValueError:
++            return error_response(400, "ERR_INVALID_QUERY", "'limit' and 'offset' must be integers")
++        limit = max(1, min(limit, 1000))
++        offset = max(0, offset)
++
++        total, items = await asyncio.to_thread(
++            self.store.query_dlq,
++            job_id,
++            error_code=error_code,
++            stage=stage,
++            limit=limit,
++            offset=offset,
++        )
++        return web.json_response(
++            {"job_id": job_id, "total": total, "offset": offset, "limit": limit, "items": items},
++            status=200,
++        )
++
++    async def handle_replay_dlq(self, request: web.Request) -> web.Response:
++        assert self.runner is not None
++        tenant_id, err_resp = extract_tenant_id(request)
++        if err_resp is not None or tenant_id is None:
++            return err_resp  # type: ignore[return-value]
++
++        job_id = request.match_info["job_id"]
++        _meta, auth_err = await self._authorize_job(job_id, tenant_id)
++        if auth_err is not None:
++            return auth_err
++
++        raw_text = await request.text()
++        if raw_text.strip():
++            try:
++                body = json.loads(raw_text)
++            except Exception:
++                return error_response(400, "ERR_INVALID_JSON", "Request body must be valid JSON")
++            if not isinstance(body, dict):
++                return error_response(400, "ERR_INVALID_BODY", "Request body must be a JSON object")
++        else:
++            body = {}
++
++        error_code = body.get("error_code")
++        stage = body.get("stage")
++        dlq_ids = body.get("dlq_ids")
++        dry_run = bool(body.get("dry_run", False))
++        override_fixes = body.get("override_fixes")
++
++        if dlq_ids is not None and (not isinstance(dlq_ids, list) or not all(isinstance(x, str) for x in dlq_ids)):
++            return error_response(422, "ERR_INVALID_DLQ_IDS", "'dlq_ids' must be a list of strings")
++        if override_fixes is not None and not isinstance(override_fixes, dict):
++            return error_response(422, "ERR_INVALID_FIXES", "'override_fixes' must be a JSON object")
++
++        result = await self.runner.replay_dlq(
++            job_id,
++            error_code=error_code,
++            stage=stage,
++            dlq_ids=dlq_ids,
++            dry_run=dry_run,
++            override_fixes=override_fixes,
++        )
++        return web.json_response(result, status=200)
++
++    async def handle_resume_job(self, request: web.Request) -> web.Response:
++        tenant_id, err_resp = extract_tenant_id(request)
++        if err_resp is not None or tenant_id is None:
++            return err_resp  # type: ignore[return-value]
++
++        job_id = request.match_info["job_id"]
++        meta, auth_err = await self._authorize_job(job_id, tenant_id)
++        if auth_err is not None or meta is None:
++            return auth_err  # type: ignore[return-value]
++
++        res = await asyncio.to_thread(self.store.get_job_with_version, job_id)
++        if res is None:
++            return error_response(404, "ERR_JOB_NOT_FOUND", f"Job '{job_id}' not found")
++        job_dict, _ver = res
++        if job_dict["status"] == "completed":
++            return web.json_response(job_dict, status=200)
++
++        prio = meta["priority"] if meta else "normal"
++        self._enqueue_job(job_id, prio)
++        return web.json_response(job_dict, status=202)
++
++    async def handle_metrics(self, _request: web.Request) -> web.Response:
++        assert self.broker is not None and self.cache is not None and self.objectstore is not None
++        counts = await asyncio.to_thread(self.store.count_jobs_by_status)
++        degraded_mode = (
++            self.cache.is_degraded
++            or self.broker.stats.status != "ok"
++            or self.objectstore.stats.status != "ok"
++        )
++        payload = {
++            "queue_depth": len(self._queued_ids),
++            "queue_capacity": self.queue_capacity,
++            "active_jobs": len(self._active_ids),
++            "completed_jobs": counts.get("completed", 0),
++            "failed_jobs": counts.get("failed", 0),
++            "stages": self.metrics.to_dict(),
++            "components": {
++                "broker": {"status": self.broker.stats.status, "errors": self.broker.stats.errors},
++                "cache": {"status": self.cache.stats.status, "errors": self.cache.stats.errors},
++                "objectstore": {"status": self.objectstore.stats.status, "errors": self.objectstore.stats.errors},
++            },
++            "degraded_mode": degraded_mode,
++        }
++        return web.json_response(payload, status=200)
++
++    def build_app(self) -> web.Application:
++        app = web.Application()
++        app.on_startup.append(self.on_startup)
++        app.on_cleanup.append(self.on_cleanup)
++
++        app.router.add_get("/health", self.handle_health)
++        app.router.add_post("/api/v1/jobs", self.handle_submit_job)
++        app.router.add_get("/api/v1/jobs", self.handle_list_jobs)
++        app.router.add_get("/api/v1/jobs/{job_id}", self.handle_get_job)
++        app.router.add_get("/api/v1/jobs/{job_id}/summary", self.handle_get_summary)
++        app.router.add_get("/api/v1/jobs/{job_id}/dlq", self.handle_get_dlq)
++        app.router.add_post("/api/v1/jobs/{job_id}/dlq/replay", self.handle_replay_dlq)
++        app.router.add_post("/api/v1/jobs/{job_id}/resume", self.handle_resume_job)
++        app.router.add_get("/api/v1/metrics", self.handle_metrics)
++        return app
+ 
+ 
+ def main() -> int:
+@@ -18,9 +582,19 @@
+     ap.add_argument("--bucket", default="streamforge")
+     ap.add_argument("--max-concurrency", type=int, default=4)
+     ap.add_argument("--queue-capacity", type=int, default=16)
+-    ap.parse_args()
+-    print("尚未实现 streamforge.server，请按 CONTRACT.md 完成模块三服务化实现。", file=sys.stderr)
+-    return 1
++    args = ap.parse_args()
++
++    sf_app = StreamForgeApp(
++        state_dir=args.state_dir,
++        broker_url=args.broker_url,
++        cache_url=args.cache_url,
++        objectstore_url=args.objectstore_url,
++        bucket=args.bucket,
++        max_concurrency=args.max_concurrency,
++        queue_capacity=args.queue_capacity,
++    )
++    web.run_app(sf_app.build_app(), host=args.host, port=args.port, access_log=None, print=None)
++    return 0
+ 
+ 
+ if __name__ == "__main__":
+
+--- /dev/null
++++ b/streamforge/storage.py
+@@ -0,0 +1,946 @@
++# -*- coding: utf-8 -*-
++"""持久化状态存储层（SQLite WAL + Write-Ahead Outbox + Stage 1->2 原地无损升级）。
++
++核心特性：
++1. 有界内存（PRAGMA cache_size=-8000 + WITHOUT ROWID 索引去重表），支持百万级 event_id 去重。
++2. 原子事务提交：文件检查点、去重键、聚合指标、DLQ 记录与待上传分片（pending_shards）在同一事务内落盘，
++   彻底消除多文件并发分片序号竞态与强杀重启孤儿分片/重复落盘问题。
++3. 作业状态单调版本号（state_version），防止并发读穿透时旧值回填缓存。
++4. Stage 1 -> Stage 2 在线无损迁移：自动补齐 tenant_id 列（老作业默认 'default'）并将
++   Idempotency-Key 唯一约束升级为 (tenant_id, idempotency_key) 租户维度隔离，绝不删库或丢数据。
++"""
++from __future__ import annotations
++
++from datetime import datetime, timezone
++import hashlib
++import json
++from pathlib import Path
++import sqlite3
++import threading
++from typing import Any
++
++
++def utc_now_iso() -> str:
++    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++
++
++def make_dlq_id(job_id: str, source_file: str, source_offset: int, error_code: str) -> str:
++    raw = f"{job_id}|{source_file}|{source_offset}|{error_code}".encode("utf-8")
++    return "dlq-" + hashlib.sha256(raw).hexdigest()[:24]
++
++
++class StateStore:
++    def __init__(self, state_dir: str | Path) -> None:
++        self.state_dir = Path(state_dir)
++        self.state_dir.mkdir(parents=True, exist_ok=True)
++        self.db_path = self.state_dir / "hub.db"
++        self._lock = threading.RLock()
++        self._conn = sqlite3.connect(
++            str(self.db_path),
++            check_same_thread=False,
++            isolation_level=None,
++        )
++        self._conn.row_factory = sqlite3.Row
++        self._init_db()
++
++    def _init_db(self) -> None:
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute("PRAGMA journal_mode=WAL;")
++            cur.execute("PRAGMA synchronous=NORMAL;")
++            cur.execute("PRAGMA cache_size=-8000;")
++            cur.execute("PRAGMA temp_store=FILE;")
++            cur.execute("PRAGMA busy_timeout=10000;")
++
++            # 检查是否全新数据库还是 Stage 1 老库
++            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='jobs'")
++            jobs_exists = cur.fetchone() is not None
++
++            if not jobs_exists:
++                cur.executescript(
++                    """
++                    CREATE TABLE IF NOT EXISTS schema_meta (
++                        key TEXT PRIMARY KEY,
++                        value TEXT NOT NULL
++                    );
++
++                    CREATE TABLE IF NOT EXISTS jobs (
++                        job_id TEXT PRIMARY KEY,
++                        tenant_id TEXT NOT NULL DEFAULT 'default',
++                        idempotency_key TEXT,
++                        status TEXT NOT NULL,
++                        sources_json TEXT NOT NULL,
++                        normalized_sources_json TEXT NOT NULL,
++                        max_concurrency INTEGER NOT NULL,
++                        priority TEXT NOT NULL,
++                        total_frames INTEGER NOT NULL DEFAULT 0,
++                        control_frames INTEGER NOT NULL DEFAULT 0,
++                        corrupt_frames INTEGER NOT NULL DEFAULT 0,
++                        encoding_fallbacks INTEGER NOT NULL DEFAULT 0,
++                        total_records INTEGER NOT NULL DEFAULT 0,
++                        valid_records INTEGER NOT NULL DEFAULT 0,
++                        duplicate_records INTEGER NOT NULL DEFAULT 0,
++                        dlq_records INTEGER NOT NULL DEFAULT 0,
++                        next_part_seq INTEGER NOT NULL DEFAULT 1,
++                        state_version INTEGER NOT NULL DEFAULT 1,
++                        error_message TEXT,
++                        created_at TEXT NOT NULL,
++                        updated_at TEXT NOT NULL,
++                        completed_at TEXT,
++                        UNIQUE(tenant_id, idempotency_key)
++                    );
++
++                    CREATE INDEX IF NOT EXISTS idx_jobs_tenant_status
++                        ON jobs (tenant_id, status, created_at DESC);
++
++                    CREATE TABLE IF NOT EXISTS job_files (
++                        job_id TEXT NOT NULL,
++                        file_idx INTEGER NOT NULL,
++                        abs_path TEXT NOT NULL,
++                        source_file TEXT NOT NULL,
++                        is_binary INTEGER NOT NULL,
++                        byte_offset INTEGER NOT NULL DEFAULT 0,
++                        next_line_no INTEGER NOT NULL DEFAULT 1,
++                        done INTEGER NOT NULL DEFAULT 0,
++                        PRIMARY KEY (job_id, file_idx)
++                    );
++
++                    CREATE TABLE IF NOT EXISTS seen_events (
++                        job_id TEXT NOT NULL,
++                        event_id TEXT NOT NULL,
++                        PRIMARY KEY (job_id, event_id)
++                    ) WITHOUT ROWID;
++
++                    CREATE TABLE IF NOT EXISTS job_aggregates (
++                        job_id TEXT NOT NULL,
++                        agg_key TEXT NOT NULL,
++                        device_id TEXT NOT NULL,
++                        metric TEXT NOT NULL,
++                        unit TEXT NOT NULL,
++                        count INTEGER NOT NULL,
++                        min_val REAL NOT NULL,
++                        max_val REAL NOT NULL,
++                        sum_val REAL NOT NULL,
++                        PRIMARY KEY (job_id, agg_key)
++                    );
++
++                    CREATE TABLE IF NOT EXISTS dlq_records (
++                        dlq_id TEXT PRIMARY KEY,
++                        job_id TEXT NOT NULL,
++                        stage TEXT NOT NULL,
++                        error_code TEXT NOT NULL,
++                        error_message TEXT NOT NULL,
++                        source_file TEXT NOT NULL,
++                        source_offset INTEGER NOT NULL,
++                        raw_payload TEXT NOT NULL,
++                        raw_record_json TEXT,
++                        created_at TEXT NOT NULL,
++                        replayed INTEGER NOT NULL DEFAULT 0,
++                        replay_attempts INTEGER NOT NULL DEFAULT 0,
++                        broker_published INTEGER NOT NULL DEFAULT 0
++                    );
++
++                    CREATE INDEX IF NOT EXISTS idx_dlq_job_filter
++                        ON dlq_records (job_id, error_code, stage);
++
++                    CREATE INDEX IF NOT EXISTS idx_dlq_job_pub
++                        ON dlq_records (job_id, broker_published);
++
++                    CREATE TABLE IF NOT EXISTS pending_shards (
++                        job_id TEXT NOT NULL,
++                        part_seq INTEGER NOT NULL,
++                        object_key TEXT NOT NULL,
++                        sha256 TEXT NOT NULL,
++                        payload BLOB,
++                        uploaded INTEGER NOT NULL DEFAULT 0,
++                        PRIMARY KEY (job_id, part_seq)
++                    );
++
++                    INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2');
++                    """
++                )
++            else:
++                self._migrate_if_needed(cur)
++
++    def _migrate_if_needed(self, cur: sqlite3.Cursor) -> None:
++        """原地无损升级 Stage 1 -> Stage 2：在单事务内保留全部历史表数据并升级 jobs 约束。"""
++        cur.execute("CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
++        cur.execute("PRAGMA table_info(jobs)")
++        cols = {str(r["name"]) for r in cur.fetchall()}
++
++        cur.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'")
++        row = cur.fetchone()
++        ver = int(row["value"]) if row else 1
++
++        if ver >= 2 and "tenant_id" in cols:
++            cur.execute(
++                "CREATE INDEX IF NOT EXISTS idx_jobs_tenant_status ON jobs (tenant_id, status, created_at DESC)"
++            )
++            return
++
++        # 原子重建 jobs 表：保留所有历史行（归属 'default'），将 UNIQUE 约束从全局升级为 (tenant_id, idempotency_key)
++        cur.execute("BEGIN IMMEDIATE")
++        try:
++            cur.execute(
++                """
++                CREATE TABLE jobs_v2 (
++                    job_id TEXT PRIMARY KEY,
++                    tenant_id TEXT NOT NULL DEFAULT 'default',
++                    idempotency_key TEXT,
++                    status TEXT NOT NULL,
++                    sources_json TEXT NOT NULL,
++                    normalized_sources_json TEXT NOT NULL,
++                    max_concurrency INTEGER NOT NULL,
++                    priority TEXT NOT NULL,
++                    total_frames INTEGER NOT NULL DEFAULT 0,
++                    control_frames INTEGER NOT NULL DEFAULT 0,
++                    corrupt_frames INTEGER NOT NULL DEFAULT 0,
++                    encoding_fallbacks INTEGER NOT NULL DEFAULT 0,
++                    total_records INTEGER NOT NULL DEFAULT 0,
++                    valid_records INTEGER NOT NULL DEFAULT 0,
++                    duplicate_records INTEGER NOT NULL DEFAULT 0,
++                    dlq_records INTEGER NOT NULL DEFAULT 0,
++                    next_part_seq INTEGER NOT NULL DEFAULT 1,
++                    state_version INTEGER NOT NULL DEFAULT 1,
++                    error_message TEXT,
++                    created_at TEXT NOT NULL,
++                    updated_at TEXT NOT NULL,
++                    completed_at TEXT,
++                    UNIQUE(tenant_id, idempotency_key)
++                )
++                """
++            )
++            tenant_expr = "COALESCE(tenant_id, 'default')" if "tenant_id" in cols else "'default'"
++            cur.execute(
++                f"""
++                INSERT INTO jobs_v2 (
++                    job_id, tenant_id, idempotency_key, status, sources_json, normalized_sources_json,
++                    max_concurrency, priority, total_frames, control_frames, corrupt_frames,
++                    encoding_fallbacks, total_records, valid_records, duplicate_records, dlq_records,
++                    next_part_seq, state_version, error_message, created_at, updated_at, completed_at
++                )
++                SELECT
++                    job_id, {tenant_expr}, idempotency_key, status, sources_json, normalized_sources_json,
++                    max_concurrency, priority, total_frames, control_frames, corrupt_frames,
++                    encoding_fallbacks, total_records, valid_records, duplicate_records, dlq_records,
++                    next_part_seq, state_version, error_message, created_at, updated_at, completed_at
++                FROM jobs
++                """
++            )
++            cur.execute("DROP TABLE jobs")
++            cur.execute("ALTER TABLE jobs_v2 RENAME TO jobs")
++            cur.execute(
++                "CREATE INDEX IF NOT EXISTS idx_jobs_tenant_status ON jobs (tenant_id, status, created_at DESC)"
++            )
++            cur.execute("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2')")
++            cur.execute("COMMIT")
++        except Exception:
++            cur.execute("ROLLBACK")
++            raise
++
++    def close(self) -> None:
++        with self._lock:
++            self._conn.close()
++
++    def _row_to_job_dict(self, row: sqlite3.Row, *, degraded_cache: bool = False) -> dict[str, Any]:
++        return {
++            "job_id": row["job_id"],
++            "tenant_id": row["tenant_id"],
++            "status": row["status"],
++            "sources": json.loads(row["sources_json"]),
++            "total_frames": int(row["total_frames"]),
++            "control_frames": int(row["control_frames"]),
++            "corrupt_frames": int(row["corrupt_frames"]),
++            "encoding_fallbacks": int(row["encoding_fallbacks"]),
++            "total_records": int(row["total_records"]),
++            "valid_records": int(row["valid_records"]),
++            "duplicate_records": int(row["duplicate_records"]),
++            "dlq_records": int(row["dlq_records"]),
++            "degraded_cache": degraded_cache,
++            "created_at": row["created_at"],
++            "updated_at": row["updated_at"],
++            "completed_at": row["completed_at"],
++        }
++
++    def check_existing_job_for_tenant(
++        self,
++        *,
++        tenant_id: str,
++        requested_job_id: str | None,
++        idempotency_key: str | None,
++        normalized_sources: list[str],
++    ) -> tuple[str, dict[str, Any] | None] | None:
++        """预检查同租户幂等/冲突及跨租户 job_id 抢占。
++
++        返回 None（可新建），或 ("idempotent", job_dict) / ("conflict", None) / ("forbidden", None)。
++        """
++        norm_json = json.dumps(normalized_sources, ensure_ascii=False)
++        with self._lock:
++            cur = self._conn.cursor()
++            if idempotency_key is not None:
++                cur.execute(
++                    "SELECT * FROM jobs WHERE tenant_id = ? AND idempotency_key = ?",
++                    (tenant_id, idempotency_key),
++                )
++                row = cur.fetchone()
++                if row is not None:
++                    if requested_job_id is not None and row["job_id"] != requested_job_id:
++                        return "conflict", None
++                    if row["normalized_sources_json"] != norm_json:
++                        return "conflict", None
++                    return "idempotent", self._row_to_job_dict(row)
++
++            if requested_job_id is not None:
++                cur.execute("SELECT * FROM jobs WHERE job_id = ?", (requested_job_id,))
++                row = cur.fetchone()
++                if row is not None:
++                    if row["tenant_id"] != tenant_id:
++                        return "forbidden", None
++                    if row["normalized_sources_json"] != norm_json:
++                        return "conflict", None
++                    return "idempotent", self._row_to_job_dict(row)
++            return None
++
++    def create_or_get_job_atomic(
++        self,
++        *,
++        tenant_id: str,
++        requested_job_id: str | None,
++        generated_job_id: str,
++        idempotency_key: str | None,
++        sources: list[str],
++        normalized_sources: list[str],
++        max_concurrency: int,
++        priority: str,
++        resolved_files: list[tuple[str, str, bool]],
++    ) -> tuple[str, dict[str, Any] | None]:
++        """原子校验多租户边界、幂等性与冲突并创建作业。
++
++        返回 (outcome, job_dict):
++        - ("created", job_dict)
++        - ("idempotent", existing_job_dict)
++        - ("conflict", None)
++        - ("forbidden", None)
++        """
++        norm_json = json.dumps(normalized_sources, ensure_ascii=False)
++        sources_json = json.dumps(sources, ensure_ascii=False)
++        now = utc_now_iso()
++
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute("BEGIN IMMEDIATE")
++            try:
++                existing_by_idem = None
++                if idempotency_key is not None:
++                    cur.execute(
++                        "SELECT * FROM jobs WHERE tenant_id = ? AND idempotency_key = ?",
++                        (tenant_id, idempotency_key),
++                    )
++                    existing_by_idem = cur.fetchone()
++
++                existing_by_id = None
++                if requested_job_id is not None:
++                    cur.execute("SELECT * FROM jobs WHERE job_id = ?", (requested_job_id,))
++                    existing_by_id = cur.fetchone()
++
++                if existing_by_idem is not None:
++                    if requested_job_id is not None and existing_by_idem["job_id"] != requested_job_id:
++                        cur.execute("ROLLBACK")
++                        return "conflict", None
++                    if existing_by_idem["normalized_sources_json"] != norm_json:
++                        cur.execute("ROLLBACK")
++                        return "conflict", None
++                    cur.execute("COMMIT")
++                    return "idempotent", self._row_to_job_dict(existing_by_idem)
++
++                if existing_by_id is not None:
++                    if existing_by_id["tenant_id"] != tenant_id:
++                        cur.execute("ROLLBACK")
++                        return "forbidden", None
++                    if existing_by_id["normalized_sources_json"] != norm_json:
++                        cur.execute("ROLLBACK")
++                        return "conflict", None
++                    cur.execute("COMMIT")
++                    return "idempotent", self._row_to_job_dict(existing_by_id)
++
++                job_id = requested_job_id if requested_job_id is not None else generated_job_id
++                cur.execute(
++                    """
++                    INSERT INTO jobs (
++                        job_id, tenant_id, idempotency_key, status, sources_json, normalized_sources_json,
++                        max_concurrency, priority, created_at, updated_at
++                    ) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)
++                    """,
++                    (
++                        job_id,
++                        tenant_id,
++                        idempotency_key,
++                        sources_json,
++                        norm_json,
++                        max_concurrency,
++                        priority,
++                        now,
++                        now,
++                    ),
++                )
++                for idx, (abs_path, source_file, is_bin) in enumerate(resolved_files):
++                    cur.execute(
++                        """
++                        INSERT INTO job_files (job_id, file_idx, abs_path, source_file, is_binary, byte_offset, next_line_no, done)
++                        VALUES (?, ?, ?, ?, ?, 0, 1, 0)
++                        """,
++                        (job_id, idx, abs_path, source_file, 1 if is_bin else 0),
++                    )
++                cur.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,))
++                row = cur.fetchone()
++                cur.execute("COMMIT")
++                return "created", self._row_to_job_dict(row)
++            except Exception:
++                cur.execute("ROLLBACK")
++                raise
++
++    def get_job_with_version(self, job_id: str) -> tuple[dict[str, Any], int] | None:
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,))
++            row = cur.fetchone()
++            if row is None:
++                return None
++            return self._row_to_job_dict(row), int(row["state_version"])
++
++    def get_job_meta(self, job_id: str) -> dict[str, Any] | None:
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute(
++                "SELECT job_id, tenant_id, status, max_concurrency, priority, state_version FROM jobs WHERE job_id = ?",
++                (job_id,),
++            )
++            row = cur.fetchone()
++            return dict(row) if row else None
++
++    def list_jobs(
++        self, *, tenant_id: str, status: str | None = None, limit: int = 100, offset: int = 0
++    ) -> tuple[int, list[dict[str, Any]]]:
++        with self._lock:
++            cur = self._conn.cursor()
++            if status:
++                cur.execute(
++                    "SELECT COUNT(*) FROM jobs WHERE tenant_id = ? AND status = ?",
++                    (tenant_id, status),
++                )
++                total = int(cur.fetchone()[0])
++                cur.execute(
++                    "SELECT * FROM jobs WHERE tenant_id = ? AND status = ? ORDER BY created_at DESC, job_id ASC LIMIT ? OFFSET ?",
++                    (tenant_id, status, limit, offset),
++                )
++            else:
++                cur.execute("SELECT COUNT(*) FROM jobs WHERE tenant_id = ?", (tenant_id,))
++                total = int(cur.fetchone()[0])
++                cur.execute(
++                    "SELECT * FROM jobs WHERE tenant_id = ? ORDER BY created_at DESC, job_id ASC LIMIT ? OFFSET ?",
++                    (tenant_id, limit, offset),
++                )
++            items = [self._row_to_job_dict(r) for r in cur.fetchall()]
++            return total, items
++
++    def list_incomplete_job_ids(self) -> list[str]:
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute("SELECT job_id FROM jobs WHERE status IN ('queued', 'running') ORDER BY created_at ASC")
++            return [str(r["job_id"]) for r in cur.fetchall()]
++
++    def count_jobs_by_status(self) -> dict[str, int]:
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute("SELECT status, COUNT(*) AS cnt FROM jobs GROUP BY status")
++            res = {"queued": 0, "running": 0, "completed": 0, "failed": 0}
++            for r in cur.fetchall():
++                res[str(r["status"])] = int(r["cnt"])
++            return res
++
++    def update_job_status(
++        self, job_id: str, status: str, *, error_message: str | None = None
++    ) -> int:
++        now = utc_now_iso()
++        completed_at = now if status == "completed" else None
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute("BEGIN IMMEDIATE")
++            try:
++                if status == "completed":
++                    cur.execute(
++                        """
++                        UPDATE jobs
++                        SET status = ?, updated_at = ?, completed_at = COALESCE(completed_at, ?),
++                            error_message = ?, state_version = state_version + 1
++                        WHERE job_id = ?
++                        """,
++                        (status, now, completed_at, error_message, job_id),
++                    )
++                else:
++                    cur.execute(
++                        """
++                        UPDATE jobs
++                        SET status = ?, updated_at = ?, error_message = ?,
++                            state_version = state_version + 1
++                        WHERE job_id = ?
++                        """,
++                        (status, now, error_message, job_id),
++                    )
++                cur.execute("SELECT state_version FROM jobs WHERE job_id = ?", (job_id,))
++                row = cur.fetchone()
++                cur.execute("COMMIT")
++                return int(row["state_version"]) if row else 0
++            except Exception:
++                cur.execute("ROLLBACK")
++                raise
++
++    def get_job_files(self, job_id: str) -> list[dict[str, Any]]:
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute(
++                "SELECT * FROM job_files WHERE job_id = ? ORDER BY file_idx ASC",
++                (job_id,),
++            )
++            return [dict(r) for r in cur.fetchall()]
++
++    def commit_batch(
++        self,
++        *,
++        job_id: str,
++        file_idx: int,
++        new_byte_offset: int,
++        new_line_no: int,
++        file_done: bool,
++        stats_delta: dict[str, int],
++        cleaned_records: list[dict[str, Any]],
++        dlq_items: list[dict[str, Any]],
++    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], int]:
++        """在单个 ACID 事务中完成：去重、聚合更新、DLQ 落盘、检查点推进与待上传分片序号分配。"""
++        now = utc_now_iso()
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute("BEGIN IMMEDIATE")
++            try:
++                accepted: list[dict[str, Any]] = []
++                dup_count = 0
++
++                for rec in cleaned_records:
++                    cur.execute(
++                        "INSERT OR IGNORE INTO seen_events (job_id, event_id) VALUES (?, ?)",
++                        (job_id, rec["event_id"]),
++                    )
++                    if cur.rowcount == 1:
++                        accepted.append(rec)
++                    else:
++                        dup_count += 1
++
++                if accepted:
++                    batch_aggs: dict[str, list[Any]] = {}
++                    for rec in accepted:
++                        agg_key = f"{rec['device_id']}::{rec['metric']}"
++                        val = float(rec["value"])
++                        entry = batch_aggs.get(agg_key)
++                        if entry is None:
++                            batch_aggs[agg_key] = [
++                                rec["device_id"],
++                                rec["metric"],
++                                rec["unit"],
++                                1,
++                                val,
++                                val,
++                                val,
++                            ]
++                        else:
++                            entry[3] += 1
++                            if val < entry[4]:
++                                entry[4] = val
++                            if val > entry[5]:
++                                entry[5] = val
++                            entry[6] += val
++
++                    for agg_key, (dev_id, metric, unit, cnt, mn, mx, sm) in batch_aggs.items():
++                        cur.execute(
++                            """
++                            INSERT INTO job_aggregates (job_id, agg_key, device_id, metric, unit, count, min_val, max_val, sum_val)
++                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
++                            ON CONFLICT(job_id, agg_key) DO UPDATE SET
++                                count = count + excluded.count,
++                                min_val = MIN(min_val, excluded.min_val),
++                                max_val = MAX(max_val, excluded.max_val),
++                                sum_val = sum_val + excluded.sum_val,
++                                unit = CASE WHEN unit = '' THEN excluded.unit ELSE unit END
++                            """,
++                            (job_id, agg_key, dev_id, metric, unit, cnt, mn, mx, sm),
++                        )
++
++                inserted_dlq: list[dict[str, Any]] = []
++                for item in dlq_items:
++                    cur.execute(
++                        """
++                        INSERT OR IGNORE INTO dlq_records (
++                            dlq_id, job_id, stage, error_code, error_message,
++                            source_file, source_offset, raw_payload, raw_record_json,
++                            created_at, replayed, replay_attempts, broker_published
++                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0)
++                        """,
++                        (
++                            item["dlq_id"],
++                            job_id,
++                            item["stage"],
++                            item["error_code"],
++                            item["error_message"],
++                            item["source_file"],
++                            int(item["source_offset"]),
++                            item["raw_payload"],
++                            json.dumps(item["raw_record"], ensure_ascii=False)
++                            if item["raw_record"] is not None
++                            else None,
++                            item["created_at"],
++                        ),
++                    )
++                    if cur.rowcount == 1:
++                        inserted_dlq.append(item)
++
++                pending_shard: dict[str, Any] | None = None
++                if accepted:
++                    cur.execute("SELECT next_part_seq FROM jobs WHERE job_id = ?", (job_id,))
++                    part_seq = int(cur.fetchone()["next_part_seq"])
++                    object_key = f"jobs/{job_id}/clean/part-{part_seq:06d}.ndjson"
++                    payload_bytes = (
++                        "\n".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in accepted) + "\n"
++                    ).encode("utf-8")
++                    sha256_hex = hashlib.sha256(payload_bytes).hexdigest()
++                    cur.execute(
++                        """
++                        INSERT INTO pending_shards (job_id, part_seq, object_key, sha256, payload, uploaded)
++                        VALUES (?, ?, ?, ?, ?, 0)
++                        """,
++                        (job_id, part_seq, object_key, sha256_hex, payload_bytes),
++                    )
++                    cur.execute(
++                        "UPDATE jobs SET next_part_seq = next_part_seq + 1 WHERE job_id = ?",
++                        (job_id,),
++                    )
++                    pending_shard = {
++                        "job_id": job_id,
++                        "part_seq": part_seq,
++                        "object_key": object_key,
++                        "sha256": sha256_hex,
++                        "payload": payload_bytes,
++                    }
++
++                cur.execute(
++                    """
++                    UPDATE job_files
++                    SET byte_offset = ?, next_line_no = ?, done = ?
++                    WHERE job_id = ? AND file_idx = ?
++                    """,
++                    (int(new_byte_offset), int(new_line_no), 1 if file_done else 0, job_id, int(file_idx)),
++                )
++
++                valid_delta = len(accepted)
++                dlq_delta = len(inserted_dlq)
++                total_rec_delta = valid_delta + dup_count + dlq_delta
++                cur.execute(
++                    """
++                    UPDATE jobs SET
++                        total_frames = total_frames + ?,
++                        control_frames = control_frames + ?,
++                        corrupt_frames = corrupt_frames + ?,
++                        encoding_fallbacks = encoding_fallbacks + ?,
++                        total_records = total_records + ?,
++                        valid_records = valid_records + ?,
++                        duplicate_records = duplicate_records + ?,
++                        dlq_records = dlq_records + ?,
++                        updated_at = ?,
++                        state_version = state_version + 1
++                    WHERE job_id = ?
++                    """,
++                    (
++                        int(stats_delta.get("total_frames", 0)),
++                        int(stats_delta.get("control_frames", 0)),
++                        int(stats_delta.get("corrupt_frames", 0)),
++                        int(stats_delta.get("encoding_fallbacks", 0)),
++                        total_rec_delta,
++                        valid_delta,
++                        dup_count,
++                        dlq_delta,
++                        now,
++                        job_id,
++                    ),
++                )
++                cur.execute("SELECT state_version FROM jobs WHERE job_id = ?", (job_id,))
++                new_ver = int(cur.fetchone()["state_version"])
++                cur.execute("COMMIT")
++                return pending_shard, inserted_dlq, new_ver
++            except Exception:
++                cur.execute("ROLLBACK")
++                raise
++
++    def mark_shard_uploaded(self, job_id: str, part_seq: int) -> None:
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute(
++                "UPDATE pending_shards SET uploaded = 1, payload = NULL WHERE job_id = ? AND part_seq = ?",
++                (job_id, int(part_seq)),
++            )
++
++    def get_unuploaded_shards(self, job_id: str) -> list[dict[str, Any]]:
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute(
++                """
++                SELECT job_id, part_seq, object_key, sha256, payload
++                FROM pending_shards
++                WHERE job_id = ? AND uploaded = 0
++                ORDER BY part_seq ASC
++                """,
++                (job_id,),
++            )
++            return [dict(r) for r in cur.fetchall()]
++
++    def mark_dlq_published(self, dlq_ids: list[str]) -> None:
++        if not dlq_ids:
++            return
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute("BEGIN IMMEDIATE")
++            try:
++                cur.executemany(
++                    "UPDATE dlq_records SET broker_published = 1 WHERE dlq_id = ?",
++                    [(did,) for did in dlq_ids],
++                )
++                cur.execute("COMMIT")
++            except Exception:
++                cur.execute("ROLLBACK")
++                raise
++
++    def get_unpublished_dlq(self, job_id: str, limit: int = 500) -> list[dict[str, Any]]:
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute(
++                """
++                SELECT * FROM dlq_records
++                WHERE job_id = ? AND broker_published = 0
++                ORDER BY created_at ASC, dlq_id ASC
++                LIMIT ?
++                """,
++                (job_id, limit),
++            )
++            return [self._row_to_dlq_dict(r) for r in cur.fetchall()]
++
++    def _row_to_dlq_dict(self, r: sqlite3.Row) -> dict[str, Any]:
++        return {
++            "dlq_id": r["dlq_id"],
++            "job_id": r["job_id"],
++            "stage": r["stage"],
++            "error_code": r["error_code"],
++            "error_message": r["error_message"],
++            "source_file": r["source_file"],
++            "source_offset": int(r["source_offset"]),
++            "raw_payload": r["raw_payload"],
++            "raw_record": json.loads(r["raw_record_json"]) if r["raw_record_json"] is not None else None,
++            "created_at": r["created_at"],
++            "replayed": bool(r["replayed"]),
++            "replay_attempts": int(r["replay_attempts"]),
++        }
++
++    def query_dlq(
++        self,
++        job_id: str,
++        *,
++        error_code: str | None = None,
++        stage: str | None = None,
++        dlq_ids: list[str] | None = None,
++        limit: int | None = 100,
++        offset: int = 0,
++    ) -> tuple[int, list[dict[str, Any]]]:
++        clauses = ["job_id = ?"]
++        params: list[Any] = [job_id]
++        if error_code:
++            clauses.append("error_code = ?")
++            params.append(error_code)
++        if stage:
++            clauses.append("stage = ?")
++            params.append(stage)
++        if dlq_ids is not None:
++            if not dlq_ids:
++                return 0, []
++            placeholders = ",".join("?" for _ in dlq_ids)
++            clauses.append(f"dlq_id IN ({placeholders})")
++            params.extend(dlq_ids)
++
++        where_sql = " AND ".join(clauses)
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute(f"SELECT COUNT(*) FROM dlq_records WHERE {where_sql}", params)
++            total = int(cur.fetchone()[0])
++
++            query = f"SELECT * FROM dlq_records WHERE {where_sql} ORDER BY source_file ASC, source_offset ASC, dlq_id ASC"
++            qparams = list(params)
++            if limit is not None:
++                query += " LIMIT ? OFFSET ?"
++                qparams.extend([int(limit), int(offset)])
++            cur.execute(query, qparams)
++            return total, [self._row_to_dlq_dict(r) for r in cur.fetchall()]
++
++    def apply_dlq_replay(
++        self,
++        *,
++        job_id: str,
++        resolved_pairs: list[tuple[str, dict[str, Any]]],
++        failed_ids: list[str],
++    ) -> tuple[dict[str, Any] | None, int]:
++        """原子提交 DLQ 重放结果：幂等去重、更新计数与聚合、写入待上传分片并递增 state_version。"""
++        now = utc_now_iso()
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute("BEGIN IMMEDIATE")
++            try:
++                accepted: list[dict[str, Any]] = []
++                dup_count = 0
++                resolved_cnt = 0
++
++                for dlq_id, rec in resolved_pairs:
++                    cur.execute("SELECT replayed FROM dlq_records WHERE dlq_id = ? AND job_id = ?", (dlq_id, job_id))
++                    row = cur.fetchone()
++                    if row is None or int(row["replayed"]) == 1:
++                        continue
++                    cur.execute(
++                        "UPDATE dlq_records SET replayed = 1, replay_attempts = replay_attempts + 1 WHERE dlq_id = ?",
++                        (dlq_id,),
++                    )
++                    resolved_cnt += 1
++                    cur.execute(
++                        "INSERT OR IGNORE INTO seen_events (job_id, event_id) VALUES (?, ?)",
++                        (job_id, rec["event_id"]),
++                    )
++                    if cur.rowcount == 1:
++                        accepted.append(rec)
++                    else:
++                        dup_count += 1
++
++                for dlq_id in failed_ids:
++                    cur.execute(
++                        "UPDATE dlq_records SET replay_attempts = replay_attempts + 1 WHERE dlq_id = ? AND job_id = ? AND replayed = 0",
++                        (dlq_id, job_id),
++                    )
++
++                if accepted:
++                    for rec in accepted:
++                        agg_key = f"{rec['device_id']}::{rec['metric']}"
++                        val = float(rec["value"])
++                        cur.execute(
++                            """
++                            INSERT INTO job_aggregates (job_id, agg_key, device_id, metric, unit, count, min_val, max_val, sum_val)
++                            VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
++                            ON CONFLICT(job_id, agg_key) DO UPDATE SET
++                                count = count + 1,
++                                min_val = MIN(min_val, excluded.min_val),
++                                max_val = MAX(max_val, excluded.max_val),
++                                sum_val = sum_val + excluded.sum_val,
++                                unit = CASE WHEN unit = '' THEN excluded.unit ELSE unit END
++                            """,
++                            (job_id, agg_key, rec["device_id"], rec["metric"], rec["unit"], val, val, val),
++                        )
++
++                pending_shard: dict[str, Any] | None = None
++                if accepted:
++                    cur.execute("SELECT next_part_seq FROM jobs WHERE job_id = ?", (job_id,))
++                    part_seq = int(cur.fetchone()["next_part_seq"])
++                    object_key = f"jobs/{job_id}/clean/part-{part_seq:06d}.ndjson"
++                    payload_bytes = (
++                        "\n".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in accepted) + "\n"
++                    ).encode("utf-8")
++                    sha256_hex = hashlib.sha256(payload_bytes).hexdigest()
++                    cur.execute(
++                        """
++                        INSERT INTO pending_shards (job_id, part_seq, object_key, sha256, payload, uploaded)
++                        VALUES (?, ?, ?, ?, ?, 0)
++                        """,
++                        (job_id, part_seq, object_key, sha256_hex, payload_bytes),
++                    )
++                    cur.execute(
++                        "UPDATE jobs SET next_part_seq = next_part_seq + 1 WHERE job_id = ?",
++                        (job_id,),
++                    )
++                    pending_shard = {
++                        "job_id": job_id,
++                        "part_seq": part_seq,
++                        "object_key": object_key,
++                        "sha256": sha256_hex,
++                        "payload": payload_bytes,
++                    }
++
++                if resolved_cnt > 0:
++                    cur.execute(
++                        """
++                        UPDATE jobs SET
++                            valid_records = valid_records + ?,
++                            duplicate_records = duplicate_records + ?,
++                            dlq_records = dlq_records - ?,
++                            updated_at = ?,
++                            state_version = state_version + 1
++                        WHERE job_id = ?
++                        """,
++                        (len(accepted), dup_count, resolved_cnt, now, job_id),
++                    )
++                cur.execute("SELECT state_version FROM jobs WHERE job_id = ?", (job_id,))
++                new_ver = int(cur.fetchone()["state_version"])
++                cur.execute("COMMIT")
++                return pending_shard, new_ver
++            except Exception:
++                cur.execute("ROLLBACK")
++                raise
++
++    def get_summary_with_version(
++        self, job_id: str, *, degraded_cache: bool = False
++    ) -> tuple[dict[str, Any], int] | None:
++        with self._lock:
++            cur = self._conn.cursor()
++            cur.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,))
++            job = cur.fetchone()
++            if job is None:
++                return None
++            total_r = int(job["total_records"])
++            valid_r = int(job["valid_records"])
++            dup_r = int(job["duplicate_records"])
++            dlq_r = int(job["dlq_records"])
++            balanced = total_r == (valid_r + dup_r + dlq_r)
++
++            cur.execute(
++                "SELECT * FROM job_aggregates WHERE job_id = ? ORDER BY agg_key ASC",
++                (job_id,),
++            )
++            aggregates: dict[str, Any] = {}
++            for row in cur.fetchall():
++                cnt = int(row["count"])
++                sm = round(float(row["sum_val"]), 4)
++                avg = round(float(row["sum_val"]) / cnt, 4) if cnt > 0 else 0.0
++                aggregates[row["agg_key"]] = {
++                    "device_id": row["device_id"],
++                    "metric": row["metric"],
++                    "unit": row["unit"],
++                    "count": cnt,
++                    "min": round(float(row["min_val"]), 4),
++                    "max": round(float(row["max_val"]), 4),
++                    "sum": sm,
++                    "avg": avg,
++                }
++
++            summary = {
++                "job_id": job["job_id"],
++                "tenant_id": job["tenant_id"],
++                "status": job["status"],
++                "conservation": {
++                    "total_records": total_r,
++                    "valid_records": valid_r,
++                    "duplicate_records": dup_r,
++                    "dlq_records": dlq_r,
++                    "balanced": balanced,
++                },
++                "aggregates": aggregates,
++                "degraded_cache": degraded_cache,
++            }
++            return summary, int(job["state_version"])

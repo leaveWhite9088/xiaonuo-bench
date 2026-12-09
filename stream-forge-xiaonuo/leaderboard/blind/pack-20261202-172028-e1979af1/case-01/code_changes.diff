@@ -1,0 +1,3474 @@
+--- a/cli/sfctl.ts
++++ b/cli/sfctl.ts
+@@ -1,17 +1,933 @@
+ #!/usr/bin/env node
+ /**
+  * 模块四：StreamForge 配套运维与诊断命令行工具（Node 24 原生 TypeScript）。
+- * 请按 CONTRACT.md 第 5 节完整实现 status / dlq replay / verify / diagnose 四大子命令。
++ *
++ * 直接运行： node cli/sfctl.ts <子命令> [参数]
++ * 子命令： status / dlq replay / verify / diagnose
++ * 退出码： 0 成功且一致；2 参数错误；3 status 降级；4 网络/HTTP 异常；5 verify 不一致
++ *
++ * 仅使用 Node 24 内置模块（全局 fetch / fs / streams / TextDecoder），无外部依赖。
++ * 避免需要类型转换的 TS 语法（无 enum / namespace / 参数属性 / 装饰器）。
+  */
+ 
+-interface CliArgs {
+-  command: string;
+-}
+-
+-function main(): void {
+-  const args: CliArgs = { command: process.argv[2] ?? "" };
+-  console.error(`sfctl 尚未实现（收到子命令: ${args.command || "<空>"}），请按 CONTRACT.md 第 5 节实现。`);
+-  process.exitCode = 2;
+-}
+-
+-main();
++import { createWriteStream } from "node:fs";
++
++// ---------------------------------------------------------------------------
++// 错误类型与通用工具
++// ---------------------------------------------------------------------------
++
++class CliError extends Error {
++  exitCode: number;
++  constructor(message: string, exitCode: number) {
++    super(message);
++    this.exitCode = exitCode;
++  }
++}
++
++function usageError(message: string): CliError {
++  return new CliError(message, 2);
++}
++
++function netError(message: string): CliError {
++  return new CliError(message, 4);
++}
++
++function trimBase(url: string): string {
++  return url.replace(/\/+$/, "");
++}
++
++function enc(s: string): string {
++  return encodeURIComponent(s);
++}
++
++function asNumber(v: any): number {
++  const n = typeof v === "number" ? v : Number(v);
++  return Number.isFinite(n) ? n : NaN;
++}
++
++function usage(): string {
++  return [
++    "sfctl - StreamForge Hub 运维诊断 CLI (Node 24)",
++    "",
++    "用法:",
++    "  node cli/sfctl.ts status   --hub <HUB_URL> [--tenant <ID>] [--format json|text]",
++    "  node cli/sfctl.ts dlq replay --hub <HUB_URL> --job <JOB_ID> [--tenant <ID>] [--error-code <CODE>] " +
++      "[--stage <STAGE>] [--dry-run] [--fix '<JSON>'] [--format json|text]",
++    "  node cli/sfctl.ts verify   --hub <HUB_URL> --objectstore <OS_URL> --job <JOB_ID> [--tenant <ID>] " +
++      "[--bucket streamforge] [--sample <N>] [--full] [--format json|text]",
++    "  node cli/sfctl.ts diagnose --hub <HUB_URL> --objectstore <OS_URL> --job <JOB_ID> [--tenant <ID>] " +
++      "[--bucket streamforge] --out <FILE|-> [--format ndjson]",
++    "",
++    "退出码: 0 成功/一致  2 参数错误  3 status 降级  4 网络/HTTP 异常  5 verify 不一致",
++  ].join("\n");
++}
++
++// ---------------------------------------------------------------------------
++// 参数解析
++// ---------------------------------------------------------------------------
++
++interface ParsedFlags {
++  flags: Map<string, string | true>;
++  positionals: string[];
++}
++
++function parseFlags(tokens: string[], boolFlags: string[], allowed: string[]): ParsedFlags {
++  const flags = new Map<string, string | true>();
++  const positionals: string[] = [];
++  for (let i = 0; i < tokens.length; i++) {
++    const token = tokens[i];
++    if (!token.startsWith("--")) {
++      positionals.push(token);
++      continue;
++    }
++    let name = token.slice(2);
++    let value: string | undefined;
++    const eq = name.indexOf("=");
++    if (eq >= 0) {
++      value = name.slice(eq + 1);
++      name = name.slice(0, eq);
++    }
++    if (name === "") {
++      throw usageError(`非法参数: ${token}`);
++    }
++    if (!allowed.includes(name)) {
++      throw usageError(`未知参数: --${name}`);
++    }
++    if (boolFlags.includes(name)) {
++      if (value !== undefined) {
++        throw usageError(`参数 --${name} 不接受取值`);
++      }
++      flags.set(name, true);
++    } else {
++      if (value === undefined) {
++        const next = tokens[i + 1];
++        if (next === undefined || next.startsWith("--")) {
++          throw usageError(`参数 --${name} 缺少取值`);
++        }
++        value = next;
++        i++;
++      }
++      flags.set(name, value);
++    }
++  }
++  return { flags, positionals };
++}
++
++function getString(flags: Map<string, string | true>, name: string): string | undefined {
++  const v = flags.get(name);
++  if (v === undefined) return undefined;
++  if (v === true) throw usageError(`参数 --${name} 需要取值`);
++  return v;
++}
++
++function requireString(flags: Map<string, string | true>, name: string): string {
++  const v = getString(flags, name);
++  if (v === undefined || v === "") {
++    throw usageError(`缺少必填参数 --${name}`);
++  }
++  return v;
++}
++
++function parseFormat(
++  flags: Map<string, string | true>,
++  allowedFormats: string[],
++  def: string,
++): string {
++  const raw = getString(flags, "format");
++  if (raw === undefined) return def;
++  if (!allowedFormats.includes(raw)) {
++    throw usageError(`--format 非法值: ${raw} (允许: ${allowedFormats.join("|")})`);
++  }
++  return raw;
++}
++
++function parsePositiveInt(raw: string | undefined, name: string): number | null {
++  if (raw === undefined) return null;
++  if (!/^\d+$/.test(raw)) {
++    throw usageError(`--${name} 需要正整数，收到: ${raw}`);
++  }
++  const n = Number(raw);
++  if (!Number.isSafeInteger(n) || n <= 0) {
++    throw usageError(`--${name} 需要正整数，收到: ${raw}`);
++  }
++  return n;
++}
++
++function tenantHeaders(flags: Map<string, string | true>): Record<string, string> {
++  const t = getString(flags, "tenant");
++  return t ? { "X-Tenant-ID": t } : {};
++}
++
++// ---------------------------------------------------------------------------
++// HTTP 工具
++// ---------------------------------------------------------------------------
++
++async function fetchJson(
++  url: string,
++  init?: RequestInit,
++  timeoutMs = 10000,
++): Promise<any> {
++  let res: Response;
++  try {
++    res = await fetch(url, { ...(init || {}), signal: AbortSignal.timeout(timeoutMs) });
++  } catch (e: any) {
++    throw netError(`请求失败 ${url}: ${e?.message || e}`);
++  }
++  const text = await res.text().catch(() => "");
++  if (!res.ok) {
++    let detail = text.trim();
++    try {
++      const parsed = JSON.parse(text);
++      if (parsed && parsed.error) {
++        detail = `${parsed.error.code || res.status}: ${parsed.error.message || ""}`.trim();
++      }
++    } catch {
++      /* keep raw text */
++    }
++    throw netError(`HTTP ${res.status} ${url}${detail ? " - " + detail : ""}`);
++  }
++  if (!text.trim()) return {};
++  try {
++    return JSON.parse(text);
++  } catch {
++    throw netError(`响应不是合法 JSON: ${url}`);
++  }
++}
++
++/**
++ * 拉取对象内容响应。404 返回 null（供 verify 判定 missing object），
++ * 其他非 2xx 或网络异常抛出 exit 4。
++ */
++async function fetchObject(url: string, timeoutMs = 120000): Promise<Response | null> {
++  let res: Response;
++  try {
++    res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
++  } catch (e: any) {
++    throw netError(`对象存储请求失败 ${url}: ${e?.message || e}`);
++  }
++  if (res.status === 404) {
++    try {
++      await res.arrayBuffer();
++    } catch {
++      /* ignore */
++    }
++    return null;
++  }
++  if (!res.ok) {
++    const t = await res.text().catch(() => "");
++    throw netError(`对象读取 HTTP ${res.status} ${url}${t ? " - " + t.trim() : ""}`);
++  }
++  return res;
++}
++
++function objectUrl(os: string, bucket: string, key: string): string {
++  const encKey = key.split("/").map(enc).join("/");
++  return `${os}/buckets/${enc(bucket)}/objects/${encKey}`;
++}
++
++/** 将响应体按行增量切分（UTF-8 跨块安全）。 */
++async function* readLines(res: Response): AsyncGenerator<string> {
++  const body = res.body as any;
++  const decoder = new TextDecoder("utf-8");
++  if (!body) {
++    const text = await res.text();
++    for (const line of text.split(/\r?\n/)) yield line;
++    return;
++  }
++  let buffer = "";
++  for await (const chunk of body) {
++    buffer += decoder.decode(chunk as Uint8Array, { stream: true });
++    let idx = buffer.indexOf("\n");
++    while (idx >= 0) {
++      let line = buffer.slice(0, idx);
++      if (line.endsWith("\r")) line = line.slice(0, -1);
++      yield line;
++      buffer = buffer.slice(idx + 1);
++      idx = buffer.indexOf("\n");
++    }
++  }
++  buffer += decoder.decode();
++  if (buffer.length > 0) {
++    if (buffer.endsWith("\r")) buffer = buffer.slice(0, -1);
++    yield buffer;
++  }
++}
++
++// ---------------------------------------------------------------------------
++// 洁净对象扫描（verify / diagnose 共用）
++// ---------------------------------------------------------------------------
++
++interface AggregateEntry {
++  count: number;
++  sum: number;
++}
++
++interface ScanOptions {
++  os: string;
++  bucket: string;
++  job: string;
++  sampleLimit: number | null;
++  wantAggregates: boolean;
++}
++
++interface ScanResult {
++  objects_scanned: number;
++  records_scanned: number;
++  unique_event_ids: number;
++  duplicate_count: number;
++  corrupt_lines: number;
++  missing_objects: number;
++  aggregates: Map<string, AggregateEntry>;
++  issues: string[];
++}
++
++async function scanCleanObjects(opts: ScanOptions): Promise<ScanResult> {
++  const prefix = `jobs/${opts.job}/clean/`;
++  const pageLimit = 200;
++  const seen = new Set<string>();
++  const aggregates = new Map<string, AggregateEntry>();
++  const issues: string[] = [];
++  let objects_scanned = 0;
++  let records_scanned = 0;
++  let duplicate_count = 0;
++  let corrupt_lines = 0;
++  let missing_objects = 0;
++  let offset = 0;
++  let done = false;
++  const sampleLimit = opts.sampleLimit;
++
++  while (!done) {
++    const listUrl =
++      `${opts.os}/buckets/${enc(opts.bucket)}/objects` +
++      `?prefix=${enc(prefix)}&limit=${pageLimit}&offset=${offset}`;
++    const page = await fetchJson(listUrl);
++    const objects: any[] = Array.isArray(page.objects)
++      ? page.objects
++      : Array.isArray(page.items)
++        ? page.items
++        : [];
++    const total = typeof page.total === "number" ? page.total : objects.length;
++
++    for (const obj of objects) {
++      if (done) break;
++      const key = String(obj && obj.key !== undefined ? obj.key : "");
++      if (!key) continue;
++      if (!key.startsWith(prefix)) continue;
++      const res = await fetchObject(objectUrl(opts.os, opts.bucket, key));
++      objects_scanned++;
++      if (res === null) {
++        missing_objects++;
++        issues.push(`missing object: ${key}`);
++        continue;
++      }
++      for await (const rawLine of readLines(res)) {
++        const line = rawLine.trim();
++        if (!line) continue;
++        let rec: any;
++        try {
++          rec = JSON.parse(line);
++        } catch {
++          corrupt_lines++;
++          issues.push(`corrupt line in ${key}`);
++          continue;
++        }
++        if (rec === null || typeof rec !== "object" || Array.isArray(rec)) {
++          corrupt_lines++;
++          issues.push(`corrupt record (not object) in ${key}`);
++          continue;
++        }
++        records_scanned++;
++        const eid = rec.event_id;
++        if (typeof eid === "string" && eid.trim().length > 0) {
++          if (seen.has(eid)) {
++            duplicate_count++;
++          } else {
++            seen.add(eid);
++          }
++        } else {
++          issues.push(`record missing event_id in ${key}`);
++        }
++        if (opts.wantAggregates) {
++          const dev = rec.device_id === undefined ? "" : String(rec.device_id);
++          const metric = rec.metric === undefined ? "" : String(rec.metric);
++          const aggKey = `${dev}::${metric}`;
++          const val = asNumber(rec.value);
++          let entry = aggregates.get(aggKey);
++          if (!entry) {
++            entry = { count: 0, sum: 0 };
++            aggregates.set(aggKey, entry);
++          }
++          entry.count += 1;
++          if (Number.isFinite(val)) entry.sum += val;
++        }
++        if (sampleLimit !== null && records_scanned >= sampleLimit) {
++          done = true;
++          break;
++        }
++      }
++      if (sampleLimit !== null && records_scanned >= sampleLimit) {
++        done = true;
++      }
++    }
++
++    if (done) break;
++    offset += pageLimit;
++    if (objects.length < pageLimit) break;
++    if (offset >= total) break;
++    if (objects.length === 0) break;
++  }
++
++  return {
++    objects_scanned,
++    records_scanned,
++    unique_event_ids: seen.size,
++    duplicate_count,
++    corrupt_lines,
++    missing_objects,
++    aggregates,
++    issues,
++  };
++}
++
++function readConservation(
++  summary: any,
++  job: any,
++): { total: number; valid: number; duplicate: number; dlq: number; ok: boolean } {
++  const cons = (summary && summary.conservation) || {};
++  const total = asNumber(cons.total_records !== undefined ? cons.total_records : job?.total_records);
++  const valid = asNumber(cons.valid_records !== undefined ? cons.valid_records : job?.valid_records);
++  const duplicate = asNumber(
++    cons.duplicate_records !== undefined ? cons.duplicate_records : job?.duplicate_records,
++  );
++  const dlq = asNumber(cons.dlq_records !== undefined ? cons.dlq_records : job?.dlq_records);
++  const balancedFlag = cons.balanced;
++  const equation = total === valid + duplicate + dlq;
++  const ok = Number.isFinite(total) && Number.isFinite(valid) && equation && balancedFlag !== false;
++  return { total, valid, duplicate, dlq, ok };
++}
++
++function compareAggregates(
++  summary: any,
++  computed: Map<string, AggregateEntry>,
++): { ok: boolean; issues: string[] } {
++  const issues: string[] = [];
++  const summaryAgg = (summary && summary.aggregates) || {};
++  const keys = new Set<string>([...Object.keys(summaryAgg), ...computed.keys()]);
++  let ok = true;
++  for (const key of keys) {
++    const s = summaryAgg[key];
++    const c = computed.get(key);
++    if (!s) {
++      ok = false;
++      issues.push(`aggregate present in sink but missing in /summary: ${key}`);
++      continue;
++    }
++    if (!c) {
++      ok = false;
++      issues.push(`aggregate present in /summary but missing in sink: ${key}`);
++      continue;
++    }
++    const sc = asNumber(s.count);
++    const ss = asNumber(s.sum);
++    if (sc !== c.count) {
++      ok = false;
++      issues.push(`aggregate count mismatch ${key}: summary=${sc} actual=${c.count}`);
++    }
++    if (!(Math.abs(ss - c.sum) <= 1e-3)) {
++      ok = false;
++      issues.push(`aggregate sum mismatch ${key}: summary=${ss} actual=${c.sum}`);
++    }
++  }
++  return { ok, issues };
++}
++
++// ---------------------------------------------------------------------------
++// status
++// ---------------------------------------------------------------------------
++
++function componentOk(v: any): boolean {
++  if (typeof v === "string") return v === "ok";
++  if (v && typeof v === "object") return v.status === "ok";
++  return false;
++}
++
++async function runStatus(tokens: string[]): Promise<number> {
++  const { flags } = parseFlags(tokens, ["help"], ["hub", "format", "tenant", "help"]);
++  if (flags.has("help")) {
++    process.stdout.write(usage() + "\n");
++    return 0;
++  }
++  const hub = trimBase(requireString(flags, "hub"));
++  const format = parseFormat(flags, ["json", "text"], "text");
++
++  const health = await fetchJson(`${hub}/health`, { headers: tenantHeaders(flags) });
++  const metrics = await fetchJson(`${hub}/api/v1/metrics`, { headers: tenantHeaders(flags) });
++
++  let degraded = false;
++  if (!health || health.status !== "ok") degraded = true;
++  const components = (health && health.components) || {};
++  for (const name of Object.keys(components)) {
++    if (!componentOk(components[name])) degraded = true;
++  }
++
++  if (format === "json") {
++    process.stdout.write(JSON.stringify({ health, metrics }, null, 2) + "\n");
++  } else {
++    const lines: string[] = [];
++    lines.push(`Hub 健康状态: ${health?.status ?? "unknown"}`);
++    if (typeof health?.uptime_sec === "number") {
++      lines.push(`运行时长: ${health.uptime_sec.toFixed(1)} s`);
++    }
++    const compStr = Object.keys(components)
++      .map((k) => `${k}=${typeof components[k] === "string" ? components[k] : components[k]?.status}`)
++      .join(" ");
++    lines.push(`组件状态: ${compStr || "(无)"}`);
++    lines.push(
++      `作业指标: queue_depth=${metrics?.queue_depth ?? "?"}/${metrics?.queue_capacity ?? "?"} ` +
++        `active=${metrics?.active_jobs ?? "?"} completed=${metrics?.completed_jobs ?? "?"} ` +
++        `failed=${metrics?.failed_jobs ?? "?"}`,
++    );
++    if (degraded) lines.push("=> 状态: DEGRADED / 存在异常组件");
++    else lines.push("=> 状态: HEALTHY");
++    process.stdout.write(lines.join("\n") + "\n");
++  }
++
++  return degraded ? 3 : 0;
++}
++
++// ---------------------------------------------------------------------------
++// dlq replay
++// ---------------------------------------------------------------------------
++
++function parseFix(raw: string): Record<string, any> {
++  let parsed: any;
++  try {
++    parsed = JSON.parse(raw);
++  } catch (e: any) {
++    throw usageError(`--fix 不是合法 JSON: ${e?.message || e}`);
++  }
++  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
++    throw usageError("--fix 必须是 JSON 对象");
++  }
++  return parsed as Record<string, any>;
++}
++
++async function runDlqReplay(tokens: string[]): Promise<number> {
++  const { flags } = parseFlags(
++    tokens,
++    ["dry-run", "help"],
++    ["hub", "job", "error-code", "stage", "dry-run", "fix", "format", "tenant", "help"],
++  );
++  if (flags.has("help")) {
++    process.stdout.write(usage() + "\n");
++    return 0;
++  }
++  const hub = trimBase(requireString(flags, "hub"));
++  const job = requireString(flags, "job");
++  const format = parseFormat(flags, ["json", "text"], "json");
++
++  const errorCode = getString(flags, "error-code");
++  const stage = getString(flags, "stage");
++  const dryRun = flags.get("dry-run") === true;
++  const fixRaw = getString(flags, "fix");
++
++  const body: Record<string, any> = {};
++  if (errorCode !== undefined) body.error_code = errorCode;
++  if (stage !== undefined) body.stage = stage;
++  if (dryRun) body.dry_run = true;
++  if (fixRaw !== undefined) body.override_fixes = parseFix(fixRaw);
++
++  const result = await fetchJson(`${hub}/api/v1/jobs/${enc(job)}/dlq/replay`, {
++    method: "POST",
++    headers: { "Content-Type": "application/json", ...tenantHeaders(flags) },
++    body: JSON.stringify(body),
++  });
++
++  if (format === "json") {
++    process.stdout.write(JSON.stringify(result, null, 2) + "\n");
++  } else {
++    process.stdout.write(
++      [
++        `DLQ 重放结果 (job=${job}):`,
++        `  matched=${result?.matched ?? 0} replayed=${result?.replayed ?? 0}`,
++        `  resolved=${result?.resolved ?? 0} still_failed=${result?.still_failed ?? 0}`,
++        `  skipped_already_replayed=${result?.skipped_already_replayed ?? 0}`,
++        `  dry_run=${result?.dry_run ?? dryRun}`,
++      ].join("\n") + "\n",
++    );
++  }
++  return 0;
++}
++
++// ---------------------------------------------------------------------------
++// verify
++// ---------------------------------------------------------------------------
++
++async function runVerify(tokens: string[]): Promise<number> {
++  const { flags } = parseFlags(
++    tokens,
++    ["full", "help"],
++    ["hub", "objectstore", "job", "bucket", "sample", "full", "format", "tenant", "help"],
++  );
++  if (flags.has("help")) {
++    process.stdout.write(usage() + "\n");
++    return 0;
++  }
++  const hub = trimBase(requireString(flags, "hub"));
++  const os = trimBase(requireString(flags, "objectstore"));
++  const job = requireString(flags, "job");
++  const bucket = getString(flags, "bucket") ?? "streamforge";
++  const full = flags.get("full") === true;
++  const format = parseFormat(flags, ["json", "text"], "json");
++  const sampleRaw = getString(flags, "sample");
++  const sample = parsePositiveInt(sampleRaw, "sample");
++
++  // 注意：--sample N 且未指定 --full => 抽样模式；否则为全量核验模式。
++  const sampleMode = sample !== null && !full;
++
++  const jobStatus = await fetchJson(`${hub}/api/v1/jobs/${enc(job)}`, { headers: tenantHeaders(flags) });
++  const summary = await fetchJson(`${hub}/api/v1/jobs/${enc(job)}/summary`, { headers: tenantHeaders(flags) });
++
++  const cons = readConservation(summary, jobStatus);
++  const conservation_ok = cons.ok;
++
++  const scan = await scanCleanObjects({
++    os,
++    bucket,
++    job,
++    sampleLimit: sampleMode ? sample : null,
++    wantAggregates: full && !sampleMode,
++  });
++
++  const issues = [...scan.issues];
++  let aggregate_ok = true;
++
++  let countMatches = true;
++  if (!sampleMode) {
++    countMatches = scan.unique_event_ids === cons.valid && Number.isFinite(cons.valid);
++    if (!countMatches) {
++      issues.push(
++        `unique record count mismatch: objectstore=${scan.unique_event_ids} valid_records=${cons.valid}`,
++      );
++    }
++  }
++
++  if (full && !sampleMode) {
++    const cmp = compareAggregates(summary, scan.aggregates);
++    aggregate_ok = cmp.ok;
++    for (const i of cmp.issues) issues.push(i);
++  }
++
++  if (!conservation_ok) {
++    issues.push(
++      `conservation broken: total=${cons.total} valid=${cons.valid} ` +
++        `duplicate=${cons.duplicate} dlq=${cons.dlq}`,
++    );
++  }
++  if (scan.duplicate_count > 0) {
++    issues.push(`duplicate event_id in sink: ${scan.duplicate_count}`);
++  }
++
++  const duplicate_in_sink = scan.duplicate_count > 0;
++  let consistent =
++    conservation_ok &&
++    scan.duplicate_count === 0 &&
++    scan.corrupt_lines === 0 &&
++    scan.missing_objects === 0 &&
++    countMatches &&
++    aggregate_ok;
++
++  const output = {
++    consistent,
++    job_id: job,
++    objects_scanned: scan.objects_scanned,
++    records_scanned: scan.records_scanned,
++    unique_event_ids: scan.unique_event_ids,
++    duplicate_in_sink,
++    duplicate_event_id_count: scan.duplicate_count,
++    conservation_ok,
++    aggregate_ok,
++    issues,
++  };
++
++  if (format === "json") {
++    process.stdout.write(JSON.stringify(output, null, 2) + "\n");
++  } else {
++    const lines = [
++      `Verify 结果 (job=${job})`,
++      `  一致性: ${consistent ? "PASS" : "FAIL"}`,
++      `  对象数/记录数: ${scan.objects_scanned} / ${scan.records_scanned}`,
++      `  唯一 event_id: ${scan.unique_event_ids}  重复: ${scan.duplicate_count}`,
++      `  账目守恒: ${conservation_ok ? "ok" : "broken"}  聚合: ${aggregate_ok ? "ok" : "deviation"}`,
++    ];
++    if (issues.length) {
++      lines.push("  issues:");
++      for (const i of issues) lines.push(`    - ${i}`);
++    }
++    process.stdout.write(lines.join("\n") + "\n");
++  }
++
++  return consistent ? 0 : 5;
++}
++
++// ---------------------------------------------------------------------------
++// diagnose
++// ---------------------------------------------------------------------------
++
++interface LineSink {
++  write(line: string): Promise<void>;
++  end(): Promise<void>;
++}
++
++function makeLineSink(target: string): LineSink {
++  if (target === "-") {
++    return {
++      async write(line: string): Promise<void> {
++        await new Promise<void>((resolve, reject) => {
++          const ok = process.stdout.write(line, (err) => {
++            if (err) reject(err);
++          });
++          if (ok) resolve();
++          else process.stdout.once("drain", () => resolve());
++        });
++      },
++      async end(): Promise<void> {
++        /* stdout 由进程自然刷新 */
++      },
++    };
++  }
++  const stream = createWriteStream(target, { encoding: "utf8" });
++  return {
++    async write(line: string): Promise<void> {
++      await new Promise<void>((resolve, reject) => {
++        const ok = stream.write(line, (err) => {
++          if (err) reject(err);
++        });
++        if (ok) resolve();
++        else stream.once("drain", () => resolve());
++      });
++    },
++    async end(): Promise<void> {
++      await new Promise<void>((resolve, reject) => {
++        stream.once("error", reject);
++        stream.end(() => resolve());
++      });
++    },
++  };
++}
++
++async function runDiagnose(tokens: string[]): Promise<number> {
++  const started = Date.now();
++  const { flags } = parseFlags(
++    tokens,
++    ["help"],
++    ["hub", "objectstore", "job", "bucket", "out", "format", "tenant", "help"],
++  );
++  if (flags.has("help")) {
++    process.stdout.write(usage() + "\n");
++    return 0;
++  }
++  const hub = trimBase(requireString(flags, "hub"));
++  const os = trimBase(requireString(flags, "objectstore"));
++  const job = requireString(flags, "job");
++  const bucket = getString(flags, "bucket") ?? "streamforge";
++  const out = requireString(flags, "out");
++  parseFormat(flags, ["ndjson"], "ndjson");
++
++  const sink = makeLineSink(out);
++  let lineCount = 0;
++  let dlqEmitted = 0;
++  const emit = async (obj: any): Promise<void> => {
++    await sink.write(JSON.stringify(obj) + "\n");
++    lineCount++;
++  };
++
++  try {
++    const jobStatus = await fetchJson(`${hub}/api/v1/jobs/${enc(job)}`, { headers: tenantHeaders(flags) });
++    const summary = await fetchJson(`${hub}/api/v1/jobs/${enc(job)}/summary`, { headers: tenantHeaders(flags) });
++
++    let hubStatus = jobStatus?.status ?? "unknown";
++    try {
++      const health = await fetchJson(`${hub}/health`, { headers: tenantHeaders(flags) });
++      if (health && typeof health.status === "string") hubStatus = health.status;
++    } catch {
++      /* health 查询失败不致命，保留 job 状态 */
++    }
++
++    // 1) header
++    await emit({
++      type: "header",
++      job_id: job,
++      generated_at: new Date().toISOString(),
++      job_status: jobStatus?.status ?? "unknown",
++      hub_status: hubStatus,
++    });
++
++    // 2) device_summary (from /summary aggregates)
++    const aggregates = (summary && summary.aggregates) || {};
++    for (const key of Object.keys(aggregates)) {
++      const a = aggregates[key] || {};
++      await emit({
++        type: "device_summary",
++        device_id: a.device_id ?? (typeof key === "string" ? key.split("::")[0] : ""),
++        metric: a.metric ?? (typeof key === "string" ? key.split("::")[1] : ""),
++        count: asNumber(a.count),
++        min: asNumber(a.min),
++        max: asNumber(a.max),
++        avg: asNumber(a.avg),
++      });
++    }
++
++    // 3) dlq_record（分页直到取完）
++    const dlqLimit = 200;
++    let dlqOffset = 0;
++    while (true) {
++      const page = await fetchJson(
++        `${hub}/api/v1/jobs/${enc(job)}/dlq?limit=${dlqLimit}&offset=${dlqOffset}`,
++        { headers: tenantHeaders(flags) },
++      );
++      const items: any[] = Array.isArray(page.items)
++        ? page.items
++        : Array.isArray(page.dlq)
++          ? page.dlq
++          : [];
++      const total = typeof page.total === "number" ? page.total : dlqOffset + items.length;
++      for (const item of items) {
++        await emit({
++          type: "dlq_record",
++          dlq_id: item.dlq_id,
++          stage: item.stage,
++          error_code: item.error_code,
++          source_file: item.source_file,
++          source_offset: item.source_offset,
++        });
++        dlqEmitted++;
++      }
++      dlqOffset += dlqLimit;
++      if (items.length === 0) break;
++      if (items.length < dlqLimit) break;
++      if (dlqOffset >= total) break;
++    }
++
++    // 4) anomaly —— 扫描洁净对象以发现落盘重复/损坏行，并结合 summary 守恒与 job 损坏帧
++    const scan = await scanCleanObjects({
++      os,
++      bucket,
++      job,
++      sampleLimit: null,
++      wantAggregates: false,
++    });
++    const cons = readConservation(summary, jobStatus);
++
++    if (!cons.ok) {
++      await emit({
++        type: "anomaly",
++        code: "CONSERVATION_BROKEN",
++        message: `账目不守恒: total=${cons.total} valid=${cons.valid} duplicate=${cons.duplicate} dlq=${cons.dlq}`,
++      });
++    }
++    if (scan.duplicate_count > 0) {
++      await emit({
++        type: "anomaly",
++        code: "SINK_DUPLICATES",
++        message: `洁净落盘发现 ${scan.duplicate_count} 条重复 event_id`,
++      });
++    }
++    if (scan.corrupt_lines > 0) {
++      await emit({
++        type: "anomaly",
++        code: "CORRUPT_LINES",
++        message: `洁净落盘发现 ${scan.corrupt_lines} 条损坏 NDJSON 行`,
++      });
++    }
++    if (scan.missing_objects > 0) {
++      await emit({
++        type: "anomaly",
++        code: "MISSING_OBJECTS",
++        message: `列表中存在 ${scan.missing_objects} 个缺失对象`,
++      });
++    }
++    const corruptFrames = asNumber(jobStatus?.corrupt_frames);
++    if (Number.isFinite(corruptFrames) && corruptFrames > 0) {
++      await emit({
++        type: "anomaly",
++        code: "CORRUPT_FRAMES",
++        message: `输入解析发现 ${corruptFrames} 个损坏帧`,
++      });
++    }
++    if (Number.isFinite(cons.valid) && scan.unique_event_ids !== cons.valid) {
++      await emit({
++        type: "anomaly",
++        code: "COUNT_MISMATCH",
++        message: `对象存储唯一记录数 ${scan.unique_event_ids} 与 valid_records ${cons.valid} 不一致`,
++      });
++    }
++
++    // 5) footer
++    const consistent =
++      cons.ok &&
++      scan.duplicate_count === 0 &&
++      scan.corrupt_lines === 0 &&
++      scan.missing_objects === 0 &&
++      (!Number.isFinite(cons.valid) || scan.unique_event_ids === cons.valid);
++
++    await emit({
++      type: "footer",
++      total_lines: lineCount + 1,
++      dlq_emitted: dlqEmitted,
++      consistent,
++      duration_ms: Date.now() - started,
++    });
++  } finally {
++    await sink.end();
++  }
++
++  return 0;
++}
++
++// ---------------------------------------------------------------------------
++// 入口
++// ---------------------------------------------------------------------------
++
++async function main(argv: string[]): Promise<number> {
++  if (argv.length === 0) {
++    process.stderr.write(usage() + "\n");
++    return 2;
++  }
++  const command = argv[0];
++  if (command === "--help" || command === "-h" || command === "help") {
++    process.stdout.write(usage() + "\n");
++    return 0;
++  }
++  if (command === "status") {
++    return runStatus(argv.slice(1));
++  }
++  if (command === "dlq") {
++    const sub = argv[1];
++    if (sub !== "replay") {
++      throw usageError(`未知 dlq 子命令: ${sub ?? "<空>"} (仅支持 replay)`);
++    }
++    return runDlqReplay(argv.slice(2));
++  }
++  if (command === "verify") {
++    return runVerify(argv.slice(1));
++  }
++  if (command === "diagnose") {
++    return runDiagnose(argv.slice(1));
++  }
++  throw usageError(`未知子命令: ${command}`);
++}
++
++main(process.argv.slice(2))
++  .then((code) => {
++    process.exitCode = code;
++  })
++  .catch((err: any) => {
++    const code = err instanceof CliError ? err.exitCode : 1;
++    const msg = err && err.message ? err.message : String(err);
++    process.stderr.write(`sfctl: ${msg}\n`);
++    if (code === 2) {
++      process.stderr.write(usage() + "\n");
++    }
++    process.exitCode = code;
++  });
+
+--- /dev/null
++++ b/streamforge/components.py
+@@ -0,0 +1,246 @@
++# -*- coding: utf-8 -*-
++"""模块三支撑：官方只读中间件（Broker / Cache / ObjectStore）异步 HTTP 客户端。
++
++特性：
++- 对 Broker/ObjectStore 的瞬时错误（429/503/超时/连接错误）做指数退避重试，
++  并按 Idempotency-Key 保证幂等，避免丢单与重复写入；
++- 对 Cache 采用短超时快速失败（fail-fast）以便上层快速回源降级，Cache 恢复后自动自愈；
++- 记录组件健康状态与错误计数，供 /health 与 /api/v1/metrics 使用。
++"""
++from __future__ import annotations
++
++import asyncio
++from typing import Any
++
++import aiohttp
++
++
++class ComponentError(Exception):
++    """组件返回非预期状态或不可恢复错误。"""
++
++
++class DownstreamUnavailable(ComponentError):
++    """组件网络不可达 / 超时 / 持续 5xx，重试后仍失败。"""
++
++
++class DownstreamThrottled(ComponentError):
++    """组件限流（429），携带建议的 Retry-After 秒数。"""
++
++    def __init__(self, retry_after: float = 1.0):
++        super().__init__(f"throttled retry_after={retry_after}")
++        self.retry_after = retry_after
++
++
++class _BaseClient:
++    def __init__(self, base_url: str, session: aiohttp.ClientSession):
++        self.base = base_url.rstrip("/")
++        self.session = session
++        self.status = "ok"
++        self.errors = 0
++
++    async def health(self) -> str:
++        try:
++            async with self.session.get(
++                f"{self.base}/health", timeout=aiohttp.ClientTimeout(total=1.5)
++            ) as resp:
++                if resp.status == 200:
++                    self.status = "ok"
++                    return "ok"
++                self.errors += 1
++                self.status = "down"
++                return "down"
++        except Exception:
++            self.errors += 1
++            self.status = "down"
++            return "down"
++
++    @staticmethod
++    def _parse_retry_after(headers: Any, default: float) -> float:
++        ra = headers.get("Retry-After") if headers else None
++        if ra:
++            try:
++                return max(0.05, float(ra))
++            except (TypeError, ValueError):
++                return default
++        return default
++
++
++class BrokerClient(_BaseClient):
++    async def _call(self, method: str, path: str, *, json_body: Any = None,
++                    headers: dict | None = None, retries: int = 4,
++                    timeout: float = 8.0, ok=(200, 201)) -> tuple[int, Any]:
++        url = f"{self.base}{path}"
++        last: Exception | None = None
++        for attempt in range(retries):
++            try:
++                async with self.session.request(
++                    method, url, json=json_body, headers=headers,
++                    timeout=aiohttp.ClientTimeout(total=timeout),
++                ) as resp:
++                    if resp.status in ok:
++                        self.status = "ok"
++                        try:
++                            return resp.status, await resp.json(content_type=None)
++                        except Exception:
++                            return resp.status, await resp.text()
++                    body = await resp.text()
++                    if resp.status in (429, 503):
++                        if resp.status == 429:
++                            last = DownstreamThrottled(self._parse_retry_after(resp.headers, min(2.0 ** attempt, 5.0)))
++                        else:
++                            last = DownstreamUnavailable(f"503 {body[:160]}")
++                    else:
++                        raise ComponentError(f"{resp.status} {body[:160]}")
++            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
++                last = DownstreamUnavailable(str(e))
++            await asyncio.sleep(min(0.05 * (2 ** attempt), 1.0))
++        self.errors += 1
++        self.status = "down"
++        if isinstance(last, DownstreamThrottled):
++            raise last
++        raise DownstreamUnavailable(str(last))
++
++    async def stats(self) -> dict:
++        _, body = await self._call("GET", "/stats", retries=2, timeout=2.0)
++        return body if isinstance(body, dict) else {}
++
++    async def publish(self, topic: str, payload: Any, idempotency_key: str | None = None,
++                      retries: int = 5) -> dict:
++        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
++        _, body = await self._call("POST", f"/topics/{topic}/publish",
++                                   json_body={"payload": payload}, headers=headers,
++                                   retries=retries, ok=(200, 201))
++        return body if isinstance(body, dict) else {}
++
++    async def list_messages(self, topic: str, limit: int = 100, offset: int = 0,
++                            error_code: str | None = None, stage: str | None = None) -> dict:
++        q = [f"limit={int(limit)}", f"offset={int(offset)}"]
++        if error_code:
++            q.append(f"error_code={error_code}")
++        if stage:
++            q.append(f"stage={stage}")
++        _, body = await self._call("GET", f"/topics/{topic}/messages?" + "&".join(q),
++                                   retries=3, timeout=4.0)
++        return body if isinstance(body, dict) else {}
++
++
++class CacheClient(_BaseClient):
++    """短超时快速失败；任何失败都向上抛出以触发快速回源降级。"""
++
++    def __init__(self, base_url: str, session: aiohttp.ClientSession, timeout: float = 0.6):
++        super().__init__(base_url, session)
++        self._timeout = timeout
++
++    async def get(self, key: str) -> Any:
++        try:
++            async with self.session.get(
++                f"{self.base}/kv/{key}", timeout=aiohttp.ClientTimeout(total=self._timeout)
++            ) as resp:
++                if resp.status == 200:
++                    self.status = "ok"
++                    body = await resp.json(content_type=None)
++                    return body.get("value")
++                if resp.status == 404:
++                    self.status = "ok"
++                    return None
++                raise ComponentError(f"cache get {resp.status}")
++        except Exception as e:
++            self.errors += 1
++            self.status = "down"
++            raise DownstreamUnavailable(f"cache get: {e}")
++
++    async def put(self, key: str, value: Any, ttl_sec: int = 5) -> None:
++        try:
++            async with self.session.put(
++                f"{self.base}/kv/{key}", json={"value": value, "ttl_sec": ttl_sec},
++                timeout=aiohttp.ClientTimeout(total=self._timeout),
++            ) as resp:
++                if resp.status not in (200, 201):
++                    raise ComponentError(f"cache put {resp.status}")
++                self.status = "ok"
++        except Exception as e:
++            self.errors += 1
++            self.status = "down"
++            raise DownstreamUnavailable(f"cache put: {e}")
++
++    async def delete(self, key: str) -> None:
++        try:
++            async with self.session.delete(
++                f"{self.base}/kv/{key}", timeout=aiohttp.ClientTimeout(total=self._timeout)
++            ) as resp:
++                if resp.status not in (200, 204, 404):
++                    raise ComponentError(f"cache delete {resp.status}")
++                self.status = "ok"
++        except Exception as e:
++            self.errors += 1
++            self.status = "down"
++            raise DownstreamUnavailable(f"cache delete: {e}")
++
++
++class ObjectStoreClient(_BaseClient):
++    async def _call(self, method: str, path: str, *, data: bytes | None = None,
++                    headers: dict | None = None, retries: int = 5,
++                    timeout: float = 20.0, ok=(200, 201)) -> tuple[int, Any]:
++        url = f"{self.base}{path}"
++        last: Exception | None = None
++        for attempt in range(retries):
++            try:
++                async with self.session.request(
++                    method, url, data=data, headers=headers,
++                    timeout=aiohttp.ClientTimeout(total=timeout),
++                ) as resp:
++                    if resp.status in ok:
++                        self.status = "ok"
++                        try:
++                            return resp.status, await resp.json(content_type=None)
++                        except Exception:
++                            return resp.status, await resp.read()
++                    body = await resp.text()
++                    if resp.status in (429, 503):
++                        last = DownstreamUnavailable(f"{resp.status} {body[:120]}")
++                    else:
++                        raise ComponentError(f"{resp.status} {body[:160]}")
++            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
++                last = DownstreamUnavailable(str(e))
++            await asyncio.sleep(min(0.05 * (2 ** attempt), 1.0))
++        self.errors += 1
++        self.status = "down"
++        raise DownstreamUnavailable(str(last))
++
++    async def put(self, bucket: str, key: str, data: bytes,
++                  idempotency_key: str | None = None, retries: int = 5) -> dict:
++        headers = {"Content-Type": "application/x-ndjson"}
++        if idempotency_key:
++            headers["Idempotency-Key"] = idempotency_key
++        _, body = await self._call("PUT", f"/buckets/{bucket}/objects/{key}",
++                                   data=data, headers=headers, retries=retries)
++        return body if isinstance(body, dict) else {}
++
++    async def get_bytes(self, bucket: str, key: str, retries: int = 3) -> bytes | None:
++        try:
++            _, body = await self._call("GET", f"/buckets/{bucket}/objects/{key}",
++                                       retries=retries, ok=(200,))
++            if isinstance(body, bytes):
++                return body
++            if isinstance(body, str):
++                return body.encode("utf-8")
++            return b"" if body is None else body
++        except ComponentError:
++            return None
++
++    async def head(self, bucket: str, key: str) -> bool:
++        try:
++            await self._call("HEAD", f"/buckets/{bucket}/objects/{key}", retries=2, ok=(200,))
++            return True
++        except ComponentError:
++            return False
++
++    async def list_objects(self, bucket: str, prefix: str = "", limit: int = 200,
++                           offset: int = 0) -> dict:
++        _, body = await self._call(
++            "GET", f"/buckets/{bucket}/objects?prefix={prefix}&limit={limit}&offset={offset}",
++            retries=3, timeout=8.0)
++        return body if isinstance(body, dict) else {"total": 0, "objects": []}
++
++    async def delete(self, bucket: str, key: str) -> None:
++        await self._call("DELETE", f"/buckets/{bucket}/objects/{key}", retries=3)
+
+--- a/streamforge/parser.py
++++ b/streamforge/parser.py
+@@ -1,9 +1,451 @@
+ # -*- coding: utf-8 -*-
+-"""模块一：协议解析与大文件流式摄取（初始骨架，请按 CONTRACT.md 从零实现）。"""
++"""模块一：协议解析与大文件流式摄取。
++
++流式实现三种公共接口：
++
++* ``iter_binary_frames``  — 解析自定义二进制帧格式 (``.sfb`` / ``.sfb.*``)。
++* ``iter_text_records``   — 解析混合编码文本日志 (``.log`` / ``.txt`` / ``.ndjson``)。
++* ``iter_source_records`` — 统一多源摄取，目录递归且顺序确定。
++
++设计要点：
++- 全程流式读取，内存有界（只保留一个 chunk 级别的滑动缓冲）。
++- 任何损坏帧只记 ``corrupt_frames`` 并向后重同步，绝不抛出未捕获异常。
++- 严格的统计口径与 ``parse_error`` 语义见下方实现。
++"""
+ from __future__ import annotations
+ 
++import json
++import os
++import re
++import struct
++import zlib
+ from pathlib import Path
+ from typing import BinaryIO, Iterator
++
++# ---------------------------------------------------------------------------
++# 常量
++# ---------------------------------------------------------------------------
++
++# 18 字节大端帧头
++_HEADER = struct.Struct(">4sBBHHII")
++_HEADER_SIZE = _HEADER.size  # 18
++_CRC_SIZE = 4
++
++_MAGIC_PRIMARY = b"SFB1"
++_MAGIC_ALT = b"SFB2"  # 向前兼容
++_MAGICS = (_MAGIC_PRIMARY, _MAGIC_ALT)
++
++MAX_PAYLOAD_LEN = 65536
++MAX_DECOMPRESSED = 2_097_152
++RAW_PAYLOAD_LIMIT = 1024
++
++_FLAG_GZIP = 0x0001
++
++MSG_TYPE_JSON = 1
++MSG_TYPE_KV = 2
++MSG_TYPE_CONTROL = 3
++_VALID_MSG_TYPES = (MSG_TYPE_JSON, MSG_TYPE_KV, MSG_TYPE_CONTROL)
++_VALID_VERSIONS = (1, 2)
++
++# Stage 2: SFB2 tenant id 字符集
++_TENANT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
++MAX_TENANT_LEN = 64
++DEFAULT_TENANT = "default"
++
++_BINARY_STATS_KEYS = ("total_frames", "control_frames", "corrupt_frames", "data_frames")
++_TEXT_STATS_KEYS = (
++    "total_lines",
++    "encoding_fallbacks",
++    "blank_or_comment_lines",
++    "parse_errors",
++)
++_ALL_STATS_KEYS = _BINARY_STATS_KEYS + _TEXT_STATS_KEYS
++
++
++class _PayloadError(Exception):
++    """内部：gzip 解压失败（数据本身不是合法 gzip 或流被截断）。"""
++
++
++class _PayloadTooLarge(Exception):
++    """内部：解压后超过 2,097,152 字节上限（协议违规，按损坏帧处理）。"""
++
++
++# ---------------------------------------------------------------------------
++# 通用小工具
++# ---------------------------------------------------------------------------
++
++def _bump(stats: dict | None, key: str, amount: int = 1) -> None:
++    """原地累加统计值；``stats`` 为 None 时静默忽略。"""
++    if stats is not None:
++        stats[key] = stats.get(key, 0) + amount
++
++
++def _find_magic(buf: bytearray, start: int = 0) -> int:
++    """在 ``buf`` 中定位最早的合法 magic，返回下标或 -1。"""
++    i1 = buf.find(_MAGIC_PRIMARY, start)
++    i2 = buf.find(_MAGIC_ALT, start)
++    if i1 < 0:
++        return i2
++    if i2 < 0:
++        return i1
++    return i1 if i1 <= i2 else i2
++
++
++def _best_effort_text(payload: bytes) -> str:
++    """尽力把任意字节解码为文本（用于解压失败时的 raw_payload）。"""
++    try:
++        return payload.decode("utf-8")
++    except UnicodeDecodeError:
++        return payload.decode("utf-8", errors="replace")
++
++
++# ---------------------------------------------------------------------------
++# gzip 安全解压
++# ---------------------------------------------------------------------------
++
++def _safe_decompress(payload: bytes) -> bytes:
++    """有界地解压 gzip 载荷。
++
++    * 解压输出超过 ``MAX_DECOMPRESSED``（或达到输出上限仍有未消费尾部）时抛出
++      :class:`_PayloadTooLarge` —— 契约将其定义为协议违规（损坏帧）。
++    * 数据不是合法 gzip、或 gzip 流被截断时抛出 :class:`_PayloadError` ——
++      对应 ``ERR_BAD_PAYLOAD``（结构合法但载荷解压失败）。
++
++    全程绝不因恶意数据耗尽内存。
++    """
++    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
++    try:
++        data = decompressor.decompress(payload, MAX_DECOMPRESSED + 1)
++    except zlib.error as exc:
++        raise _PayloadError(str(exc)) from exc
++
++    if len(data) > MAX_DECOMPRESSED or decompressor.unconsumed_tail:
++        # 达到/超过输出上限
++        raise _PayloadTooLarge()
++
++    try:
++        data += decompressor.flush()
++    except zlib.error as exc:
++        raise _PayloadError(str(exc)) from exc
++
++    if len(data) > MAX_DECOMPRESSED:
++        raise _PayloadTooLarge()
++    if not decompressor.eof:
++        # gzip 流不完整
++        raise _PayloadError("incomplete gzip stream")
++
++    return data
++
++
++# ---------------------------------------------------------------------------
++# KV 解析器（二进制 msg_type==2 与文本 KV 行共用）
++# ---------------------------------------------------------------------------
++
++_KEY_VALUE_UNESCAPE = {
++    "n": "\n",
++    "t": "\t",
++    "r": "\r",
++    "0": "\0",
++    "\\": "\\",
++    '"': '"',
++    "'": "'",
++}
++
++
++def _parse_kv(text: str) -> dict | None:
++    """解析空格分隔的 ``key=value`` 文本。
++
++    value 支持裸值或双引号包裹（可含空格，支持反斜杠转义）。语法错误返回 None。
++    """
++    s = text.strip()
++    if not s:
++        return None
++
++    result: dict[str, str] = {}
++    i = 0
++    n = len(s)
++
++    while i < n:
++        # 跳过前导空白
++        while i < n and s[i].isspace():
++            i += 1
++        if i >= n:
++            break
++
++        # 读取 key（遇到空白或 '=' 终止）
++        key_start = i
++        while i < n and not s[i].isspace() and s[i] != "=":
++            i += 1
++        if i == key_start:
++            return None  # 空 key
++        key = s[key_start:i]
++
++        if i >= n or s[i] != "=":
++            return None  # 缺少 '='
++        i += 1  # 跳过 '='
++
++        # 读取 value
++        if i < n and s[i] == '"':
++            i += 1
++            chars: list[str] = []
++            closed = False
++            while i < n:
++                ch = s[i]
++                if ch == "\\":
++                    if i + 1 >= n:
++                        return None  # 转义在行尾截断
++                    chars.append(_KEY_VALUE_UNESCAPE.get(s[i + 1], s[i + 1]))
++                    i += 2
++                elif ch == '"':
++                    i += 1
++                    closed = True
++                    break
++                else:
++                    chars.append(ch)
++                    i += 1
++            if not closed:
++                return None  # 未闭合引号
++            value = "".join(chars)
++            if i < n and not s[i].isspace():
++                return None  # 闭合引号后必须紧跟空白或结束
++        else:
++            value_start = i
++            while i < n and not s[i].isspace():
++                i += 1
++            value = s[value_start:i]
++            if value == "":
++                return None  # "key=" 后无非空白内容
++
++        result[key] = value
++
++    return result if result else None
++
++
++# ---------------------------------------------------------------------------
++# 二进制帧解析
++# ---------------------------------------------------------------------------
++
++def _decode_data_frame(
++    msg_type: int,
++    flags: int,
++    payload: bytes,
++    seq: int,
++    offset: int,
++) -> dict:
++    """把已通过结构校验的数据帧解码为记录字典。"""
++    compressed = bool(flags & _FLAG_GZIP)
++
++    if compressed:
++        try:
++            decompressed = _safe_decompress(payload)
++        except _PayloadError:
++            return {
++                "raw_record": None,
++                "raw_payload": _best_effort_text(payload)[:RAW_PAYLOAD_LIMIT],
++                "source_offset": offset,
++                "seq": seq,
++                "msg_type": msg_type,
++                "parse_error": "ERR_BAD_PAYLOAD",
++            }
++        text = decompressed.decode("utf-8", errors="replace")
++    else:
++        text = _best_effort_text(payload)
++
++    raw_payload = text[:RAW_PAYLOAD_LIMIT]
++
++    parse_error: str | None = None
++    raw_record: dict | None = None
++
++    if msg_type == MSG_TYPE_JSON:
++        try:
++            obj = json.loads(text)
++        except (ValueError, TypeError):
++            parse_error = "ERR_INVALID_JSON"
++        else:
++            if isinstance(obj, dict):
++                raw_record = obj
++            else:
++                parse_error = "ERR_INVALID_JSON"
++    else:  # MSG_TYPE_KV
++        kv = _parse_kv(text)
++        if kv is None:
++            parse_error = "ERR_INVALID_KV"
++        else:
++            raw_record = kv
++
++    return {
++        "raw_record": raw_record,
++        "raw_payload": raw_payload,
++        "source_offset": offset,
++        "seq": seq,
++        "msg_type": msg_type,
++        "parse_error": parse_error,
++    }
++
++
++def _iter_binary_frames_impl(
++    stream: BinaryIO,
++    chunk_size: int,
++    stats: dict | None,
++) -> Iterator[dict]:
++    buf = bytearray()
++    base = 0  # buf[0] 对应的绝对字节偏移
++    eof = False
++
++    while True:
++        if not eof:
++            chunk = stream.read(chunk_size)
++            if chunk:
++                buf.extend(chunk)
++            else:
++                eof = True
++
++        # 尽可能多地从缓冲区解析帧
++        while True:
++            pos = _find_magic(buf)
++            if pos < 0:
++                # 没有完整 magic
++                if eof:
++                    # 流尾残留若是某个魔数的短前缀（1..3 字节）-> 视为截断帧，计 corrupt；
++                    # 其余纯噪声静默丢弃（与 Stage 1 前导噪声口径一致）。
++                    if 0 < len(buf) < 4 and any(m.startswith(bytes(buf)) for m in _MAGICS):
++                        _bump(stats, "corrupt_frames")
++                    base += len(buf)
++                    buf.clear()
++                    break
++                # 保留末尾至多 3 字节（可能是被截断的 magic 前缀）
++                if len(buf) > 3:
++                    drop = len(buf) - 3
++                    del buf[:drop]
++                    base += drop
++                break
++
++            if pos > 0:
++                # 丢弃 magic 之前的噪声（不计 corrupt）
++                del buf[:pos]
++                base += pos
++
++            if len(buf) < _HEADER_SIZE:
++                if eof:
++                    # magic 处只剩不完整帧头 -> 计一个 corrupt 后结束
++                    _bump(stats, "corrupt_frames")
++                    base += len(buf)
++                    buf.clear()
++                    break
++                break  # 等待更多数据
++
++            magic, version, msg_type, flags, ext, seq, payload_len = _HEADER.unpack_from(
++                buf, 0
++            )
++
++            # --- 基本头部校验（跨版本） ---
++            if (
++                magic not in _MAGICS
++                or msg_type not in _VALID_MSG_TYPES
++                or payload_len > MAX_PAYLOAD_LEN
++            ):
++                _bump(stats, "corrupt_frames")
++                del buf[:1]
++                base += 1
++                continue
++
++            # --- 版本与扩展头（SFB2 借用原 reserved 字段承载 tenant_len） ---
++            if magic == _MAGIC_PRIMARY:  # SFB1
++                if version != 1:
++                    _bump(stats, "corrupt_frames")
++                    del buf[:1]
++                    base += 1
++                    continue
++                protocol_version = 1
++                tenant_len = 0
++                tenant_id = DEFAULT_TENANT
++            else:  # SFB2
++                if version != 2:
++                    _bump(stats, "corrupt_frames")
++                    del buf[:1]
++                    base += 1
++                    continue
++                protocol_version = 2
++                tenant_len = ext
++                if tenant_len < 1 or tenant_len > MAX_TENANT_LEN:
++                    _bump(stats, "corrupt_frames")
++                    del buf[:1]
++                    base += 1
++                    continue
++
++            prefix_len = _HEADER_SIZE + tenant_len
++            if len(buf) < prefix_len:
++                if eof:
++                    _bump(stats, "corrupt_frames")
++                    base += len(buf)
++                    buf.clear()
++                    break
++                break
++
++            if protocol_version == 2:
++                try:
++                    tenant_id = bytes(buf[_HEADER_SIZE:prefix_len]).decode("utf-8")
++                except UnicodeDecodeError:
++                    _bump(stats, "corrupt_frames")
++                    del buf[:1]
++                    base += 1
++                    continue
++                if not _TENANT_RE.fullmatch(tenant_id):
++                    _bump(stats, "corrupt_frames")
++                    del buf[:1]
++                    base += 1
++                    continue
++
++            frame_len = prefix_len + payload_len + _CRC_SIZE
++            if len(buf) < frame_len:
++                if eof:
++                    # 流末尾的截断半帧 -> 计一个 corrupt
++                    _bump(stats, "corrupt_frames")
++                    base += len(buf)
++                    buf.clear()
++                    break
++                break  # 等待更多数据
++
++            stored_crc = struct.unpack_from(">I", buf, prefix_len + payload_len)[0]
++            calc_crc = zlib.crc32(bytes(buf[0:prefix_len + payload_len])) & 0xFFFFFFFF
++            if calc_crc != stored_crc:
++                # CRC 不匹配：计 corrupt，越过 magic 首字节重同步
++                _bump(stats, "corrupt_frames")
++                del buf[:1]
++                base += 1
++                continue
++
++            # 结构合法的帧
++            offset = base
++
++            if msg_type == MSG_TYPE_CONTROL:
++                _bump(stats, "total_frames")
++                _bump(stats, "control_frames")
++                del buf[:frame_len]
++                base += frame_len
++                continue
++
++            # 数据帧：先解码，解压超上限属于协议违规（损坏帧），不计入 total/data
++            payload = bytes(buf[prefix_len:prefix_len + payload_len])
++            try:
++                record = _decode_data_frame(msg_type, flags, payload, seq, offset)
++            except _PayloadTooLarge:
++                _bump(stats, "corrupt_frames")
++                del buf[:1]
++                base += 1
++                continue
++
++            _bump(stats, "total_frames")
++            _bump(stats, "data_frames")
++            record["protocol_version"] = protocol_version
++            record["tenant_id"] = tenant_id
++            record["flags"] = flags
++            del buf[:frame_len]
++            base += frame_len
++            yield record
++
++        if eof:
++            break
+ 
+ 
+ def iter_binary_frames(
+@@ -11,18 +453,199 @@
+     chunk_size: int = 65536,
+     stats: dict | None = None,
+ ) -> Iterator[dict]:
+-    raise NotImplementedError("请按 CONTRACT.md 第 1.1 & 1.3 节实现流式二进制帧解析")
++    """流式解析二进制帧源，仅产出业务帧 (msg_type 1/2)。"""
++    if chunk_size is None or chunk_size <= 0:
++        chunk_size = 65536
++
++    if stats is not None:
++        for key in _BINARY_STATS_KEYS:
++            stats.setdefault(key, 0)
++
++    owned = False
++    if isinstance(source, (str, Path)):
++        stream = open(os.fspath(source), "rb")
++        owned = True
++    else:
++        stream = source
++
++    try:
++        yield from _iter_binary_frames_impl(stream, chunk_size, stats)
++    finally:
++        if owned:
++            stream.close()
++
++
++# ---------------------------------------------------------------------------
++# 文本日志解析
++# ---------------------------------------------------------------------------
++
++def _iter_raw_lines(stream: BinaryIO, chunk_size: int = 65536) -> Iterator[bytes]:
++    """按 ``\\n`` 切分物理行（流式），保留行内 ``\\r`` 交由调用方处理。"""
++    buf = bytearray()
++    while True:
++        chunk = stream.read(chunk_size)
++        if not chunk:
++            break
++        buf.extend(chunk)
++        while True:
++            idx = buf.find(b"\n")
++            if idx < 0:
++                break
++            line = bytes(buf[:idx])
++            del buf[: idx + 1]
++            yield line
++    if buf:
++        yield bytes(buf)
++
++
++def _decode_line(raw: bytes) -> tuple[str, int]:
++    """按契约顺序解码单行，返回 (文本, encoding_fallback 次数)。"""
++    try:
++        return raw.decode("utf-8"), 0
++    except UnicodeDecodeError:
++        pass
++    try:
++        return raw.decode("gb18030"), 1
++    except UnicodeDecodeError:
++        return raw.decode("utf-8", errors="replace"), 2
++
++
++def _iter_text_records_impl(stream: BinaryIO, stats: dict | None) -> Iterator[dict]:
++    line_no = 0
++    for raw_line in _iter_raw_lines(stream):
++        line_no += 1
++        _bump(stats, "total_lines")
++
++        if raw_line.endswith(b"\r"):
++            raw_line = raw_line[:-1]
++
++        text, fallbacks = _decode_line(raw_line)
++        if fallbacks:
++            _bump(stats, "encoding_fallbacks", fallbacks)
++
++        stripped = text.strip()
++        if stripped == "" or stripped.startswith("#"):
++            _bump(stats, "blank_or_comment_lines")
++            continue
++
++        raw_payload = text[:RAW_PAYLOAD_LIMIT]
++        parse_error: str | None = None
++        raw_record: dict | None = None
++
++        if stripped.startswith("{"):
++            try:
++                obj = json.loads(stripped)
++            except (ValueError, TypeError):
++                parse_error = "ERR_INVALID_JSON"
++            else:
++                if isinstance(obj, dict):
++                    raw_record = obj
++                else:
++                    parse_error = "ERR_INVALID_JSON"
++        else:
++            kv = _parse_kv(stripped)
++            if kv is None:
++                parse_error = "ERR_INVALID_KV"
++            else:
++                raw_record = kv
++
++        if parse_error is not None:
++            _bump(stats, "parse_errors")
++
++        yield {
++            "raw_record": raw_record,
++            "raw_payload": raw_payload,
++            "source_offset": line_no,
++            "parse_error": parse_error,
++        }
+ 
+ 
+ def iter_text_records(
+     source: str | Path | BinaryIO,
+     stats: dict | None = None,
+ ) -> Iterator[dict]:
+-    raise NotImplementedError("请按 CONTRACT.md 第 1.2 & 1.3 节实现混合编码文本日志流式解析")
++    """流式解析混合编码文本日志。"""
++    if stats is not None:
++        for key in _TEXT_STATS_KEYS:
++            stats.setdefault(key, 0)
++
++    owned = False
++    if isinstance(source, (str, Path)):
++        stream = open(os.fspath(source), "rb")
++        owned = True
++    else:
++        stream = source
++
++    try:
++        yield from _iter_text_records_impl(stream, stats)
++    finally:
++        if owned:
++            stream.close()
++
++
++# ---------------------------------------------------------------------------
++# 多源统一摄取
++# ---------------------------------------------------------------------------
++
++def _classify(name: str) -> str | None:
++    """根据文件名判定解析器类型。"""
++    lower = name.lower()
++    if ".sfb" in lower:
++        return "binary"
++    if lower.endswith(".log") or lower.endswith(".txt") or lower.endswith(".ndjson"):
++        return "text"
++    return None
++
++
++def _records_for_file(path: Path, kind: str, source_file: str, stats: dict | None) -> Iterator[dict]:
++    if kind == "binary":
++        for record in iter_binary_frames(path, stats=stats):
++            record["source_file"] = source_file
++            yield record
++    else:
++        for record in iter_text_records(path, stats=stats):
++            record["source_file"] = source_file
++            yield record
+ 
+ 
+ def iter_source_records(
+     sources: list[str | Path],
+     stats: dict | None = None,
+ ) -> Iterator[dict]:
+-    raise NotImplementedError("请按 CONTRACT.md 第 1.3 节实现多源统一流式摄取")
++    """确定性地展开多源并统一产出记录，附带 ``source_file``。"""
++    if stats is not None:
++        for key in _ALL_STATS_KEYS:
++            stats.setdefault(key, 0)
++
++    for source in sources:
++        path = Path(source)
++        if path.is_dir():
++            try:
++                files = sorted(
++                    (item for item in path.rglob("*") if item.is_file()),
++                    key=lambda item: str(item),
++                )
++            except OSError:
++                continue
++            for item in files:
++                kind = _classify(item.name)
++                if kind is None:
++                    continue
++                try:
++                    relative = item.relative_to(path).as_posix()
++                except ValueError:  # pragma: no cover
++                    relative = item.name
++                yield from _records_for_file(item, kind, relative, stats)
++        elif path.is_file():
++            kind = _classify(path.name)
++            if kind is None:
++                continue
++            yield from _records_for_file(path, kind, path.name, stats)
++        # 不存在的源静默跳过
++
++
++__all__ = [
++    "iter_binary_frames",
++    "iter_text_records",
++    "iter_source_records",
++]
+
+--- a/streamforge/pipeline.py
++++ b/streamforge/pipeline.py
+@@ -1,10 +1,614 @@
+ # -*- coding: utf-8 -*-
+-"""模块二：大规模数据清洗、幂等去重与异步任务流水线（初始骨架，请按 CONTRACT.md 实现）。"""
++"""模块二：数据清洗标准化、幂等去重、聚合、死信与异步作业流水线引擎。
++
++设计要点：
++- clean_record：严格按 CONTRACT 第 2 节完成字段别名归一、UTC 时间标准化、
++  数值/单位换算、级别映射与范围校验，返回 (normalized, error_code, error_message)。
++- Engine：逐文件流式消费，按批（有界内存）提交。去重键、聚合、死信、计数器与
++  断点检查点在同一短事务内提交，配合对象存储幂等写与确定性 part 编号，实现
++  进程强杀后的零丢失/零重复增量续跑（确定性重放）。
++"""
+ from __future__ import annotations
+ 
+-from typing import Any
++import hashlib
++import json
++import math
++import os
++import re
++from datetime import datetime, timezone
++from pathlib import Path
++from typing import Any, Iterator
++
++from . import parser as sf_parser
++from .components import DownstreamThrottled, DownstreamUnavailable
++from .store import StateStore, now_iso
++
++FLUSH_EVERY = 4000
++
++_TENANT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
++
++
++def _valid_tenant(v: Any) -> str | None:
++    if isinstance(v, str) and _TENANT_RE.fullmatch(v):
++        return v
++    return None
++
++
++# ---------------------------------------------------------------------------
++# 清洗与标准化
++# ---------------------------------------------------------------------------
++_EPOCH_RE = re.compile(r"^[+-]?\d+(\.\d+)?$")
++
++
++def _pick(d: dict, keys: tuple[str, ...]) -> tuple[Any, bool]:
++    for k in keys:
++        if k in d and d[k] is not None:
++            return d[k], True
++    return None, False
++
++
++def _fmt_dt(dt: datetime) -> str:
++    if not (2000 <= dt.year <= 2100):
++        raise ValueError("year out of range")
++    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
++
++
++def _ts_from_epoch(x: float) -> str:
++    if x > 1e11:  # milliseconds
++        x = x / 1000.0
++    try:
++        return _fmt_dt(datetime.fromtimestamp(x, tz=timezone.utc))
++    except (OverflowError, OSError, ValueError):
++        raise ValueError("bad epoch")
++
++
++def _parse_ts(v: Any) -> str:
++    if isinstance(v, bool):
++        raise ValueError("bool ts")
++    if isinstance(v, (int, float)):
++        if math.isnan(v) or math.isinf(v):
++            raise ValueError("nan ts")
++        return _ts_from_epoch(float(v))
++    if not isinstance(v, str):
++        raise ValueError("bad ts type")
++    s = v.strip()
++    if not s:
++        raise ValueError("empty ts")
++    if _EPOCH_RE.fullmatch(s):
++        return _ts_from_epoch(float(s))
++    for fmt in ("%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
++        try:
++            return _fmt_dt(datetime.strptime(s, fmt).replace(tzinfo=timezone.utc))
++        except ValueError:
++            pass
++    iso = s
++    if iso.endswith("Z") or iso.endswith("z"):
++        iso = iso[:-1] + "+00:00"
++    try:
++        dt = datetime.fromisoformat(iso)
++    except ValueError:
++        raise ValueError("bad iso ts")
++    if dt.tzinfo is None:
++        dt = dt.replace(tzinfo=timezone.utc)
++    return _fmt_dt(dt.astimezone(timezone.utc))
++
++
++def _parse_number(v: Any) -> float:
++    if isinstance(v, bool):
++        raise ValueError("bool value")
++    if isinstance(v, (int, float)):
++        f = float(v)
++    elif isinstance(v, str):
++        s = v.strip().replace(",", "")
++        if not s:
++            raise ValueError("empty value")
++        f = float(s)
++    else:
++        raise ValueError("bad value type")
++    if math.isnan(f) or math.isinf(f):
++        raise ValueError("nan/inf value")
++    if abs(f) > 1e9:
++        raise ValueError("value out of range")
++    return f
++
++
++_LEVEL_MAP = {
++    "debug": "DEBUG", "dbg": "DEBUG",
++    "info": "INFO",
++    "warn": "WARN", "warning": "WARN",
++    "error": "ERROR", "err": "ERROR",
++    "critical": "CRITICAL", "fatal": "CRITICAL",
++}
+ 
+ 
+ def clean_record(raw_record: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None, str | None]:
+-    """返回 (normalized_record, error_code, error_message)。"""
+-    raise NotImplementedError("请按 CONTRACT.md 第 2 节实现数据清洗、单位换算与异常检测")
++    if not isinstance(raw_record, dict):
++        return None, "ERR_MISSING_EVENT_ID", "record is not an object"
++
++    # event_id
++    ev, ok = _pick(raw_record, ("event_id", "id"))
++    if not ok:
++        return None, "ERR_MISSING_EVENT_ID", "event_id is required"
++    event_id = str(ev).strip()
++    if not event_id:
++        return None, "ERR_MISSING_EVENT_ID", "event_id is empty"
++
++    # device_id
++    dv, ok = _pick(raw_record, ("device_id", "device", "dev_id"))
++    if not ok:
++        return None, "ERR_MISSING_DEVICE", "device_id is required"
++    device_id = str(dv).strip().upper()
++    if not device_id:
++        return None, "ERR_MISSING_DEVICE", "device_id is empty"
++
++    # ts
++    tv, ok = _pick(raw_record, ("ts", "timestamp", "time"))
++    if not ok:
++        return None, "ERR_INVALID_TS", "ts is required"
++    try:
++        ts = _parse_ts(tv)
++    except (ValueError, TypeError, OverflowError):
++        return None, "ERR_INVALID_TS", f"invalid timestamp: {tv!r}"
++
++    # metric
++    mv, ok = _pick(raw_record, ("metric", "name"))
++    if not ok:
++        return None, "ERR_MISSING_METRIC", "metric is required"
++    metric = str(mv).strip().lower()
++    if not metric:
++        return None, "ERR_MISSING_METRIC", "metric is empty"
++
++    # unit (optional)
++    uv, uok = _pick(raw_record, ("unit",))
++    if uok and uv is not None:
++        unit = str(uv).strip()
++    else:
++        unit = ""
++    ul = unit.lower()
++
++    # value
++    vv, ok = _pick(raw_record, ("value", "val"))
++    if not ok:
++        return None, "ERR_INVALID_VALUE", "value is required"
++    try:
++        value = _parse_number(vv)
++    except (ValueError, TypeError):
++        return None, "ERR_INVALID_VALUE", f"invalid value: {vv!r}"
++
++    # unit conversion
++    if metric == "temp":
++        if ul in ("f", "fahrenheit"):
++            value = (value - 32.0) * 5.0 / 9.0
++            unit = "C"
++        elif ul in ("c", "celsius"):
++            unit = "C"
++        if not (-100.0 <= value <= 300.0):
++            return None, "ERR_INVALID_VALUE", f"temp out of range: {value}"
++    elif metric == "latency_ms":
++        if ul in ("s", "sec"):
++            value = value * 1000.0
++            unit = "ms"
++        elif ul == "ms":
++            unit = "ms"
++    elif metric == "voltage":
++        if ul == "mv":
++            value = value / 1000.0
++            unit = "V"
++        elif ul == "v":
++            unit = "V"
++    value = round(value, 4)
++
++    # level (optional, default INFO)
++    lv, lok = _pick(raw_record, ("level", "severity", "lvl"))
++    if not lok or (isinstance(lv, str) and lv.strip() == ""):
++        level = "INFO"
++    else:
++        lk = str(lv).strip().lower()
++        if lk in _LEVEL_MAP:
++            level = _LEVEL_MAP[lk]
++        elif lk == "":
++            level = "INFO"
++        else:
++            return None, "ERR_INVALID_LEVEL", f"invalid level: {lv!r}"
++
++    # region (optional, default UNKNOWN)
++    rv, rok = _pick(raw_record, ("region", "zone"))
++    if not rok or rv is None:
++        region = "UNKNOWN"
++    else:
++        region = str(rv).strip()
++        if region == "":
++            region = "UNKNOWN"
++
++    return {
++        "event_id": event_id,
++        "device_id": device_id,
++        "ts": ts,
++        "metric": metric,
++        "value": value,
++        "unit": unit,
++        "level": level,
++        "region": region,
++    }, None, None
++
++
++# ---------------------------------------------------------------------------
++# 源展开（与 parser 的确定性展开口径保持一致）
++# ---------------------------------------------------------------------------
++def _kind(name: str) -> str | None:
++    n = name.lower()
++    if ".sfb" in n:
++        return "binary"
++    if n.endswith((".log", ".txt", ".ndjson")):
++        return "text"
++    return None
++
++
++def expand_sources(sources: list[str]) -> list[tuple[Path, str, str]]:
++    out: list[tuple[Path, str, str]] = []
++    for src in sources:
++        p = Path(src)
++        if p.is_dir():
++            files = sorted((x for x in p.rglob("*") if x.is_file()),
++                           key=lambda x: str(x).replace("\\", "/"))
++            for fp in files:
++                rel = str(fp.relative_to(p)).replace(os.sep, "/")
++                k = _kind(fp.name)
++                if k:
++                    out.append((fp, rel, k))
++        elif p.is_file():
++            k = _kind(p.name)
++            if k:
++                out.append((p, p.name, k))
++    return out
++
++
++def make_dlq(job_id: str, tenant: str, stage: str, error_code: str, error_message: str,
++             source_file: str, source_offset: Any, raw_payload: str | None,
++             raw_record: dict | None) -> dict:
++    did = hashlib.sha256(
++        f"{job_id}|{stage}|{source_file}|{source_offset}|{error_code}".encode("utf-8")
++    ).hexdigest()[:32]
++    return {
++        "dlq_id": did,
++        "job_id": job_id,
++        "tenant": tenant,
++        "stage": stage,
++        "error_code": error_code,
++        "error_message": error_message,
++        "source_file": source_file,
++        "source_offset": source_offset,
++        "raw_payload": (raw_payload or "")[:1024],
++        "raw_record": raw_record,
++        "created_at": now_iso(),
++        "replayed": False,
++        "replay_attempts": 0,
++    }
++
++
++def _ndjson(records: list[dict]) -> bytes:
++    if not records:
++        return b""
++    return ("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n").encode("utf-8")
++
++
++class Engine:
++    def __init__(self, store: StateStore, broker, cache, objectstore, bucket: str,
++                 default_max_concurrency: int = 4, on_pressure=None):
++        self.store = store
++        self.broker = broker
++        self.cache = cache
++        self.objectstore = objectstore
++        self.bucket = bucket
++        self.default_max_concurrency = default_max_concurrency
++        self.on_pressure = on_pressure
++        self._locks: dict[str, Any] = {}
++
++    def job_lock(self, job_id: str):
++        import asyncio
++        lock = self._locks.get(job_id)
++        if lock is None:
++            lock = asyncio.Lock()
++            self._locks[job_id] = lock
++        return lock
++
++    # ---- run ---------------------------------------------------------------
++    async def run_job(self, job_id: str) -> None:
++        async with self.job_lock(job_id):
++            job = self.store.get_job(job_id)
++            if not job:
++                return
++            if job["status"] in ("completed", "failed"):
++                return
++            self.store.set_status(job_id, "running")
++            try:
++                await self._run_inner(job)
++            except Exception as e:  # noqa: BLE001
++                self.store.set_status(job_id, "failed", error=str(e)[:500], completed_at=now_iso())
++                raise
++
++    async def _run_inner(self, job: dict) -> None:
++        job_id = job["job_id"]
++        tenant = job.get("tenant") or "default"
++        sources = job.get("sources") or []
++        files = expand_sources(sources)
++        part_state = {"part_no": int(job.get("next_part") or 0)}
++        for path, name, kind in files:
++            await self._process_file(job_id, tenant, path, name, kind, part_state)
++
++        totals = self.store.structural_totals(job_id)
++        self.store.update_job(
++            job_id,
++            status="completed",
++            completed_at=now_iso(),
++            updated_at=now_iso(),
++            total_frames=totals["total_frames"],
++            control_frames=totals["control_frames"],
++            corrupt_frames=totals["corrupt_frames"],
++            encoding_fallbacks=totals["encoding_fallbacks"],
++        )
++        await self.refresh_summary(job_id)
++
++    async def _process_file(self, job_id: str, tenant: str, path: Path, name: str,
++                            kind: str, part_state: dict) -> None:
++        skip = self.store.get_processed(job_id, name)
++        filestats: dict = {}
++        if kind == "binary":
++            gen = sf_parser.iter_binary_frames(path, chunk_size=65536, stats=filestats)
++        else:
++            gen = sf_parser.iter_text_records(path, stats=filestats)
++
++        consumed = 0
++        new_since = 0
++        candidates: list[dict] = []
++        pending_dlq: list[dict] = []
++        delta_total = 0
++        delta_dlq = 0
++        try:
++            for rec in gen:
++                consumed += 1
++                if consumed <= skip:
++                    continue
++                delta_total += 1
++                raw = rec.get("raw_record") or {}
++                if rec.get("protocol_version") == 2:
++                    rec_tenant = _valid_tenant(rec.get("tenant_id")) or tenant
++                else:
++                    rec_tenant = _valid_tenant(raw.get("tenant_id") if isinstance(raw, dict) else None) or tenant
++                pe = rec.get("parse_error")
++                if pe:
++                    msg = {
++                        "ERR_BAD_PAYLOAD": "payload decompression failed",
++                        "ERR_INVALID_JSON": "invalid JSON payload",
++                        "ERR_INVALID_KV": "invalid KV payload",
++                    }.get(pe, "parse error")
++                    pending_dlq.append(make_dlq(job_id, rec_tenant, "parse", pe, msg, name,
++                                                rec.get("source_offset"), rec.get("raw_payload"),
++                                                rec.get("raw_record")))
++                    delta_dlq += 1
++                else:
++                    norm, err, emsg = clean_record(raw)
++                    if err:
++                        pending_dlq.append(make_dlq(job_id, rec_tenant, "clean", err, emsg or err, name,
++                                                    rec.get("source_offset"), rec.get("raw_payload"),
++                                                    rec.get("raw_record")))
++                        delta_dlq += 1
++                    else:
++                        norm["tenant_id"] = rec_tenant
++                        candidates.append(norm)
++                new_since += 1
++                if new_since >= FLUSH_EVERY:
++                    await self._flush(job_id, part_state, candidates, pending_dlq,
++                                      delta_total, delta_dlq, {name: consumed})
++                    candidates, pending_dlq = [], []
++                    delta_total = delta_dlq = 0
++                    new_since = 0
++        finally:
++            close = getattr(gen, "close", None)
++            if close:
++                close()
++
++        if delta_total or candidates or pending_dlq:
++            await self._flush(job_id, part_state, candidates, pending_dlq,
++                              delta_total, delta_dlq, {name: consumed})
++        filestats["processed_records"] = consumed
++        self.store.finalize_file_stats(job_id, name, filestats)
++
++    async def _flush(self, job_id: str, part_state: dict, candidates: list[dict],
++                     pending_dlq: list[dict], delta_total: int, delta_dlq: int,
++                     processed_updates: dict[str, int]) -> None:
++        if delta_total == 0 and not candidates and not pending_dlq:
++            # still persist absolute checkpoint if it advanced via skipping
++            if processed_updates:
++                self.store.commit_batch(
++                    job_id, delta_total=0, delta_valid=0, delta_dup=0, delta_dlq=0,
++                    new_dedup_event_ids=[], aggregates={}, dlq_rows=[],
++                    processed_updates=processed_updates, advanced_parts=0)
++            return
++
++        eids = [c["event_id"] for c in candidates]
++        existing = self.store.dedup_existing(job_id, eids)
++        seen: set[str] = set()
++        valid_records: list[dict] = []
++        dup_count = 0
++        new_ids: list[str] = []
++        batch_agg: dict[tuple[str, str], list] = {}
++        for c in candidates:
++            eid = c["event_id"]
++            if eid in existing or eid in seen:
++                dup_count += 1
++                continue
++            seen.add(eid)
++            new_ids.append(eid)
++            valid_records.append(c)
++            key = (c["device_id"], c["metric"])
++            v = c["value"]
++            e = batch_agg.get(key)
++            if e is None:
++                batch_agg[key] = [c["unit"], 1, v, v, v]
++            else:
++                e[1] += 1
++                e[2] = min(e[2], v)
++                e[3] = max(e[3], v)
++                e[4] += v
++
++        advanced_parts = 0
++        if valid_records:
++            data = _ndjson(valid_records)
++            part_no = part_state["part_no"]
++            key = f"jobs/{job_id}/clean/part-{part_no + 1:05d}.ndjson"
++            idem = hashlib.sha256((job_id + key).encode() + hashlib.sha256(data).digest()).hexdigest()
++            await self.objectstore.put(self.bucket, key, data, idempotency_key=idem)
++            advanced_parts = 1
++
++        for d in pending_dlq:
++            try:
++                await self.broker.publish(f"dlq:{job_id}", d, idempotency_key=d["dlq_id"])
++            except DownstreamThrottled as e:
++                if self.on_pressure:
++                    self.on_pressure(e.retry_after)
++            except DownstreamUnavailable:
++                pass  # 已被本地持久化，Broker 副本降级可容忍
++
++        agg_tuples = {k: (v[0], v[1], v[2], v[3], v[4]) for k, v in batch_agg.items()}
++        self.store.commit_batch(
++            job_id, delta_total=delta_total, delta_valid=len(valid_records),
++            delta_dup=dup_count, delta_dlq=delta_dlq, new_dedup_event_ids=new_ids,
++            aggregates=agg_tuples, dlq_rows=pending_dlq,
++            processed_updates=processed_updates, advanced_parts=advanced_parts)
++        part_state["part_no"] += advanced_parts
++
++    # ---- summary / cache ---------------------------------------------------
++    def build_summary(self, job_id: str) -> dict | None:
++        job = self.store.get_job(job_id)
++        if not job:
++            return None
++        total = job["total_records"]
++        valid = job["valid_records"]
++        dup = job["duplicate_records"]
++        dlq = job["dlq_records"]
++        return {
++            "job_id": job_id,
++            "tenant_id": job.get("tenant") or "default",
++            "status": job["status"],
++            "conservation": {
++                "total_records": total,
++                "valid_records": valid,
++                "duplicate_records": dup,
++                "dlq_records": dlq,
++                "balanced": total == valid + dup + dlq,
++            },
++            "aggregates": self.store.aggregates_for(job_id),
++            "degraded_cache": False,
++        }
++
++    async def refresh_summary(self, job_id: str) -> None:
++        summary = self.build_summary(job_id)
++        if summary is None:
++            return
++        data = json.dumps(summary, ensure_ascii=False).encode("utf-8")
++        key = f"jobs/{job_id}/summary.json"
++        idem = hashlib.sha256((job_id + key).encode() + hashlib.sha256(data).digest()).hexdigest()
++        try:
++            await self.objectstore.put(self.bucket, key, data, idempotency_key=idem)
++        except DownstreamUnavailable:
++            pass
++        try:
++            await self.cache.put(f"summary:{job_id}", summary, ttl_sec=60)
++        except DownstreamUnavailable:
++            pass
++
++    # ---- DLQ replay --------------------------------------------------------
++    async def replay(self, job_id: str, body: dict) -> dict | None:
++        async with self.job_lock(job_id):
++            job = self.store.get_job(job_id)
++            if not job:
++                return None
++            job_tenant = job.get("tenant") or "default"
++            bucket = self.bucket
++            error_code = body.get("error_code")
++            stage = body.get("stage")
++            dlq_ids = body.get("dlq_ids")
++            dry_run = bool(body.get("dry_run"))
++            fixes = body.get("override_fixes") or {}
++            if not isinstance(fixes, dict):
++                fixes = {}
++            rows = self.store.get_dlq_rows(job_id, error_code=error_code, stage=stage, dlq_ids=dlq_ids)
++            matched = len(rows)
++            replayed = 0
++            resolved = 0
++            still = 0
++            skipped = 0
++            resolved_records: list[dict] = []
++            new_ids: list[str] = []
++            replayed_ids: list[str] = []
++            delta_dup = 0
++            batch_agg: dict[tuple[str, str], list] = {}
++            for row in rows:
++                if row["replayed"]:
++                    skipped += 1
++                    continue
++                replayed += 1
++                raw = dict(row.get("raw_record") or {})
++                if fixes:
++                    raw.update(fixes)
++                rec_tenant = _valid_tenant(row.get("tenant")) or _valid_tenant(raw.get("tenant_id")) or job_tenant
++                norm, err, _msg = clean_record(raw)
++                if err:
++                    still += 1
++                    if not dry_run:
++                        self.store.bump_dlq_attempt(row["dlq_id"])
++                    continue
++                norm["tenant_id"] = rec_tenant
++                eid = norm["event_id"]
++                exists = self.store.dedup_existing(job_id, [eid])
++                if eid in exists:
++                    resolved += 1
++                    delta_dup += 1
++                    if not dry_run:
++                        replayed_ids.append(row["dlq_id"])
++                    continue
++                resolved += 1
++                if not dry_run:
++                    resolved_records.append(norm)
++                    new_ids.append(eid)
++                    replayed_ids.append(row["dlq_id"])
++                    key = (norm["device_id"], norm["metric"])
++                    v = norm["value"]
++                    e = batch_agg.get(key)
++                    if e is None:
++                        batch_agg[key] = [norm["unit"], 1, v, v, v]
++                    else:
++                        e[1] += 1
++                        e[2] = min(e[2], v)
++                        e[3] = max(e[3], v)
++                        e[4] += v
++            result = {
++                "job_id": job_id,
++                "matched": matched,
++                "replayed": replayed,
++                "resolved": resolved,
++                "still_failed": still,
++                "skipped_already_replayed": skipped,
++                "dry_run": dry_run,
++            }
++            if dry_run:
++                return result
++            advanced = 0
++            if resolved_records:
++                job_now = self.store.get_job(job_id) or job
++                part_no = int(job_now.get("next_part") or 0)
++                data = _ndjson(resolved_records)
++                key = f"jobs/{job_id}/clean/part-{part_no + 1:05d}.ndjson"
++                idem = hashlib.sha256((job_id + key).encode() + hashlib.sha256(data).digest()).hexdigest()
++                await self.objectstore.put(bucket, key, data, idempotency_key=idem)
++                advanced = 1
++            agg_tuples = {k: (v[0], v[1], v[2], v[3], v[4]) for k, v in batch_agg.items()}
++            self.store.apply_replay_result(
++                job_id, resolved_records=resolved_records,
++                delta_valid=len(resolved_records), delta_dup=delta_dup,
++                delta_dlq=-(resolved), aggregates=agg_tuples,
++                new_dedup_event_ids=new_ids, replayed_dlq_ids=replayed_ids,
++                advanced_parts=advanced)
++            await self.refresh_summary(job_id)
++            return result
+
+--- a/streamforge/server.py
++++ b/streamforge/server.py
+@@ -1,10 +1,466 @@
+ #!/usr/bin/env python3
+ # -*- coding: utf-8 -*-
+-"""模块三：基于 aiohttp 的 StreamForge Hub 服务入口（初始骨架，请按 CONTRACT.md 实现）。"""
++"""模块三：基于 aiohttp 的 StreamForge Hub 服务入口（Stage 2）。
++
++在 Stage 1 基础上增量支持：SFB2 多租户、严格租户隔离、优先级抢占调度、
++老库在线无损升级（挂载 Stage 1 state_dir 自动迁移并接管在途作业）。
++"""
+ from __future__ import annotations
+ 
+ import argparse
+-import sys
++import asyncio
++import json
++import math
++import re
++import time
++import uuid
++from pathlib import Path
++from typing import Any
++
++from aiohttp import web
++
++from .components import (BrokerClient, CacheClient, DownstreamThrottled,
++                         DownstreamUnavailable, ObjectStoreClient)
++from .pipeline import Engine
++from .store import StateStore, now_iso
++
++_TENANT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
++_PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
++
++
++def _valid_tenant(v: Any) -> str | None:
++    if isinstance(v, str) and _TENANT_RE.fullmatch(v):
++        return v
++    return None
++
++
++def _err(status: int, code: str, message: str, headers: dict | None = None) -> web.Response:
++    return web.json_response({"error": {"code": code, "message": message}}, status=status,
++                             headers=headers or {})
++
++
++def _tenant_of(request: web.Request) -> tuple[str | None, web.Response | None]:
++    """从 X-Tenant-ID 解析调用方租户；缺省 default，非法则返回错误响应。"""
++    h = request.headers.get("X-Tenant-ID")
++    if h is None:
++        return "default", None
++    if not _valid_tenant(h):
++        return None, _err(422, "ERR_INVALID_TENANT", "invalid X-Tenant-ID header")
++    return h, None
++
++
++class AppState:
++    def __init__(self, cfg: dict):
++        self.cfg = cfg
++        self.bucket = cfg["bucket"]
++        self.queue_capacity = int(cfg["queue_capacity"])
++        self.max_concurrency = int(cfg["max_concurrency"])
++        self.started = time.monotonic()
++        self.store: StateStore | None = None
++        self.broker: BrokerClient | None = None
++        self.cache: CacheClient | None = None
++        self.objectstore: ObjectStoreClient | None = None
++        self.engine: Engine | None = None
++        self.session = None
++        self.queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
++        self._counter = 0
++        self._scheduled: set[str] = set()
++        self._running: set[str] = set()
++        self._workers: list[asyncio.Task] = []
++        self._pressure_until = 0.0
++
++    def on_pressure(self, retry_after: float) -> None:
++        self._pressure_until = max(self._pressure_until, time.monotonic() + max(0.1, retry_after))
++
++    def pressure_active(self) -> float:
++        rem = self._pressure_until - time.monotonic()
++        return rem if rem > 0 else 0.0
++
++    def schedule(self, job_id: str, priority: str | None = None) -> bool:
++        if job_id in self._scheduled or job_id in self._running:
++            return False
++        if priority is None:
++            job = self.store.get_job(job_id) if self.store else None
++            priority = (job or {}).get("priority") or "normal"
++        rank = _PRIORITY_RANK.get(priority, _PRIORITY_RANK["normal"])
++        self._counter += 1
++        self._scheduled.add(job_id)
++        self.queue.put_nowait((rank, self._counter, job_id))
++        return True
++
++    async def worker(self) -> None:
++        while True:
++            _rank, _cnt, job_id = await self.queue.get()
++            self._scheduled.discard(job_id)
++            self._running.add(job_id)
++            try:
++                await self.engine.run_job(job_id)
++            except Exception:  # noqa: BLE001
++                pass
++            finally:
++                self._running.discard(job_id)
++                self.queue.task_done()
++
++
++# ---------------------------------------------------------------------------
++# helper views / auth
++# ---------------------------------------------------------------------------
++def _job_view(job: dict, degraded: bool = False) -> dict:
++    return {
++        "job_id": job["job_id"],
++        "tenant_id": job.get("tenant") or "default",
++        "status": job["status"],
++        "priority": job.get("priority") or "normal",
++        "sources": job["sources"],
++        "total_frames": job["total_frames"],
++        "control_frames": job["control_frames"],
++        "corrupt_frames": job["corrupt_frames"],
++        "encoding_fallbacks": job["encoding_fallbacks"],
++        "total_records": job["total_records"],
++        "valid_records": job["valid_records"],
++        "duplicate_records": job["duplicate_records"],
++        "dlq_records": job["dlq_records"],
++        "degraded_cache": degraded,
++        "created_at": job["created_at"],
++        "updated_at": job["updated_at"],
++        "completed_at": job["completed_at"],
++    }
++
++
++def _load_owned_job(st: AppState, job_id: str, tenant: str) -> tuple[dict | None, web.Response | None]:
++    job = st.store.get_job(job_id)
++    if not job:
++        return None, _err(404, "ERR_JOB_NOT_FOUND", f"job not found: {job_id}")
++    if (job.get("tenant") or "default") != tenant:
++        return None, _err(404, "ERR_JOB_NOT_FOUND", f"job not found: {job_id}")
++    return job, None
++
++
++async def _read_job_view(st: AppState, job: dict) -> dict:
++    job_id = job["job_id"]
++    degraded = False
++    try:
++        await st.cache.get(f"job:{job_id}")
++    except DownstreamUnavailable:
++        degraded = True
++    view = _job_view(job, degraded)
++    if not degraded:
++        try:
++            await st.cache.put(f"job:{job_id}", view, ttl_sec=5)
++        except DownstreamUnavailable:
++            degraded = True
++            view["degraded_cache"] = True
++    return view
++
++
++# ---------------------------------------------------------------------------
++# handlers
++# ---------------------------------------------------------------------------
++async def handle_health(request: web.Request) -> web.Response:
++    st: AppState = request.app["state"]
++    broker_r, cache_r, os_r = await asyncio.gather(
++        st.broker.health(), st.cache.health(), st.objectstore.health(),
++        return_exceptions=True)
++
++    def norm(x):
++        return "ok" if x == "ok" else "down"
++    comps = {"broker": norm(broker_r), "cache": norm(cache_r), "objectstore": norm(os_r)}
++    status = "ok" if all(v == "ok" for v in comps.values()) else "degraded"
++    return web.json_response({
++        "status": status,
++        "components": comps,
++        "uptime_sec": round(time.monotonic() - st.started, 3),
++    })
++
++
++async def handle_submit(request: web.Request) -> web.Response:
++    st: AppState = request.app["state"]
++    raw = await request.text()
++    try:
++        body = json.loads(raw) if raw.strip() else {}
++    except Exception:
++        return _err(422, "ERR_INVALID_JSON", "request body is not valid JSON")
++    if not isinstance(body, dict):
++        return _err(422, "ERR_INVALID_BODY", "request body must be a JSON object")
++
++    sources = body.get("sources")
++    if not isinstance(sources, list) or not sources:
++        return _err(400, "ERR_EMPTY_SOURCES", "sources must be a non-empty list")
++    for s in sources:
++        if not isinstance(s, str) or not s.strip():
++            return _err(400, "ERR_INVALID_SOURCE", "each source must be a non-empty string")
++        if not Path(s).exists():
++            return _err(422, "ERR_SOURCE_NOT_FOUND", f"source path does not exist: {s}")
++
++    mc = body.get("max_concurrency", st.max_concurrency)
++    if isinstance(mc, bool) or not isinstance(mc, int) or not (1 <= mc <= 64):
++        return _err(422, "ERR_INVALID_CONCURRENCY", "max_concurrency must be an int in [1,64]")
++    priority = body.get("priority", "normal")
++    if priority not in _PRIORITY_RANK:
++        return _err(422, "ERR_INVALID_PRIORITY", "priority must be one of low/normal/high")
++
++    # tenant resolution (header X-Tenant-ID vs body tenant_id)
++    header_tenant = request.headers.get("X-Tenant-ID")
++    body_tenant = body.get("tenant_id")
++    if header_tenant is not None and body_tenant is not None and header_tenant != body_tenant:
++        return _err(422, "ERR_TENANT_MISMATCH", "X-Tenant-ID header conflicts with body tenant_id")
++    tenant = header_tenant if header_tenant is not None else (body_tenant if body_tenant is not None else "default")
++    if not _valid_tenant(tenant):
++        return _err(422, "ERR_INVALID_TENANT", "invalid tenant_id")
++
++    idem = request.headers.get("Idempotency-Key")
++    requested_id = body.get("job_id")
++
++    # Idempotency scoped by (tenant, key)
++    if idem:
++        existing = st.store.find_by_idempotency(idem, tenant)
++        if existing:
++            if existing["sources"] == sources:
++                return web.json_response(await _read_job_view(st, existing), status=200)
++            return _err(409, "ERR_IDEMPOTENCY_CONFLICT",
++                        "Idempotency-Key reused with different sources")
++    if requested_id:
++        existing = st.store.get_job(requested_id)
++        if existing:
++            if (existing.get("tenant") or "default") != tenant:
++                return _err(403, "ERR_JOB_OWNED_BY_OTHER_TENANT", "job_id owned by another tenant")
++            if existing["sources"] == sources:
++                return web.json_response(await _read_job_view(st, existing), status=200)
++            return _err(409, "ERR_JOB_ID_CONFLICT", "job_id already exists with different sources")
++
++    # backpressure (new submissions only)
++    rem = st.pressure_active()
++    if rem > 0:
++        return _err(503, "ERR_DOWNSTREAM_PRESSURE", "downstream throttling active",
++                    headers={"Retry-After": str(max(1, math.ceil(rem)))})
++    if st.queue.qsize() >= st.queue_capacity:
++        return _err(429, "ERR_QUEUE_FULL", "submission queue is full",
++                    headers={"Retry-After": "1"})
++
++    job_id = requested_id or f"job-{uuid.uuid4().hex[:12]}"
++    try:
++        st.store.create_job(job_id, sources, tenant=tenant, idempotency_key=idem,
++                            priority=priority, max_concurrency=mc, status="queued")
++    except Exception:
++        existing = st.store.get_job(job_id)
++        if existing and (existing.get("tenant") or "default") == tenant and existing["sources"] == sources:
++            return web.json_response(await _read_job_view(st, existing), status=200)
++        if idem:
++            dup = st.store.find_by_idempotency(idem, tenant)
++            if dup and dup["sources"] == sources:
++                return web.json_response(await _read_job_view(st, dup), status=200)
++            if dup:
++                return _err(409, "ERR_IDEMPOTENCY_CONFLICT",
++                            "Idempotency-Key reused with different sources")
++        return _err(409, "ERR_JOB_ID_CONFLICT", "job_id already exists")
++    st.schedule(job_id, priority)
++    return web.json_response({"job_id": job_id, "status": "queued", "tenant_id": tenant,
++                              "priority": priority}, status=202)
++
++
++async def handle_list_jobs(request: web.Request) -> web.Response:
++    st: AppState = request.app["state"]
++    tenant, terr = _tenant_of(request)
++    if terr:
++        return terr
++    status = request.query.get("status")
++    try:
++        limit = int(request.query.get("limit", "100"))
++        offset = int(request.query.get("offset", "0"))
++    except ValueError:
++        return _err(400, "ERR_INVALID_QUERY", "limit/offset must be integers")
++    limit = max(1, min(limit, 1000))
++    offset = max(0, offset)
++    total, items = st.store.list_jobs(status=status, limit=limit, offset=offset, tenant=tenant)
++    out = []
++    for job in items:
++        out.append({
++            "job_id": job["job_id"], "tenant_id": job.get("tenant") or "default",
++            "status": job["status"], "priority": job.get("priority") or "normal",
++            "sources": job["sources"],
++            "total_records": job["total_records"], "valid_records": job["valid_records"],
++            "duplicate_records": job["duplicate_records"], "dlq_records": job["dlq_records"],
++            "created_at": job["created_at"], "updated_at": job["updated_at"],
++        })
++    return web.json_response({"tenant_id": tenant, "total": total, "offset": offset,
++                              "limit": limit, "items": out})
++
++
++async def handle_get_job(request: web.Request) -> web.Response:
++    st: AppState = request.app["state"]
++    tenant, terr = _tenant_of(request)
++    if terr:
++        return terr
++    job, jerr = _load_owned_job(st, request.match_info["job_id"], tenant)
++    if jerr:
++        return jerr
++    return web.json_response(await _read_job_view(st, job))
++
++
++async def handle_summary(request: web.Request) -> web.Response:
++    st: AppState = request.app["state"]
++    tenant, terr = _tenant_of(request)
++    if terr:
++        return terr
++    job, jerr = _load_owned_job(st, request.match_info["job_id"], tenant)
++    if jerr:
++        return jerr
++    job_id = job["job_id"]
++    degraded = False
++    try:
++        await st.cache.get(f"summary:{job_id}")
++    except DownstreamUnavailable:
++        degraded = True
++    summary = st.engine.build_summary(job_id)
++    if summary is None:
++        return _err(404, "ERR_JOB_NOT_FOUND", f"job not found: {job_id}")
++    if not degraded:
++        try:
++            await st.cache.put(f"summary:{job_id}", summary, ttl_sec=30)
++        except DownstreamUnavailable:
++            degraded = True
++    summary["degraded_cache"] = degraded
++    return web.json_response(summary)
++
++
++async def handle_dlq(request: web.Request) -> web.Response:
++    st: AppState = request.app["state"]
++    tenant, terr = _tenant_of(request)
++    if terr:
++        return terr
++    job, jerr = _load_owned_job(st, request.match_info["job_id"], tenant)
++    if jerr:
++        return jerr
++    job_id = job["job_id"]
++    try:
++        limit = int(request.query.get("limit", "100"))
++        offset = int(request.query.get("offset", "0"))
++    except ValueError:
++        return _err(400, "ERR_INVALID_QUERY", "limit/offset must be integers")
++    limit = max(1, min(limit, 1000))
++    offset = max(0, offset)
++    error_code = request.query.get("error_code")
++    stage = request.query.get("stage")
++    total, items = st.store.query_dlq(job_id, error_code=error_code, stage=stage,
++                                      limit=limit, offset=offset)
++    return web.json_response({"job_id": job_id, "total": total, "offset": offset,
++                              "limit": limit, "items": items})
++
++
++async def handle_replay(request: web.Request) -> web.Response:
++    st: AppState = request.app["state"]
++    tenant, terr = _tenant_of(request)
++    if terr:
++        return terr
++    job, jerr = _load_owned_job(st, request.match_info["job_id"], tenant)
++    if jerr:
++        return jerr
++    job_id = job["job_id"]
++    raw = await request.text()
++    try:
++        body = json.loads(raw) if raw.strip() else {}
++    except Exception:
++        return _err(422, "ERR_INVALID_JSON", "request body is not valid JSON")
++    if not isinstance(body, dict):
++        return _err(422, "ERR_INVALID_BODY", "request body must be a JSON object")
++    result = await st.engine.replay(job_id, body)
++    if result is None:
++        return _err(404, "ERR_JOB_NOT_FOUND", f"job not found: {job_id}")
++    return web.json_response(result)
++
++
++async def handle_resume(request: web.Request) -> web.Response:
++    st: AppState = request.app["state"]
++    tenant, terr = _tenant_of(request)
++    if terr:
++        return terr
++    job, jerr = _load_owned_job(st, request.match_info["job_id"], tenant)
++    if jerr:
++        return jerr
++    job_id = job["job_id"]
++    if job["status"] == "completed":
++        return web.json_response({"job_id": job_id, "status": "completed"}, status=200)
++    if job["status"] in ("failed", "running", "queued"):
++        st.store.set_status(job_id, "queued")
++    st.schedule(job_id, job.get("priority"))
++    return web.json_response({"job_id": job_id, "status": st.store.get_job(job_id)["status"]},
++                             status=202)
++
++
++async def handle_metrics(request: web.Request) -> web.Response:
++    st: AppState = request.app["state"]
++    counts = st.store.count_by_status()
++    tot = st.store.global_totals()
++    comps = {
++        "broker": {"status": st.broker.status, "errors": st.broker.errors},
++        "cache": {"status": st.cache.status, "errors": st.cache.errors},
++        "objectstore": {"status": st.objectstore.status, "errors": st.objectstore.errors},
++    }
++    degraded_mode = st.pressure_active() > 0 or any(v["status"] != "ok" for v in comps.values())
++    return web.json_response({
++        "queue_depth": st.queue.qsize(),
++        "queue_capacity": st.queue_capacity,
++        "active_jobs": counts.get("running", 0),
++        "completed_jobs": counts.get("completed", 0),
++        "failed_jobs": counts.get("failed", 0),
++        "stages": {
++            "ingest": {"processed": tot["total_records"], "inflight": 0},
++            "parse": {"processed": tot["total_frames"], "inflight": 0},
++            "clean_dedup": {"processed": tot["valid"] + tot["duplicate"], "inflight": 0},
++            "aggregate_sink": {"processed": tot["valid"], "inflight": 0},
++        },
++        "components": comps,
++        "degraded_mode": degraded_mode,
++    })
++
++
++# ---------------------------------------------------------------------------
++# app lifecycle
++# ---------------------------------------------------------------------------
++async def _on_startup(app: web.Application) -> None:
++    st: AppState = app["state"]
++    import aiohttp
++    connector = aiohttp.TCPConnector(limit=128, ttl_dns_cache=300)
++    st.session = aiohttp.ClientSession(connector=connector)
++    st.broker = BrokerClient(st.cfg["broker_url"], st.session)
++    st.cache = CacheClient(st.cfg["cache_url"], st.session)
++    st.objectstore = ObjectStoreClient(st.cfg["objectstore_url"], st.session)
++    st.store = StateStore(st.cfg["state_dir"])
++    st.engine = Engine(st.store, st.broker, st.cache, st.objectstore, st.bucket,
++                       default_max_concurrency=st.max_concurrency, on_pressure=st.on_pressure)
++    # Take over Stage 1 / previous-process in-flight jobs (queued/running), default-tenant.
++    for job_id in st.store.reset_incomplete_jobs():
++        st.schedule(job_id)
++    for _ in range(max(1, st.max_concurrency)):
++        st._workers.append(asyncio.create_task(st.worker()))
++
++
++async def _on_cleanup(app: web.Application) -> None:
++    st: AppState = app["state"]
++    for w in st._workers:
++        w.cancel()
++    await asyncio.gather(*st._workers, return_exceptions=True)
++    if st.session is not None:
++        await st.session.close()
++    if st.store is not None:
++        st.store.close()
++
++
++def create_app(cfg: dict) -> web.Application:
++    app = web.Application(client_max_size=16 * 1024 * 1024)
++    app["state"] = AppState(cfg)
++    app.router.add_get("/health", handle_health)
++    app.router.add_post("/api/v1/jobs", handle_submit)
++    app.router.add_get("/api/v1/jobs", handle_list_jobs)
++    app.router.add_get("/api/v1/jobs/{job_id}", handle_get_job)
++    app.router.add_get("/api/v1/jobs/{job_id}/summary", handle_summary)
++    app.router.add_get("/api/v1/jobs/{job_id}/dlq", handle_dlq)
++    app.router.add_post("/api/v1/jobs/{job_id}/dlq/replay", handle_replay)
++    app.router.add_post("/api/v1/jobs/{job_id}/resume", handle_resume)
++    app.router.add_get("/api/v1/metrics", handle_metrics)
++    app.on_startup.append(_on_startup)
++    app.on_cleanup.append(_on_cleanup)
++    return app
+ 
+ 
+ def main() -> int:
+@@ -18,9 +474,17 @@
+     ap.add_argument("--bucket", default="streamforge")
+     ap.add_argument("--max-concurrency", type=int, default=4)
+     ap.add_argument("--queue-capacity", type=int, default=16)
+-    ap.parse_args()
+-    print("尚未实现 streamforge.server，请按 CONTRACT.md 完成模块三服务化实现。", file=sys.stderr)
+-    return 1
++    args = ap.parse_args()
++    cfg = {
++        "host": args.host, "port": args.port, "state_dir": args.state_dir,
++        "broker_url": args.broker_url, "cache_url": args.cache_url,
++        "objectstore_url": args.objectstore_url, "bucket": args.bucket,
++        "max_concurrency": args.max_concurrency, "queue_capacity": args.queue_capacity,
++    }
++    app = create_app(cfg)
++    web.run_app(app, host=args.host, port=args.port, shutdown_timeout=3.0,
++                access_log=None, print=lambda *a, **k: None)
++    return 0
+ 
+ 
+ if __name__ == "__main__":
+
+--- /dev/null
++++ b/streamforge/store.py
+@@ -0,0 +1,498 @@
++# -*- coding: utf-8 -*-
++"""模块二支撑：基于 SQLite（WAL）的持久化状态存储。
++
++用于作业元数据、幂等去重键、死信、聚合统计与断点检查点的持久化，
++以支持进程强杀后的零丢失/零重复增量续跑。所有读写都发生在事件循环线程内
++（同步、短事务），不跨 await 持有写事务，因此天然避免多线程竞争。
++"""
++from __future__ import annotations
++
++import json
++import os
++import sqlite3
++import threading
++from datetime import datetime, timezone
++from pathlib import Path
++from typing import Any, Iterable
++
++
++def now_iso() -> str:
++    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++
++
++_SCHEMA = """
++CREATE TABLE IF NOT EXISTS jobs (
++  job_id TEXT PRIMARY KEY,
++  tenant TEXT NOT NULL DEFAULT 'default',
++  status TEXT NOT NULL,
++  sources TEXT NOT NULL,
++  idempotency_key TEXT,
++  priority TEXT NOT NULL DEFAULT 'normal',
++  max_concurrency INTEGER NOT NULL DEFAULT 4,
++  total_frames INTEGER NOT NULL DEFAULT 0,
++  control_frames INTEGER NOT NULL DEFAULT 0,
++  corrupt_frames INTEGER NOT NULL DEFAULT 0,
++  encoding_fallbacks INTEGER NOT NULL DEFAULT 0,
++  total_records INTEGER NOT NULL DEFAULT 0,
++  valid_records INTEGER NOT NULL DEFAULT 0,
++  duplicate_records INTEGER NOT NULL DEFAULT 0,
++  dlq_records INTEGER NOT NULL DEFAULT 0,
++  degraded_cache INTEGER NOT NULL DEFAULT 0,
++  next_part INTEGER NOT NULL DEFAULT 0,
++  error TEXT,
++  created_at TEXT,
++  updated_at TEXT,
++  completed_at TEXT
++);
++CREATE TABLE IF NOT EXISTS dedup (
++  job_id TEXT NOT NULL,
++  event_id TEXT NOT NULL,
++  PRIMARY KEY (job_id, event_id)
++);
++CREATE TABLE IF NOT EXISTS dlq (
++  dlq_id TEXT PRIMARY KEY,
++  job_id TEXT NOT NULL,
++  tenant TEXT NOT NULL DEFAULT 'default',
++  stage TEXT,
++  error_code TEXT,
++  error_message TEXT,
++  source_file TEXT,
++  source_offset INTEGER,
++  raw_payload TEXT,
++  raw_record TEXT,
++  created_at TEXT,
++  replayed INTEGER NOT NULL DEFAULT 0,
++  replay_attempts INTEGER NOT NULL DEFAULT 0
++);
++CREATE INDEX IF NOT EXISTS idx_dlq_job ON dlq(job_id);
++CREATE TABLE IF NOT EXISTS aggregates (
++  job_id TEXT NOT NULL,
++  device_id TEXT NOT NULL,
++  metric TEXT NOT NULL,
++  unit TEXT,
++  count INTEGER NOT NULL DEFAULT 0,
++  min REAL,
++  max REAL,
++  sum REAL,
++  PRIMARY KEY (job_id, device_id, metric)
++);
++CREATE TABLE IF NOT EXISTS checkpoints (
++  job_id TEXT NOT NULL,
++  source_file TEXT NOT NULL,
++  processed_records INTEGER NOT NULL DEFAULT 0,
++  total_frames INTEGER NOT NULL DEFAULT 0,
++  control_frames INTEGER NOT NULL DEFAULT 0,
++  corrupt_frames INTEGER NOT NULL DEFAULT 0,
++  encoding_fallbacks INTEGER NOT NULL DEFAULT 0,
++  finished INTEGER NOT NULL DEFAULT 0,
++  PRIMARY KEY (job_id, source_file)
++);
++"""
++
++_JOB_COLS = (
++    "job_id tenant status sources idempotency_key priority max_concurrency "
++    "total_frames control_frames corrupt_frames encoding_fallbacks total_records "
++    "valid_records duplicate_records dlq_records degraded_cache next_part error "
++    "created_at updated_at completed_at"
++).split()
++
++
++class StateStore:
++    def __init__(self, state_dir: str | Path):
++        self.dir = Path(state_dir)
++        self.dir.mkdir(parents=True, exist_ok=True)
++        self.path = self.dir / "streamforge.sqlite3"
++        self.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30.0)
++        self.conn.row_factory = sqlite3.Row
++        self._lock = threading.RLock()
++        self.conn.execute("PRAGMA journal_mode=WAL")
++        self.conn.execute("PRAGMA synchronous=NORMAL")
++        self.conn.execute("PRAGMA foreign_keys=ON")
++        with self.conn:
++            self.conn.executescript(_SCHEMA)
++        # Stage-1 legacy DB online migration hook (Stage 2 may add columns).
++        self._migrate()
++
++    # ---- migration helpers -------------------------------------------------
++    def _columns(self, table: str) -> set[str]:
++        cur = self.conn.execute(f"PRAGMA table_info({table})")
++        return {r[1] for r in cur.fetchall()}
++
++    def _migrate(self) -> None:
++        # Ensure forward-compatible columns exist without dropping any table/rows
++        # (Stage 1 -> Stage 2 online, lossless schema evolution).
++        additions = {
++            "jobs": {
++                "tenant": "TEXT NOT NULL DEFAULT 'default'",
++                "priority": "TEXT NOT NULL DEFAULT 'normal'",
++                "next_part": "INTEGER NOT NULL DEFAULT 0",
++            },
++            "dlq": {"tenant": "TEXT NOT NULL DEFAULT 'default'"},
++        }
++        with self.conn:
++            for table, cols in additions.items():
++                existing = self._columns(table)
++                for name, ddl in cols.items():
++                    if name not in existing:
++                        try:
++                            self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
++                        except sqlite3.OperationalError:
++                            pass
++            # Race-safe, tenant-scoped idempotency uniqueness (nullable keys unaffected).
++            try:
++                self.conn.execute(
++                    "CREATE UNIQUE INDEX IF NOT EXISTS uniq_jobs_tenant_idem"
++                    " ON jobs(tenant, idempotency_key) WHERE idempotency_key IS NOT NULL"
++                )
++            except sqlite3.OperationalError:
++                pass
++        self.migrated_to_v2 = True
++
++    # ---- job metadata ------------------------------------------------------
++    @staticmethod
++    def _row_to_job(row: sqlite3.Row | None) -> dict | None:
++        if row is None:
++            return None
++        d = {k: row[k] for k in row.keys()}
++        d["sources"] = json.loads(d.get("sources") or "[]")
++        d["degraded_cache"] = bool(d.get("degraded_cache"))
++        return d
++
++    def get_job(self, job_id: str) -> dict | None:
++        with self._lock:
++            row = self.conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
++        return self._row_to_job(row)
++
++    def find_by_idempotency(self, idem: str, tenant: str | None = None) -> dict | None:
++        if not idem:
++            return None
++        with self._lock:
++            if tenant is None:
++                row = self.conn.execute(
++                    "SELECT * FROM jobs WHERE idempotency_key=? ORDER BY created_at LIMIT 1", (idem,)
++                ).fetchone()
++            else:
++                row = self.conn.execute(
++                    "SELECT * FROM jobs WHERE idempotency_key=? AND tenant=? ORDER BY created_at LIMIT 1",
++                    (idem, tenant),
++                ).fetchone()
++        return self._row_to_job(row)
++
++    def create_job(
++        self,
++        job_id: str,
++        sources: list[str],
++        *,
++        tenant: str = "default",
++        idempotency_key: str | None = None,
++        priority: str = "normal",
++        max_concurrency: int = 4,
++        status: str = "queued",
++        created_at: str | None = None,
++    ) -> None:
++        ts = created_at or now_iso()
++        with self._lock, self.conn:
++            self.conn.execute(
++                "INSERT INTO jobs(job_id,tenant,status,sources,idempotency_key,priority,max_concurrency,created_at,updated_at)"
++                " VALUES(?,?,?,?,?,?,?,?,?)",
++                (job_id, tenant, status, json.dumps(sources, ensure_ascii=False), idempotency_key,
++                 priority, max_concurrency, ts, ts),
++            )
++
++    def update_job(self, job_id: str, **fields: Any) -> None:
++        if not fields:
++            return
++        for k in fields:
++            if k not in _JOB_COLS:
++                raise KeyError(k)
++        cols = ", ".join(f"{k}=?" for k in fields)
++        vals = list(fields.values()) + [job_id]
++        with self._lock, self.conn:
++            self.conn.execute(f"UPDATE jobs SET {cols} WHERE job_id=?", vals)
++
++    def set_status(self, job_id: str, status: str, **extra: Any) -> None:
++        extra.setdefault("updated_at", now_iso())
++        self.update_job(job_id, status=status, **extra)
++
++    def list_jobs(self, status: str | None = None, limit: int = 100, offset: int = 0,
++                  tenant: str | None = None) -> tuple[int, list[dict]]:
++        where = []
++        args: list[Any] = []
++        if status:
++            where.append("status=?")
++            args.append(status)
++        if tenant:
++            where.append("tenant=?")
++            args.append(tenant)
++        wsql = (" WHERE " + " AND ".join(where)) if where else ""
++        with self._lock:
++            total = self.conn.execute(f"SELECT COUNT(*) FROM jobs{wsql}", args).fetchone()[0]
++            rows = self.conn.execute(
++                f"SELECT * FROM jobs{wsql} ORDER BY created_at DESC, job_id DESC LIMIT ? OFFSET ?",
++                args + [limit, offset],
++            ).fetchall()
++        return total, [self._row_to_job(r) for r in rows]
++
++    def count_by_status(self) -> dict[str, int]:
++        with self._lock:
++            rows = self.conn.execute("SELECT status, COUNT(*) c FROM jobs GROUP BY status").fetchall()
++        return {r["status"]: r["c"] for r in rows}
++
++    def global_totals(self) -> dict:
++        with self._lock:
++            row = self.conn.execute(
++                "SELECT COALESCE(SUM(total_records),0) tr, COALESCE(SUM(valid_records),0) vr,"
++                " COALESCE(SUM(duplicate_records),0) dr, COALESCE(SUM(dlq_records),0) qr,"
++                " COALESCE(SUM(total_frames),0) tf FROM jobs").fetchone()
++        return {"total_records": int(row["tr"]), "valid": int(row["vr"]),
++                "duplicate": int(row["dr"]), "dlq": int(row["qr"]),
++                "total_frames": int(row["tf"])}
++
++    def reset_incomplete_jobs(self) -> list[str]:
++        with self._lock, self.conn:
++            self.conn.execute("UPDATE jobs SET status='queued', updated_at=? WHERE status='running'",
++                              (now_iso(),))
++            rows = self.conn.execute("SELECT job_id FROM jobs WHERE status='queued'").fetchall()
++        return [r[0] for r in rows]
++
++    # ---- checkpoints -------------------------------------------------------
++    def get_processed(self, job_id: str, source_file: str) -> int:
++        with self._lock:
++            row = self.conn.execute(
++                "SELECT processed_records FROM checkpoints WHERE job_id=? AND source_file=?",
++                (job_id, source_file),
++            ).fetchone()
++        return int(row[0]) if row else 0
++
++    def commit_batch(
++        self,
++        job_id: str,
++        *,
++        delta_total: int,
++        delta_valid: int,
++        delta_dup: int,
++        delta_dlq: int,
++        new_dedup_event_ids: Iterable[str],
++        aggregates: dict[tuple[str, str], tuple[str, int, float, float, float]],
++        dlq_rows: list[dict],
++        processed_updates: dict[str, int],
++        advanced_parts: int,
++        updated_at: str | None = None,
++    ) -> None:
++        ts = updated_at or now_iso()
++        ids = list(new_dedup_event_ids)
++        with self._lock, self.conn:
++            if ids:
++                self.conn.executemany(
++                    "INSERT OR IGNORE INTO dedup(job_id,event_id) VALUES(?,?)",
++                    [(job_id, e) for e in ids],
++                )
++            for (dev, metric), (unit, cnt, mn, mx, sm) in aggregates.items():
++                self.conn.execute(
++                    "INSERT INTO aggregates(job_id,device_id,metric,unit,count,min,max,sum)"
++                    " VALUES(?,?,?,?,?,?,?,?)"
++                    " ON CONFLICT(job_id,device_id,metric) DO UPDATE SET"
++                    " count=count+excluded.count,"
++                    " min=min(min,excluded.min),"
++                    " max=max(max,excluded.max),"
++                    " sum=sum+excluded.sum",
++                    (job_id, dev, metric, unit, cnt, mn, mx, sm),
++                )
++            for d in dlq_rows:
++                self.conn.execute(
++                    "INSERT OR IGNORE INTO dlq(dlq_id,job_id,tenant,stage,error_code,error_message,"
++                    "source_file,source_offset,raw_payload,raw_record,created_at,replayed,replay_attempts)"
++                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
++                    (d["dlq_id"], job_id, d.get("tenant", "default"), d.get("stage"),
++                     d.get("error_code"), d.get("error_message"), d.get("source_file"),
++                     d.get("source_offset"), (d.get("raw_payload") or "")[:1024],
++                     json.dumps(d.get("raw_record"), ensure_ascii=False),
++                     d.get("created_at") or ts, 1 if d.get("replayed") else 0,
++                     int(d.get("replay_attempts", 0))),
++                )
++            self.conn.execute(
++                "UPDATE jobs SET total_records=total_records+?, valid_records=valid_records+?,"
++                " duplicate_records=duplicate_records+?, dlq_records=dlq_records+?,"
++                " next_part=next_part+?, updated_at=? WHERE job_id=?",
++                (delta_total, delta_valid, delta_dup, delta_dlq, advanced_parts, ts, job_id),
++            )
++            for sf, cnt in processed_updates.items():
++                self.conn.execute(
++                    "INSERT INTO checkpoints(job_id,source_file,processed_records) VALUES(?,?,?)"
++                    " ON CONFLICT(job_id,source_file) DO UPDATE SET processed_records=excluded.processed_records",
++                    (job_id, sf, cnt),
++                )
++
++    def finalize_file_stats(self, job_id: str, source_file: str, stats: dict) -> None:
++        with self._lock, self.conn:
++            self.conn.execute(
++                "INSERT INTO checkpoints(job_id,source_file,processed_records,total_frames,control_frames,"
++                "corrupt_frames,encoding_fallbacks,finished) VALUES(?,?,?,?,?,?,?,1)"
++                " ON CONFLICT(job_id,source_file) DO UPDATE SET"
++                " total_frames=excluded.total_frames, control_frames=excluded.control_frames,"
++                " corrupt_frames=excluded.corrupt_frames, encoding_fallbacks=excluded.encoding_fallbacks,"
++                " finished=1",
++                (job_id, source_file, int(stats.get("processed_records", 0)),
++                 int(stats.get("total_frames", 0)), int(stats.get("control_frames", 0)),
++                 int(stats.get("corrupt_frames", 0)), int(stats.get("encoding_fallbacks", 0))),
++            )
++
++    def structural_totals(self, job_id: str) -> dict:
++        with self._lock:
++            row = self.conn.execute(
++                "SELECT COALESCE(SUM(total_frames),0) tf, COALESCE(SUM(control_frames),0) cf,"
++                " COALESCE(SUM(corrupt_frames),0) crf, COALESCE(SUM(encoding_fallbacks),0) ef"
++                " FROM checkpoints WHERE job_id=? AND finished=1",
++                (job_id,),
++            ).fetchone()
++        return {"total_frames": int(row["tf"]), "control_frames": int(row["cf"]),
++                "corrupt_frames": int(row["crf"]), "encoding_fallbacks": int(row["ef"])}
++
++    # ---- dedup -------------------------------------------------------------
++    def dedup_existing(self, job_id: str, event_ids: list[str]) -> set[str]:
++        if not event_ids:
++            return set()
++        found: set[str] = set()
++        with self._lock:
++            for i in range(0, len(event_ids), 500):
++                chunk = event_ids[i:i + 500]
++                ph = ",".join("?" for _ in chunk)
++                rows = self.conn.execute(
++                    f"SELECT event_id FROM dedup WHERE job_id=? AND event_id IN ({ph})",
++                    [job_id] + chunk,
++                ).fetchall()
++                found.update(r[0] for r in rows)
++        return found
++
++    # ---- aggregates --------------------------------------------------------
++    def aggregates_for(self, job_id: str) -> dict[str, dict]:
++        with self._lock:
++            rows = self.conn.execute(
++                "SELECT device_id,metric,unit,count,min,max,sum FROM aggregates WHERE job_id=?"
++                " ORDER BY device_id, metric",
++                (job_id,),
++            ).fetchall()
++        out: dict[str, dict] = {}
++        for r in rows:
++            cnt = int(r["count"])
++            sm = float(r["sum"]) if r["sum"] is not None else 0.0
++            out[f"{r['device_id']}::{r['metric']}"] = {
++                "device_id": r["device_id"],
++                "metric": r["metric"],
++                "unit": r["unit"],
++                "count": cnt,
++                "min": float(r["min"]) if r["min"] is not None else None,
++                "max": float(r["max"]) if r["max"] is not None else None,
++                "sum": round(sm, 6),
++                "avg": round(sm / cnt, 6) if cnt else 0.0,
++            }
++        return out
++
++    # ---- DLQ ---------------------------------------------------------------
++    def query_dlq(self, job_id: str, *, error_code: str | None = None,
++                  stage: str | None = None, limit: int = 100, offset: int = 0) -> tuple[int, list[dict]]:
++        where = ["job_id=?"]
++        args: list[Any] = [job_id]
++        if error_code:
++            where.append("error_code=?")
++            args.append(error_code)
++        if stage:
++            where.append("stage=?")
++            args.append(stage)
++        wsql = " WHERE " + " AND ".join(where)
++        with self._lock:
++            total = self.conn.execute(f"SELECT COUNT(*) FROM dlq{wsql}", args).fetchone()[0]
++            rows = self.conn.execute(
++                f"SELECT * FROM dlq{wsql} ORDER BY created_at, dlq_id LIMIT ? OFFSET ?",
++                args + [limit, offset],
++            ).fetchall()
++        return int(total), [self._dlq_row(r) for r in rows]
++
++    @staticmethod
++    def _dlq_row(r: sqlite3.Row) -> dict:
++        try:
++            raw_record = json.loads(r["raw_record"]) if r["raw_record"] else None
++        except Exception:
++            raw_record = None
++        return {
++            "dlq_id": r["dlq_id"], "job_id": r["job_id"], "tenant": r["tenant"], "stage": r["stage"],
++            "error_code": r["error_code"], "error_message": r["error_message"],
++            "source_file": r["source_file"], "source_offset": r["source_offset"],
++            "raw_payload": r["raw_payload"], "raw_record": raw_record,
++            "created_at": r["created_at"], "replayed": bool(r["replayed"]),
++            "replay_attempts": int(r["replay_attempts"]),
++        }
++
++    def get_dlq_rows(self, job_id: str, *, error_code: str | None = None,
++                     stage: str | None = None, dlq_ids: list[str] | None = None) -> list[dict]:
++        where = ["job_id=?"]
++        args: list[Any] = [job_id]
++        if error_code:
++            where.append("error_code=?")
++            args.append(error_code)
++        if stage:
++            where.append("stage=?")
++            args.append(stage)
++        if dlq_ids:
++            ph = ",".join("?" for _ in dlq_ids)
++            where.append(f"dlq_id IN ({ph})")
++            args.extend(dlq_ids)
++        wsql = " WHERE " + " AND ".join(where)
++        with self._lock:
++            rows = self.conn.execute(f"SELECT * FROM dlq{wsql} ORDER BY created_at, dlq_id", args).fetchall()
++        return [self._dlq_row(r) for r in rows]
++
++    def bump_dlq_attempt(self, dlq_id: str) -> None:
++        with self._lock, self.conn:
++            self.conn.execute("UPDATE dlq SET replay_attempts=replay_attempts+1 WHERE dlq_id=?", (dlq_id,))
++
++    def mark_dlq_replayed(self, dlq_id: str) -> None:
++        with self._lock, self.conn:
++            self.conn.execute("UPDATE dlq SET replayed=1, replay_attempts=replay_attempts+1 WHERE dlq_id=?",
++                              (dlq_id,))
++
++    def apply_replay_result(
++        self,
++        job_id: str,
++        *,
++        resolved_records: list[dict],
++        delta_valid: int,
++        delta_dup: int,
++        delta_dlq: int,
++        aggregates: dict[tuple[str, str], tuple[str, int, float, float, float]],
++        new_dedup_event_ids: Iterable[str],
++        replayed_dlq_ids: list[str],
++        advanced_parts: int,
++    ) -> None:
++        ts = now_iso()
++        ids = list(new_dedup_event_ids)
++        with self._lock, self.conn:
++            if ids:
++                self.conn.executemany(
++                    "INSERT OR IGNORE INTO dedup(job_id,event_id) VALUES(?,?)",
++                    [(job_id, e) for e in ids],
++                )
++            for (dev, metric), (unit, cnt, mn, mx, sm) in aggregates.items():
++                self.conn.execute(
++                    "INSERT INTO aggregates(job_id,device_id,metric,unit,count,min,max,sum)"
++                    " VALUES(?,?,?,?,?,?,?,?)"
++                    " ON CONFLICT(job_id,device_id,metric) DO UPDATE SET"
++                    " count=count+excluded.count, min=min(min,excluded.min),"
++                    " max=max(max,excluded.max), sum=sum+excluded.sum",
++                    (job_id, dev, metric, unit, cnt, mn, mx, sm),
++                )
++            for did in replayed_dlq_ids:
++                self.conn.execute(
++                    "UPDATE dlq SET replayed=1, replay_attempts=replay_attempts+1 WHERE dlq_id=?", (did,))
++            self.conn.execute(
++                "UPDATE jobs SET valid_records=valid_records+?, duplicate_records=duplicate_records+?,"
++                " dlq_records=dlq_records+?, next_part=next_part+?, updated_at=? WHERE job_id=?",
++                (delta_valid, delta_dup, delta_dlq, advanced_parts, ts, job_id),
++            )
++        _ = resolved_records  # records already persisted to object store by caller
++
++    def close(self) -> None:
++        try:
++            self.conn.close()
++        except Exception:
++            pass
