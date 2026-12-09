@@ -1,8 +1,8 @@
-# 全渠同频 · OmniSync Ops（`omnisync-ops-xiaonuo` · `xiaonuo-v3.0`）
+# 全渠同频 · OmniSync Ops（`omnisync-ops-xiaonuo` · `1.0.0`）
 
 > **一句话定位**：脱胎于真实多渠道线上零售库存同步交付项目与近百次生产救火演进历史，通过 **「第一阶段：后端核心引擎与运维 API 从零搭建」→「第二阶段：线上去剧透 6 大突发事故热修（含按仓/店合批反 N+1、504 未知写回执幂等与中途崩溃迁移恢复）+ 崩溃现场 14 项跨模块深层暗病取证与 9 处跨表脏库外科修复」** 的双阶段闭环，同步检验大模型的**分布式后端构建演进能力**与**生产深度 Debug 能力**。
 
-当前赛制版本为 `xiaonuo-v3.0`；纯 Python 标准库 + SQLite 零外部依赖同仓闭环运行。最新成绩见 [`leaderboard/scores.md`](leaderboard/scores.md)，智能体进场请先阅读 [`AGENTS.md`](AGENTS.md) 第 0 节认领身份。
+当前赛制版本为 `1.0.0`；纯 Python 标准库 + SQLite 零外部依赖同仓闭环运行。最新成绩见 [`leaderboard/scores.md`](leaderboard/scores.md)，智能体进场请先阅读 [`AGENTS.md`](AGENTS.md) 第 0 节认领身份。
 
 ---
 

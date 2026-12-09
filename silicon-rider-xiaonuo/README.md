@@ -2,7 +2,7 @@
 
 > **一句话**：让大模型在一座会动的模拟城市里跑一班 8 小时外卖（06:00–14:00）——在时间、电量、载重、时限，以及“不知道下一单从哪来”的限制下，看谁能像老骑手一样既多赚钱、又不把单搞砸。
 
-当前赛制版本为 `xiaonuo-v1.5`；底层模拟引擎为第三方 MIT 组件（`src/engine/`，未改动核心逻辑）。最新成绩见 [`leaderboard/scores.md`](leaderboard/scores.md)。
+当前赛制版本为 `1.0.0`；底层模拟引擎为第三方 MIT 组件（`src/engine/`，未改动核心逻辑）。最新成绩见 [`leaderboard/scores.md`](leaderboard/scores.md)。
 
 ---
 

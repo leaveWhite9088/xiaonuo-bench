@@ -185,7 +185,7 @@ def finalize_all(
         lines = [
             "# 《遗留救火 · 复杂暗病排障基准》排行榜",
             "",
-            f"> 更新时间：{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%SZ')}  ｜  评分制：A(62, 二次方梯度) + B(扣分闸门) + C(12) + T(6) + D(20) = 100",
+            f"> 当前版本：`1.0.0`  ｜  更新时间：{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%SZ')}  ｜  评分制：A(62, 二次方梯度) + B(扣分闸门) + C(12) + T(6) + D(20) = 100",
             "",
             "## 总榜（按模型总分均值排名）",
             "",

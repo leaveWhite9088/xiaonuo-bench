@@ -3,7 +3,7 @@
 > D 层视觉审美、异步工作台体贴度与前端工程思想评分（30 分）由独立评委审阅匿名盲评包后通过 `judge_submit.py` 追加至中心日志 `leaderboard/reviews.jsonl`；
 > A/B/C 异步竞态压测与物理可用性客观分（70 分）在评委盲评全部完成后，由 `finalize.py` 现场统一拉起无头浏览器执行三波确定性标准剧本测量合成。
 >
-> **当前版本：`xiaonuo-v4.0`**（历史 `xiaonuo-v3.0`、`xiaonuo-v2.0` 与 `xiaonuo-v1.0` 归档榜单及全量留档分别见 `leaderboard/archive/xiaonuo-v3.0/scores.md`、`leaderboard/archive/xiaonuo-v2.0/scores.md` 与 `leaderboard/archive/xiaonuo-v1.0/scores.md`）。
+> **当前版本：`1.0.0`**。
 
 ## 赛制口径
 

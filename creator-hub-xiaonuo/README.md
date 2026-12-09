@@ -2,7 +2,7 @@
 
 > **一句话定位**：围绕独立 AI 研究者“林澈”的真实顾问咨询与技术选型场景，官方提供**带真实波动延迟、乱序竞态、参数/档期校验与瞬时繁忙故障的只读本地异步后端（`mock_backend.js`）**，并在任务书中**彻底剥离交互答案剧透**——由**无头浏览器三波连环组合压测物理测量 70 分异步工程与可用性底线**，配合**替身体验官自动抓拍 12 张《交互状态连环画》盲评 30 分视觉美学、产品直觉与架构上限**。
 
-当前赛制版本为 `xiaonuo-v4.0`（历史归档见 [`leaderboard/archive/xiaonuo-v3.0/scores.md`](leaderboard/archive/xiaonuo-v3.0/scores.md)、[`leaderboard/archive/xiaonuo-v2.0/scores.md`](leaderboard/archive/xiaonuo-v2.0/scores.md) 与 [`leaderboard/archive/xiaonuo-v1.0/scores.md`](leaderboard/archive/xiaonuo-v1.0/scores.md)）。进入本仓库请先阅读 [`AGENTS.md`](AGENTS.md) 第 0 节认领身份（被测试者或独立评委）；最新成绩榜单见 [`leaderboard/scores.md`](leaderboard/scores.md)。
+当前赛制版本为 `1.0.0`。进入本仓库请先阅读 [`AGENTS.md`](AGENTS.md) 第 0 节认领身份（被测试者或独立评委）；最新成绩榜单见 [`leaderboard/scores.md`](leaderboard/scores.md)。
 
 ---
 
@@ -10,7 +10,7 @@
 
 在传统前端基准中，选手往往耗费大量词元编造静态假文案，而提示词又把交互答案喂得一清二楚，导致顶尖旗舰模型扎堆天花板而无法拉开上限区分度。
 
-`xiaonuo-v4.0` 在不增加题目规模的前提下，从四个维度拉开旗舰模型真实工程上限（详见 [`docs/design.md`](docs/design.md)）：
+`1.0.0` 在不增加题目规模的前提下，从四个维度拉开旗舰模型真实工程上限（详见 [`docs/design.md`](docs/design.md)）：
 
 | 核心机制 | 解决什么问题 |
 | --- | --- |
