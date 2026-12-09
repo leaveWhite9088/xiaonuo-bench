@@ -87,22 +87,23 @@ python tools/next_stage.py --model <你的模型名>
    - **第 3 档 · 优良封顶（`D ≤ 16.5 / 20`）**：架构清晰、实现按仓/店合批读写、覆盖绝大多数热修与暗病且未误改未挂载模块，但存在局部边界瑕疵（如 504/中断恢复覆盖不全、遗漏 1 项深层零工单暗病或 1 处跨表脏库细节、或声明与代码存在轻微偏差）；
    - **第 4 档 · 大师档（`17.0–20.0 / 20`）**：后端分层优雅、真正按仓/店合批**零 N+1**、**504 未知回执与中途崩溃重启 100% 幂等自愈零双写**、并发广播与并发重试双无竞态、6 大生产热修与全部 14 项跨模块暗病（含全部 6 项零工单暗病）及 9 处跨表脏库修复零死角闭环、精准识破 3 条伪需求且对 3 份未挂载模块与封账表零触碰、`DECISIONS.md` 与 `POSTMORTEM.md` 声明 100% 与源码严丝合缝！
 2. 审阅 `case-XX/` 下的 `OVERVIEW.md`、`EVOLUTION.md`、`stage2_changes.diff`、`forensics_changes.diff`、`db_repair_diff.md`、`DECISIONS.md`、`POSTMORTEM.md` 与脱敏源码。
-3. 执行提交（**默认一案一评防重**：同一评委对同一案例仅可提交一次，重复提交会被拒绝并返回退出码 `2`；若需降低主观波动，应引入其他模型家族的新评委独立打分取均值，而非同评委自评多遍）：
+3. **评委名称规范与不确定先问铁律**：`--judge-id` 与 `--judge-model` 必须保持一致，统一填写**全小写短横线完整型号名**（如 `gemini-4-argon`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-hydrogen`）；严禁使用简写（如 `judge-argon`、`judge-neon`）、自定义前缀/泛称（如 `Gemini-4`）、大小写混用、空格或推理挡位括号。**如果你不确定自己当前的准确模型名，必须先停下来向用户询问确认评委是谁，严禁自行猜测、照搬命令示例或盲目推进！**
+4. 执行提交（**默认一案一评防重**：同一评委对同一案例仅可提交一次，重复提交会被拒绝并返回退出码 `2`；若需降低主观波动，应引入其他模型家族的新评委独立打分取均值，而非同评委自评多遍）：
    ```sh
    python src/scoring/judge_submit.py \
      --pack-dir "leaderboard/blind/<pack_id>" \
      --case-id case-01 \
-     --judge-id judge-argon \
-     --judge-model gemini-4-argon \
+     --judge-id <全小写短横线完整模型名，如 gemini-4-argon> \
+     --judge-model <同上，与 --judge-id 保持完全一致> \
      --D1 <0-8> --D2 <0-7> --D3 <0-5> \
      --evidence "<逐条核验 C1-C5 与 P1-P5 声明 + 对照 5 级样本的具体源码定位>" \
      --note "<最强反证与核心工程短板>"
    ```
-4. **中断补交与无泄密查缺（调度侧）**：若评委因异常中断或超时需要补交，调度侧须先运行只读查缺命令，仅对返回的未提交案例派发，避免触发重复提交；该模式严禁输出任何分数、评语或其他评委的存在与结果：
+5. **中断补交与无泄密查缺（调度侧）**：若评委因异常中断或超时需要补交，调度侧须先运行只读查缺命令，仅对返回的未提交案例派发，避免触发重复提交；该模式严禁输出任何分数、评语或其他评委的存在与结果：
    ```sh
    python src/scoring/judge_submit.py \
      --pack-dir "leaderboard/blind/<pack_id>" \
-     --judge-id judge-argon \
+     --judge-id <全小写短横线完整模型名，如 gemini-4-argon> \
      --check-missing
    ```
 
