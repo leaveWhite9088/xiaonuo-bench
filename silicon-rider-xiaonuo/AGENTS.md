@@ -117,6 +117,8 @@ python src/scoring/judge_pack.py --model <名>
 {"toolName":"search_nearby_battery_stations","parameters":{"radius":8}}
 ```
 
+- 环境共提供 **13 个可用工具**（完整工具清单与参数说明可通过 `help` 工具自行查询，查询类工具不推进模拟时间）。
+
 - 特殊命令（不是 JSON）：`status` = 重打完整状态（不计轮数）；`quit` = 提前收工（记为 `model_stopped_early`，一般不要用）。
 
 ### 必须记住的六条规则
@@ -232,9 +234,10 @@ python src/scoring/finalize.py --model <名> \
 ### 4.1 中心化追加评审、默认防重与显式纠错
 
 - 所有评分只通过 `judge_submit.py` 追加到 `leaderboard/reviews.jsonl`，不得手改历史行。
+- **评委名称规范与不确定先问铁律**：`--judge-id` 与 `--judge-model` 必须保持一致，统一填写**全小写短横线完整型号名**（如 `gemini-4-argon`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-hydrogen`）；严禁使用简写（如 `judge-argon`）、自定义前缀或缺失子型号的泛称（如 `gemini-4-judge`、`Gemini-4`）、大小写混用、空格或推理挡位括号。**如果你不确定自己当前的准确模型名，必须先停下来向用户询问确认评委是谁，严禁自行猜测、照搬示例或盲目推进！**
 - **默认一案一评防重（宽容评委归一化）**：同一评委对同一 `(pack_id, case_id)` 默认仅接受一次提交，重复提交会被 `judge_submit.py` 直接拒绝（退出码 2）。评委标识自动按宽容指纹归并（忽略大小写、分隔符、日期戳、角色前后缀与数字位置，例如 `judge-gemini-4-argon`、`gemini-4-argon`、`gemini4-argon`、`geminiargon4` 均识别为同一评委，并同时校验非人工评委模型以防换名重评）。
 - **仅人工显式纠错时放行更正**：确需更正误判或锚点调整时，须由汇总/运维侧显式传入 `--allow-override --override-reason "<原因>"` 追加更正记录（审计日志同时记录 `override_reason` 与 `supersedes_review_id`）；盲评结果绝不缓存，每次运行 `finalize.py` 均实时重新读取日志并按 `(pack_id, case_id, judge_id)` 采用最新一条合成总分，无需等待客观探针重跑。
-- **无泄密缺案查询**：调度侧若遇到评委异常中断，补派前可运行 `python src/scoring/judge_submit.py --pack-dir <包目录> --judge-id <评委ID> --check-missing` 只读获取该评委缺失的 case 编号（绝不输出任何分数或其他评委信息），仅补评缺失案例。
+- **无泄密缺案查询**：调度侧若遇到评委异常中断，补派前可运行 `python src/scoring/judge_submit.py --pack-dir <包目录> --judge-id <全小写短横线完整模型名，如 gemini-4-argon> --check-missing` 只读获取该评委缺失的 case 编号（绝不输出任何分数或其他评委信息），仅补评缺失案例。
 - `judge_submit.py` 只校验并追加，不显示其他评委的评分；盲评包 README/RUBRIC/SUBMIT 都明确要求评委不要查看中心日志。
 - 评委人数不固定，可以分批到位；后到评委不得查看先到评委的评分。如需降低主观波动，应引入不同模型家族的新评委（使用不同 `--judge-id`）取均值，而非让同一评委重复打分。
 - 汇总时用 `review_merge.py` 查看聚合，或用 `leaderboard/finalize.py`（底层调用 `src/scoring/finalize.py`）直接合成出榜。

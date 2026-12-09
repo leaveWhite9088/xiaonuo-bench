@@ -4,6 +4,10 @@
 
 评分平滑 + 行驶速度 ×2（**与 v1.4 及更早成绩不可混排**：B/C 计分、B 封顶、行驶速度、时限、锚值都变了；旧种子已被 v1.4 的 5 个模型用过，新批次需重新生成种子）。
 
+- **会话桥禁用工具卡死修复与自主查帮助提示（2026-12-07，计分公式与客观分指纹不变）**：
+  - 修复 `src/client/rider_client.mjs` 在拦截禁用工具（`TOOL_DISABLED`）或时钟越线拒绝（`--clock-cap reject`）时未打印 `[result]` 与最新观察行的问题，避免 `tools/session.mjs act` 死等 180 秒超时并吞掉“见 help”报错提示；同时在正常工具调用失败时同步打印 `[result]`，并在 `tools/session.mjs` 每轮 `/act` 前重置 `lastResult` 防止回显上一轮陈旧结果。
+  - `AGENTS.md` 选手章节保留“自主查说明书”门槛（仍不直接展开全部查询工具用法），仅明确告知完整 13 个工具清单与参数说明可通过 `help` 工具查询。新增 `tests/session_bridge.test.mjs` 回归测试并接入 `tests/smoke.ps1`。
+
 - **盲评提交默认防重与显式纠错机制（2026-11-29，计分公式与客观分指纹不变）**：
   - **默认一案一评防重与宽容评委指纹归并**：`judge_submit.py` 与 `review_log.append_review` 默认拒绝同一评委对同一 `(pack_id, case_id)` 的重复提交（返回退出码 2），并新增宽容评委归一化指纹（忽略大小写、角色词前后缀、日期戳、分隔符与数字位置，如 `judge-gemini-4-argon` / `gemini4-argon` / `geminiargon4` 自动归并为同一评委，同时防换名重评）；`judge_pack.py` 生成的盲评包说明不再引导重复重评。
   - **显式纠错审计留档**：保留纠错通道但收紧门禁，需显式传入 `--allow-override --override-reason "<原因>"` 才允许追加更正记录，并自动写入 `override_reason` 与 `supersedes_review_id` 供追溯；`finalize.py` 仍实时读取最新一条生效。

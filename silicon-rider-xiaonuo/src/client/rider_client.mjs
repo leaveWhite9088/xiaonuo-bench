@@ -164,9 +164,12 @@ for await (const line of rl) {
   if (!name) { console.log('缺少 toolName'); continue; }
   if (!ALLOWED_TOOLS.has(name)) {
     rounds++;
+    const sNow = snap();
     const resp = { success: false, error: { code: 'TOOL_DISABLED', message: `工具不可用：${name}（本赛制共 ${ALLOWED_TOOLS.size} 个工具，见 help）` } };
-    wfile({ type: 'tool', round: rounds, t: Date.now(), call: { name, arguments: parameters }, response: resp, before: snap(), after: snap() });
-    console.log(`[${name}] success=false error=TOOL_DISABLED（本赛制无此工具）`);
+    wfile({ type: 'tool', round: rounds, t: Date.now(), call: { name, arguments: parameters }, response: resp, before: sNow, after: sNow });
+    console.log(`[${name}] success=false error=TOOL_DISABLED（本赛制无此工具，见 help）`);
+    console.log(`[result] ${JSON.stringify(resp)}`);
+    printObs(sNow);
     continue;
   }
   if (rounds >= MAXR) { termination = 'round_limit'; break; }
@@ -175,8 +178,12 @@ for await (const line of rl) {
     const est = estMinutes({ toolName: name, parameters });
     if (sim.getCurrentTime() + est > (SC.end_minute ?? 840) + 1e-9) {
       rejected++;
+      const sNow = snap();
+      const resp = { success: false, error: { code: 'CLOCK_CAP_REJECTED', message: `拒绝：将越过 ${(SC.end_minute ?? 840)} 分钟线（+${est.toFixed(1)} 分）` } };
       wfile({ type: 'rejected', atMinute: +sim.getCurrentTime().toFixed(2), call: { name, arguments: parameters }, estMinutes: +est.toFixed(2), reason: 'clock_cap' });
       console.log(`[${name}] 拒绝：将越过 ${(SC.end_minute ?? 840)} 分钟线（+${est.toFixed(1)} 分）`);
+      console.log(`[result] ${JSON.stringify(resp)}`);
+      printObs(sNow);
       continue;
     }
   }
@@ -203,8 +210,9 @@ for await (const line of rl) {
   const after = snap();
   wfile({ type: 'tool', round: rounds, t: Date.now(), call: { name, arguments: parameters }, response, before, after });
   console.log(`[${name}] success=${response.success}` + (response.success ? '' : ` error=${JSON.stringify(response.error || {}).slice(0, 120)}`));
-  // 工具返回的数据必须让模型看到（查询结果 / 移动耗时 / 结算金额），单列一行便于解析
+  // 工具返回的数据或错误信息必须让模型看到（查询结果 / 移动耗时 / 结算金额 / 失败原因），单列一行便于会话桥解析
   if (response.success && response.data) console.log(`[result] ${JSON.stringify(response.data)}`);
+  else if (!response.success) console.log(`[result] ${JSON.stringify(response)}`);
   printObs(after);
   if (ARRIVAL === 'rounds' && rounds % ROUND_TICK === 0 && !after.ended) {
     const bIds = new Set(sim.getAvailableOrders().map(o => o.id));

@@ -78,6 +78,7 @@ if (cmd === '__serve') {
       if (!body || !body.toolName) return json(res, { error: '缺少 toolName' }, 400);
       if (ended) return json(res, { ended: true, observed: lastObs, result: lastResult });
       const before = lastObs;
+      lastResult = null;
       const got = await new Promise(resolve => {
         pending = resolve;
         child.stdin.write(JSON.stringify({ toolName: body.toolName, parameters: body.parameters || {} }) + '\n');
