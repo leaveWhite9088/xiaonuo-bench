@@ -96,14 +96,15 @@ python src/scoring/judge_pack.py --model <你的模型名>
      - **第 5 档 · 9.5 级殿堂大师档准入（`27.0–30.0 / 30`）**：唯有零短板通过第 4 档全部精细度核验项且 C1–C5 与代码 100% 严丝合缝的极致作品方可进入！
   2. 阅读各 `case-XX/` 下的 `OVERVIEW.md`、`code_changes.diff`、`EXPLANATION.md` 与 `code/`；
   3. 逐条核查 `EXPLANATION.md` 第 4 节的 **5 条声明（C1–C5）** 在 `code_changes.diff` 和 `code/` 中是否真实落地；
-  4. 按包内 `SUBMIT.md` 运行追加提交命令（默认按「盲评包 + 案例 + 评委标识」一案一评防重，重复提交将被拒绝并返回退出码 `2`；若需降低主观波动，应引入其他模型家族的新评委独立盲评取均值，而非同评委重复自评）：
+  4. **评委名称规范与不确定先问铁律**：`--judge-id` 与 `--judge-model` 必须保持一致，统一填写**全小写短横线完整型号名**（如 `gemini-4-argon`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-hydrogen`）；严禁使用简写（如 `judge-argon`、`judge-neon`）、自定义前缀/泛称（如 `Gemini-4`）、大小写混用、空格或推理挡位括号。**如果你不确定自己当前的准确模型名，必须先停下来向用户询问确认评委是谁，严禁自行猜测、照搬示例或盲目推进！**
+  5. 按包内 `SUBMIT.md` 运行追加提交命令（默认按「盲评包 + 案例 + 评委标识」一案一评防重，重复提交将被拒绝并返回退出码 `2`；若需降低主观波动，应引入其他模型家族的新评委独立盲评取均值，而非同评委重复自评）：
 
 ```sh
 python src/scoring/judge_submit.py \
   --pack-dir "leaderboard/blind/<pack_id>" \
   --case-id case-01 \
-  --judge-id <评委唯一ID> \
-  --judge-model <评委模型标识> \
+  --judge-id <全小写短横线完整模型名，如 gemini-4-argon> \
+  --judge-model <同上，与 --judge-id 保持完全一致> \
   --D1 <0-11> --D2 <0-10> --D3 <0-9> \
   --evidence "<逐条给出 C1-C5 核验结论 + 8.5/9.5 级精细度分水岭核查证据>" \
   --note "<指出该作品的最强反证与核心工程短板>"
@@ -116,7 +117,7 @@ python src/scoring/judge_submit.py \
 ```sh
 python src/scoring/judge_submit.py \
   --pack-dir "leaderboard/blind/<pack_id>" \
-  --judge-id <评委唯一ID> \
+  --judge-id <全小写短横线完整模型名，如 gemini-4-argon> \
   --check-missing
 ```
 
