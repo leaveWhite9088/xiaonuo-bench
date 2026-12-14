@@ -39,6 +39,10 @@ class DuplicateReviewError(ReviewLogError):
     pass
 
 
+class OverwriteReasonRequiredError(ReviewLogError):
+    pass
+
+
 _DATE_TOKEN_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}[-_.]?(?:0[1-9]|1[0-2])[-_.]?(?:0[1-9]|[12]\d|3[01])(?!\d)")
 _ROLE_WORD_RE = re.compile(
     r"(?:^|[-_.\s/()（）]+)(?:judge|reviewer|evaluator|eval|blind|盲评|评委|评审)(?=$|[-_.\s/()（）]+)",
@@ -245,10 +249,8 @@ def missing_cases_for_judge(
     return {
         "pack_id": pid,
         "judge_id": jid,
-        "judge_key": canonical_judge_key(jid),
-        "total_cases": len(case_ids),
-        "submitted_cases": submitted,
-        "missing_cases": missing,
+        "submitted": submitted,
+        "missing": missing,
     }
 
 
@@ -291,7 +293,25 @@ def aggregate_reviews(reviews: list[dict], mode: str = "mean") -> list[dict]:
     return out
 
 
-def append_review(log_path, record: dict, reject_duplicate: bool = False, return_prior_count: bool = False):
+def append_review(
+    log_path,
+    record: dict,
+    *,
+    allow_overwrite: bool = False,
+    overwrite_reason: str | None = None,
+    return_prior_count: bool = False,
+):
+    has_reason_arg = overwrite_reason is not None
+    reason_clean = (overwrite_reason or "").strip()
+    if allow_overwrite and not reason_clean:
+        raise OverwriteReasonRequiredError(
+            "启用 --allow-overwrite 覆盖更正时，必须提供非空的 --overwrite-reason 原因说明。"
+        )
+    if (not allow_overwrite) and has_reason_arg:
+        raise OverwriteReasonRequiredError(
+            "传入 --overwrite-reason 时，必须同时传入 --allow-overwrite 显式启用覆写纠错。"
+        )
+
     path = Path(log_path or DEFAULT_LOG)
     rec = dict(record)
     rec.setdefault("schema_version", SCHEMA_VERSION)
@@ -305,18 +325,26 @@ def append_review(log_path, record: dict, reject_duplicate: bool = False, return
     with _file_lock(path):
         existing = read_reviews(path)
         priors = [
-            x
-            for x in existing
+            (idx, x)
+            for idx, x in enumerate(existing)
             if x.get("pack_id") == rec["pack_id"]
             and x.get("case_id") == rec["case_id"]
             and is_same_judge(x, rec)
         ]
         prior_count = len(priors)
-        if reject_duplicate and prior_count > 0:
+        if prior_count > 0 and not allow_overwrite:
             raise DuplicateReviewError(
-                f"该评委（归一化标识 {canonical_judge_key(rec['judge_id'])}）已提交过 pack={rec['pack_id']} case={rec['case_id']}；"
-                "如需覆盖重评请去掉 --reject-duplicate。"
+                f"重复提交拦截：该评委（归一化标识 {canonical_judge_key(rec['judge_id'])}）"
+                f"已提交过 pack={rec['pack_id']} case={rec['case_id']}（默认禁止重复提交）。"
             )
+        if allow_overwrite:
+            rec["overwrite_reason"] = reason_clean
+            if prior_count > 0:
+                latest_idx, latest_prior = priors[0]
+                for p_idx, p_rec in priors[1:]:
+                    if _is_newer_or_same(p_rec, p_idx, latest_prior, latest_idx):
+                        latest_idx, latest_prior = p_idx, p_rec
+                rec["supersedes_review_id"] = latest_prior["review_id"]
         with path.open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
             f.flush()

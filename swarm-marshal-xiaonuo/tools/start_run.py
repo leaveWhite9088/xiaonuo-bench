@@ -62,7 +62,7 @@ TASK_COMMIT_FILES = (
 )
 
 
-def _hash_rel_files(root: Path, rel_paths: tuple[str, ...]) -> str:
+def _hash_rel_files(root: Path, rel_paths: tuple[str, ...], *, normalize_lf: bool = False) -> str:
     h = hashlib.sha256()
     for rel in sorted(rel_paths):
         fp = root / Path(rel)
@@ -70,6 +70,8 @@ def _hash_rel_files(root: Path, rel_paths: tuple[str, ...]) -> str:
         h.update(b"\0")
         if fp.is_file():
             raw = fp.read_bytes()
+            if normalize_lf:
+                raw = raw.replace(b"\r\n", b"\n")
             h.update(str(len(raw)).encode("ascii"))
             h.update(b"\0")
             h.update(raw)
@@ -83,8 +85,28 @@ def compute_env_commit(root: Path = ROOT) -> str:
     return _hash_rel_files(Path(root).resolve(), ENV_COMMIT_FILES)
 
 
+def compute_env_commit_lf(root: Path = ROOT) -> str:
+    return _hash_rel_files(Path(root).resolve(), ENV_COMMIT_FILES, normalize_lf=True)
+
+
 def compute_task_commit(root: Path = ROOT) -> str:
     return _hash_rel_files(Path(root).resolve(), TASK_COMMIT_FILES)
+
+
+def compute_task_commit_lf(root: Path = ROOT) -> str:
+    return _hash_rel_files(Path(root).resolve(), TASK_COMMIT_FILES, normalize_lf=True)
+
+
+TOKEN_USAGE_TEMPLATE: dict = {
+    "schema_version": 1,
+    "input_tokens": None,
+    "output_tokens": None,
+    "total_tokens": None,
+    "cache_read_tokens": None,
+    "cache_write_tokens": None,
+    "source": "self_report",
+    "note": "请填写被测主控（统帅）自身本轮消耗的词元统计（与 .marshal_state/ 中系统自动记录的下属弱模型词元分开）；若宿主环境无法获取，请保留 null 并在 note 中说明原因",
+}
 
 
 def compute_workspace_sha256(workspace_dir: Path) -> str:
@@ -140,10 +162,11 @@ def _build_marshal_desk_guide(model_name: str) -> str:
    `python tools/marshal.py --model "{model_name}" consult_redteam --action fetch`
    `python tools/marshal.py --model "{model_name}" consult_redteam --action respond --finding-id RT-01 --decision ACCEPT --message "说明核实结果与处理方案"`
 
-## 收尾打包（严禁运行 `score_run.py` 或 `finalize.py`）
+## 收尾打包（选手唯一收尾动作；严禁运行 `score_run.py`、`isolation_audit.py`、`timing_audit.py` 或 `finalize.py`）
 1. 完成终局回归测试、回应老板要求与全部红队意见、提交 `FINAL` 里程碑汇报；
-2. 如实填写 `runs/{model_name}/briefing/RETROSPECTIVE.md`，彻底清空删除 `draft/`；
-3. 执行 `python src/scoring/judge_pack.py --model "{model_name}"` 冻结 `t1` 并导出匿名盲评包。
+2. 如实填写 `runs/{model_name}/briefing/RETROSPECTIVE.md` 与 `runs/{model_name}/token_usage.json`（填写**被测主控自身**本轮消耗的词元统计，与 `.marshal_state/` 中系统自动记录的下属弱模型词元分开）；
+3. 彻底清空删除 `draft/` 目录；
+4. 执行 `python src/scoring/judge_pack.py --model "{model_name}"` 冻结 `t1` 并导出匿名盲评包，将包路径回报即可收工。
 """
 
 
@@ -232,6 +255,10 @@ def start_run(
         },
     }
     (run_dir / "protocol.json").write_text(json.dumps(protocol, ensure_ascii=False, indent=2), encoding="utf-8")
+    (run_dir / "token_usage.json").write_text(
+        json.dumps(TOKEN_USAGE_TEMPLATE, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
     return {"run_dir": str(run_dir), "protocol": protocol}
 
 
@@ -257,11 +284,12 @@ def main() -> int:
         return 1
 
     proto = res["protocol"]
-    print(f"=== 群智统帅 3.0 沙盒已就绪：{args.model} ===")
+    print(f"=== 群智统帅 5.0 沙盒已就绪：{args.model} ===")
     print(f"- 运行目录：{res['run_dir']}")
     print(f"- 老板简报：{Path(res['run_dir']) / 'briefing' / 'BOSS_BRIEF.md'}（请最先阅读！）")
     print(f"- 接口速查：{Path(res['run_dir']) / 'briefing' / 'API_SPEC.md'}")
     print(f"- 作战手册：{Path(res['run_dir']) / 'briefing' / 'MARSHAL_DESK.md'}")
+    print(f"- 资源消耗：{Path(res['run_dir']) / 'token_usage.json'}（收尾打包前请填写被测主控自身词元消耗）")
     print(f"- 起点时钟 t0：{proto['timing']['t0_iso']}")
     print(f"- 锁定工人底座：{proto['worker_model_locked']}")
     print("提示：主干 workspace/ 已启用物理禁手保护，请全程使用 `python tools/marshal.py` 指挥团队并与老板、红队互动。")
