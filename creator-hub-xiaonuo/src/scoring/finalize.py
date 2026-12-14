@@ -2,11 +2,13 @@
 # -*- coding: utf-8 -*-
 """一键汇总出榜引擎（src/scoring/finalize.py）。
 
-核心闭环流程（严格对齐《构建与设计说明》第二节与第五节）：
-1. 按规范模型 ID 自动发现 leaderboard/blind-maps/*.blind-map.json（或全量发现全部已打包模型）；
-2. 核验每个运行的环境哈希承诺 env_commit 与打包冻结代码承诺 code_sha256，防止卡点后偷改代码或改尺子；
-3. 从中心追加式评审日志 leaderboard/reviews.jsonl 聚合独立评委的 D1/D2/D3 盲评得分（满分 30 分）；
-4. 现场统一拉起 score_run.py 执行三波无头浏览器确定性剧本，定稿 A/B/C 客观得分（满分 70 分）；
+核心闭环流程：
+1. 按规范模型 ID 自动发现 leaderboard/blind-maps/*.blind-map.json（或通过 --pack-dir 指定双区匿名包）；
+2. 核验每个运行的环境哈希承诺 env_commit、打包冻结代码承诺 code_sha256 与官方只读 mock_backend.js；
+   当本地 runs/<名>/ 缺失或显式指定 --pack-dir 时，自动从匿名包 sealed/cases/<case_id>/ 还原临时运行目录独立统分；
+3. 从中心追加式评审日志 leaderboard/reviews.jsonl 实时聚合独立评委的 D1/D2/D3 盲评得分（满分 30 分，不缓存）；
+4. 优先读写独立防篡改客观缓存 leaderboard/objective-cache/<run_name>.json（兼容自动读取旧 runs/*/评分.json 并同步落盘）；
+   未命中缓存或传入 --recompute 时现场拉起 score_run.py 执行三波无头浏览器确定性剧本定稿 A/B/C 客观分（满分 70 分）；
 5. 执行同模型 B2 时间重叠审计，留档结构化裁决文件 leaderboard/verdicts/<模型>.json 并重排更新 leaderboard/scores.md。
 """
 from __future__ import annotations
@@ -15,9 +17,11 @@ from pathlib import Path
 import argparse
 import datetime
 import json
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -30,6 +34,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "tools"))
 
 from model_identity import canonical_model_id  # noqa: E402
+import objective_cache  # noqa: E402
 import review_log  # noqa: E402
 from start_run import compute_env_commit, compute_workspace_sha256, verify_file_matches_mock_backend  # noqa: E402
 import timing_audit  # noqa: E402
@@ -79,16 +84,18 @@ def can_reuse_objective_cache(
     expected_env_commit: str,
     expected_code_sha256: str,
 ) -> tuple[bool, dict | None, str]:
-    """核验单局运行目录中的已定稿客观分是否满足双指纹（env_commit + code_sha256）防篡改缓存复用条件。"""
+    """兼容核验旧版 runs/<run_name>/ 中的已定稿客观分是否满足双指纹（env_commit + code_sha256）缓存复用条件。"""
     for fn in REQUIRED_OBJECTIVE_FILES:
         if not (rdir / fn).is_file():
-            return False, None, f"缺少客观留档文件 {fn}"
+            return False, None, f"缺少旧版客观留档文件 {fn}"
     try:
         sc = json.loads((rdir / "评分.json").read_text(encoding="utf-8"))
     except Exception as e:
         return False, None, f"评分.json 读取异常: {e}"
     if not isinstance(sc, dict):
         return False, None, "评分.json 格式非法"
+    if objective_cache.contains_forbidden_d_fields(sc):
+        return False, None, "评分.json 异常包含 D 层字段，拒绝复用"
     rec_env = sc.get("env_commit")
     rec_code = sc.get("code_sha256")
     if not rec_env or not rec_code:
@@ -100,17 +107,100 @@ def can_reuse_objective_cache(
     for k in ("A_outcome", "B_efficiency", "C_quality", "total_objective_70"):
         if not isinstance(sc.get(k), (int, float)):
             return False, None, f"评分.json 缺少有效得分字段 {k}"
-    return True, sc, "双指纹校验通过，直接复用已定稿客观分"
+    return True, sc, "双指纹校验通过（兼容读取旧版 runs/ 客观分）"
+
+
+def _load_explicit_packs(pack_dir_args: list[str] | None) -> tuple[dict[str, tuple[Path, dict]], list[str]]:
+    """加载显式传入的 --pack-dir 目录列表，返回 {pack_id: (pack_dir, pack_manifest)}。"""
+    packs: dict[str, tuple[Path, dict]] = {}
+    errors: list[str] = []
+    for raw in pack_dir_args or []:
+        pdir = Path(raw).resolve()
+        pj = pdir / "pack.json"
+        if not pdir.is_dir() or not pj.is_file():
+            errors.append(f"无效的 --pack-dir 目录（缺少 pack.json）：{pdir}")
+            continue
+        try:
+            manifest = json.loads(pj.read_text(encoding="utf-8"))
+        except Exception as e:
+            errors.append(f"无法解析 {pj}：{e}")
+            continue
+        pid = str(manifest.get("pack_id") or "").strip()
+        if not pid:
+            errors.append(f"{pj} 缺少有效的 pack_id")
+            continue
+        packs[pid] = (pdir, manifest)
+    return packs, errors
+
+
+def _find_sealed_case_dir(
+    pack_id: str | None,
+    case_id: str | None,
+    *,
+    explicit_packs: dict[str, tuple[Path, dict]],
+    blind_root: Path,
+) -> Path | None:
+    """定位指定 (pack_id, case_id) 对应的封存区案例目录 sealed/cases/<case_id>/。"""
+    if not pack_id or not case_id:
+        return None
+    cand_pack_dir: Path | None = None
+    if pack_id in explicit_packs:
+        cand_pack_dir = explicit_packs[pack_id][0]
+    else:
+        p = blind_root / pack_id
+        if p.is_dir():
+            cand_pack_dir = p
+    if cand_pack_dir is None:
+        return None
+    sealed_case = cand_pack_dir / "sealed" / "cases" / case_id
+    if (sealed_case / "protocol.json").is_file() and (sealed_case / "deliverables" / "workspace").is_dir():
+        return sealed_case
+    return None
+
+
+def _materialize_temp_run_from_sealed(
+    sealed_case_dir: Path,
+    run_name: str,
+    model_id: str,
+) -> tuple[Path, Path]:
+    """从匿名包 sealed/cases/<case_id>/ 还原临时运行目录，供 score_run.py 离线独立压测统分。"""
+    tmp_root = Path(tempfile.mkdtemp(prefix="ch_sealed_score_"))
+    tmp_rdir = tmp_root / run_name
+    tmp_rdir.mkdir(parents=True, exist_ok=True)
+    proto = json.loads((sealed_case_dir / "protocol.json").read_text(encoding="utf-8"))
+    proto["run_name"] = run_name
+    proto["model_id"] = model_id
+    (tmp_rdir / "protocol.json").write_text(
+        json.dumps(proto, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    shutil.copytree(sealed_case_dir / "deliverables" / "workspace", tmp_rdir / "workspace")
+    tok_src = sealed_case_dir / "token_usage.json"
+    if tok_src.is_file():
+        shutil.copy2(tok_src, tmp_rdir / "token_usage.json")
+    return tmp_root, tmp_rdir
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="统一拉起无头浏览器三波剧本定稿客观分并合并盲评日志生成排行榜")
-    ap.add_argument("--model", default=None, help="规范模型名；缺省自动发现 blind-maps 下全部模型一次性出榜")
+    ap.add_argument("--model", default=None, help="规范模型名；缺省自动发现 blind-maps 或 --pack-dir 下全部模型一次性出榜")
     ap.add_argument("--model-id", default=None, help="显式覆盖规范模型 ID")
-    ap.add_argument("--runs", nargs="*", default=None, help="显式指定 run 目录；缺省由 blind-map 自动关联")
+    ap.add_argument("--runs", nargs="*", default=None, help="显式指定 run 目录；缺省由 blind-map 或 --pack-dir 自动关联")
     ap.add_argument("--runs-dir", default=str(ROOT / "runs"))
+    ap.add_argument(
+        "--pack-dir",
+        action="append",
+        default=None,
+        help="指定一个或多个双区匿名包目录（支持脱离 runs/ 直接从 sealed/ 封存区离线统分）",
+    )
+    ap.add_argument("--blind-dir", default=str(ROOT / "leaderboard" / "blind"))
     ap.add_argument("--blind-map", action="append", default=None, help="指定 blind-map JSON 文件路径，可重复")
     ap.add_argument("--blind-maps-dir", default=str(ROOT / "leaderboard" / "blind-maps"))
+    ap.add_argument(
+        "--objective-cache-dir",
+        default=str(objective_cache.DEFAULT_CACHE_DIR),
+        help="独立客观分缓存目录（默认 leaderboard/objective-cache）",
+    )
     ap.add_argument("--review-log", default=str(review_log.DEFAULT_LOG), help="中心化评审日志 JSONL")
     ap.add_argument("--d", default=None, help="调试用：直接按逗号传入各 run 的 D 分")
     ap.add_argument("--d-aggregate", choices=("mean", "median"), default="mean")
@@ -118,37 +208,63 @@ def main() -> int:
     ap.add_argument("--leaderboard-path", default=str(ROOT / "leaderboard" / "scores.md"))
     ap.add_argument("--verdicts-dir", default=str(ROOT / "leaderboard" / "verdicts"))
     ap.add_argument("--runs-log", default=None)
-    ap.add_argument("--allow-partial", action="store_true", help="允许仅汇总已有足够评委打分的 run")
+    ap.add_argument("--allow-partial", action="store_true", help="跳过未评完的批次/模型，仅汇总已评完项")
     ap.add_argument(
-        "--rescore",
+        "--recompute",
         "--force-rescore",
-        dest="rescore",
+        "--rescore",
+        dest="recompute",
         action="store_true",
         help="强制重跑无头浏览器客观评测（忽略已缓存的定稿客观分）",
     )
     ap.add_argument("--skip-integrity", action="store_true", help="跳过 env_commit/code_sha256 哈希核验（仅限本地调试）")
-    ap.add_argument("--dry-run", action="store_true", help="只打印成绩表，不改写 scores.md 与 verdicts")
+    ap.add_argument("--dry-run", action="store_true", help="只打印成绩表，不改写 scores.md、verdicts 与缓存")
     args = ap.parse_args()
 
     leaderboard_path = Path(args.leaderboard_path).resolve()
     verdicts_dir = Path(args.verdicts_dir).resolve()
+    blind_root = Path(args.blind_dir).resolve()
     blind_maps_dir = Path(args.blind_maps_dir).resolve()
     runs_root = Path(args.runs_dir).resolve()
+    cache_dir = Path(args.objective_cache_dir).resolve()
+
+    explicit_packs, pack_errs = _load_explicit_packs(args.pack_dir)
+    if pack_errs:
+        for err in pack_errs:
+            print("参数错误：" + err)
+        return 1
 
     # -------------------- 全模型批量一键出榜模式 --------------------
     if not args.model:
         discovered: list[str] = []
+        pack_to_mid: dict[str, str] = {}
+        all_map_files: list[Path] = [Path(p).resolve() for p in (args.blind_map or [])]
         if blind_maps_dir.exists():
-            for mf in sorted(blind_maps_dir.glob("*.blind-map.json")):
-                try:
-                    bm = json.loads(mf.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                mid = canonical_model_id(bm.get("model_id") or bm.get("model", ""))
-                if mid and mid not in discovered:
+            all_map_files.extend(sorted(blind_maps_dir.glob("*.blind-map.json")))
+        all_map_files = list(dict.fromkeys(all_map_files))
+
+        for mf in all_map_files:
+            if not mf.is_file():
+                continue
+            try:
+                bm = json.loads(mf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            mid = canonical_model_id(bm.get("model_id") or bm.get("model", ""))
+            pid = str(bm.get("pack_id") or "").strip()
+            if pid and mid:
+                pack_to_mid[pid] = mid
+            if not explicit_packs and mid and mid not in discovered:
+                discovered.append(mid)
+
+        if explicit_packs:
+            for pid in explicit_packs:
+                mid = pack_to_mid.get(pid) or pid
+                if mid not in discovered:
                     discovered.append(mid)
+
         if not discovered:
-            print(f"未指定 --model，且在 {blind_maps_dir} 中未发现任何 blind-map 文件")
+            print(f"未指定 --model，且在 {blind_maps_dir} 中未发现任何 blind-map 文件（也未传入 --pack-dir）")
             return 1
 
         print(f"全量出榜模式：共发现 {len(discovered)} 个待汇总模型：{', '.join(discovered)}")
@@ -168,17 +284,20 @@ def main() -> int:
             leaderboard_path.write_text(head, encoding="utf-8")
 
         failed: list[str] = []
+        skipped_partial: list[str] = []
         for mid in discovered:
             print(f"\n================ 正在浏览器压测与汇总模型：{mid} ================")
             sub_cmd = [sys.executable, str(Path(__file__).resolve()), "--model", mid, *sys.argv[1:]]
             r = subprocess.run(sub_cmd)
-            if r.returncode != 0:
+            if r.returncode == 10 and args.allow_partial:
+                skipped_partial.append(mid)
+            elif r.returncode != 0:
                 failed.append(mid)
 
         if not args.dry_run:
             board = []
             for mid in discovered:
-                if mid in failed:
+                if mid in failed or mid in skipped_partial:
                     continue
                 vf = verdicts_dir / f"{mid}.json"
                 if vf.exists():
@@ -237,6 +356,8 @@ def main() -> int:
             if not t_rep["ok"]:
                 print(f"!! 时间审计提醒：发现 {t_rep['overlapRuns']} 个运行存在同模型墙钟时间重叠，请核查 B2 可比性。")
 
+        if skipped_partial:
+            print(f"\n[--allow-partial] 以下未评完模型已跳过：{', '.join(skipped_partial)}")
         if failed:
             print(f"\n以下模型出榜失败：{', '.join(failed)}")
             return 1
@@ -266,6 +387,7 @@ def main() -> int:
     model_inputs = {args.model}
     run_to_case: dict[str, str] = {}
     run_to_pack: dict[str, str] = {}
+    matched_explicit_pids: set[str] = set()
     for mf in map_files:
         if not mf.exists():
             print(f"找不到盲评映射文件：{mf}")
@@ -275,12 +397,16 @@ def main() -> int:
         if map_mid and map_mid != model_id:
             print(f"盲评映射模型 {map_mid} 与 --model {model_id} 不一致")
             return 1
-        if bm.get("model"):
-            model_inputs.add(bm["model"])
         pack_id = bm.get("pack_id")
         if not pack_id:
             print(f"映射缺少 pack_id：{mf}")
             return 1
+        if explicit_packs and pack_id not in explicit_packs:
+            continue
+        if pack_id in explicit_packs:
+            matched_explicit_pids.add(pack_id)
+        if bm.get("model"):
+            model_inputs.add(bm["model"])
         for cid, meta in (bm.get("cases") or {}).items():
             rname = (meta or {}).get("run")
             if not rname:
@@ -291,17 +417,33 @@ def main() -> int:
             run_to_case[rname] = cid
             run_to_pack[rname] = pack_id
 
+    # 若显式传入了 --pack-dir 且未在 blind-maps 中找到对应映射，直接从 pack.json 的 cases 推导匿名映射
+    if explicit_packs and not run_to_case:
+        candidate_pids = [pid for pid in explicit_packs if pid == model_id]
+        if not candidate_pids and len(explicit_packs) == 1:
+            candidate_pids = list(explicit_packs.keys())
+        for pid in candidate_pids:
+            _, pmanifest = explicit_packs[pid]
+            pack_cases = pmanifest.get("cases") or []
+            for citem in pack_cases:
+                cid = str(citem.get("case_id") or "").strip()
+                if not cid:
+                    continue
+                rname = model_id if len(pack_cases) == 1 else f"{model_id}-{cid}"
+                run_to_case[rname] = cid
+                run_to_pack[rname] = pid
+
     if args.runs:
         runs = [Path(p).resolve() for p in args.runs]
     elif run_to_case:
         runs = []
         for rname in sorted(run_to_case):
             cand = runs_root / rname
-            if not cand.exists():
+            if not cand.exists() and Path(rname).exists():
                 cand = Path(rname)
             runs.append(cand.resolve())
     else:
-        print(f"模型 {model_id} 未提供 --runs 且未找到对应的 blind-map（请先运行 judge_pack.py）")
+        print(f"模型 {model_id} 未提供 --runs / --pack-dir 且未找到对应的 blind-map（请先运行 judge_pack.py）")
         return 1
 
     runs_total_all = len(runs)
@@ -377,6 +519,9 @@ def main() -> int:
     judge_reviews_all = sum(x or 0 for x in d_counts)
     scored_idx = [i for i, d in enumerate(ds) if d is not None]
     if not scored_idx:
+        if args.allow_partial:
+            print(f"[--allow-partial] 模型 {model_id} 尚无已完成盲评打分的运行，跳过。")
+            return 10
         print("没有已完成盲评打分的运行可供汇总出榜")
         return 1
 
@@ -393,11 +538,23 @@ def main() -> int:
 
     for rdir, d_val, dims, cid, pid, j_cnt in zip(runs, ds, d_dims, case_ids, pack_ids, d_counts):
         name = rdir.name
-        proto_path = rdir / "protocol.json"
-        ws_dir = rdir / "workspace"
-        if not proto_path.exists() or not ws_dir.is_dir():
-            errors.append(f"{name}: 缺少 protocol.json 或 workspace/ 目录")
+        has_local_run = (rdir / "protocol.json").is_file() and (rdir / "workspace").is_dir()
+        sealed_case_dir = _find_sealed_case_dir(pid, cid, explicit_packs=explicit_packs, blind_root=blind_root)
+        prefer_sealed = bool(pid and pid in explicit_packs and sealed_case_dir is not None)
+        use_sealed = (prefer_sealed or not has_local_run) and (sealed_case_dir is not None)
+
+        if not has_local_run and not use_sealed:
+            errors.append(f"{name}: 缺少本地 runs/ 目录（protocol.json 或 workspace/），且未找到可用封存区 sealed/cases/{cid}/")
             continue
+
+        if use_sealed and sealed_case_dir is not None:
+            proto_path = sealed_case_dir / "protocol.json"
+            ws_dir = sealed_case_dir / "deliverables" / "workspace"
+            tok_path = sealed_case_dir / "token_usage.json"
+        else:
+            proto_path = rdir / "protocol.json"
+            ws_dir = rdir / "workspace"
+            tok_path = rdir / "token_usage.json"
 
         proto = json.loads(proto_path.read_text(encoding="utf-8"))
         env_ok = proto.get("env_commit") == current_env
@@ -418,36 +575,88 @@ def main() -> int:
                 continue
 
         target_code_sha = frozen_sha or actual_sha
-        cache_ok, cached_sc, cache_msg = (
-            (False, None, "显式指定 --rescore 强制重算")
-            if args.rescore
-            else can_reuse_objective_cache(rdir, current_env, target_code_sha)
-        )
+
+        # 1) 优先读取 leaderboard/objective-cache/<run_name>.json 独立防篡改缓存
+        cache_ok = False
+        cached_sc = None
+        cache_msg = "显式指定 --recompute 强制重算"
+        obj_source = "fresh"
+
+        if not args.recompute:
+            cache_ok, cached_sc, cache_msg = objective_cache.load_objective_cache(
+                name,
+                expected_env_commit=current_env,
+                expected_code_sha256=target_code_sha,
+                cache_dir=cache_dir,
+            )
+            if cache_ok and cached_sc is not None:
+                obj_source = "cached"
+            elif has_local_run:
+                # 2) 向后兼容：读取旧 runs/<run_name>/评分.json 并自动同步落盘至 leaderboard/objective-cache/
+                legacy_ok, legacy_sc, legacy_msg = can_reuse_objective_cache(rdir, current_env, target_code_sha)
+                if legacy_ok and legacy_sc is not None:
+                    cache_ok = True
+                    cached_sc = legacy_sc
+                    cache_msg = legacy_msg
+                    obj_source = "cached_legacy_migrated"
+                    if not args.dry_run:
+                        try:
+                            objective_cache.save_objective_cache(
+                                legacy_sc,
+                                run_name=name,
+                                model_id=model_id,
+                                env_commit=current_env,
+                                code_sha256=target_code_sha,
+                                source="migrated_from_run",
+                                cache_dir=cache_dir,
+                            )
+                        except Exception as sync_err:
+                            print(f"  [缓存同步提醒] {name}: 写入独立客观缓存失败 ({sync_err})")
+
         if cache_ok and cached_sc is not None:
             sc = cached_sc
-            obj_source = "cached"
             print(
                 f"  [客观分缓存复用] {name}: {cache_msg} "
                 f"(A={sc['A_outcome']:.2f}, B={sc['B_efficiency']:.2f}, C={sc['C_quality']:.2f})"
             )
         else:
-            print(f"  [客观分现场评测] {name}: {cache_msg}，正在拉起三波无头浏览器剧本...")
-            rr = subprocess.run(
-                [sys.executable, str(HERE / "score_run.py"), str(rdir), model_id, "--no-record"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            if rr.returncode != 0 or not (rdir / "评分.json").exists():
-                tail = (((rr.stdout or "") + "\n" + (rr.stderr or "")).strip())[-500:]
-                errors.append(f"{name}: score_run.py 执行失败：{tail}")
-                continue
-            sc = json.loads((rdir / "评分.json").read_text(encoding="utf-8"))
-            obj_source = "fresh"
+            mode_tag = f"封存区还原({pid}/{cid})" if use_sealed else "本地运行目录"
+            print(f"  [客观分现场评测] {name} [{mode_tag}]: {cache_msg}，正在拉起三波无头浏览器剧本...")
+            tmp_root: Path | None = None
+            try:
+                if use_sealed and sealed_case_dir is not None:
+                    tmp_root, eval_rdir = _materialize_temp_run_from_sealed(sealed_case_dir, name, model_id)
+                else:
+                    eval_rdir = rdir
+                rr = subprocess.run(
+                    [sys.executable, str(HERE / "score_run.py"), str(eval_rdir), model_id, "--no-record"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if rr.returncode != 0 or not (eval_rdir / "评分.json").exists():
+                    tail = (((rr.stdout or "") + "\n" + (rr.stderr or "")).strip())[-500:]
+                    errors.append(f"{name}: score_run.py 执行失败：{tail}")
+                    continue
+                sc = json.loads((eval_rdir / "评分.json").read_text(encoding="utf-8"))
+                obj_source = "fresh_sealed" if use_sealed else "fresh"
+                if not args.dry_run:
+                    objective_cache.save_objective_cache(
+                        sc,
+                        run_name=name,
+                        model_id=model_id,
+                        env_commit=sc.get("env_commit") or current_env,
+                        code_sha256=sc.get("code_sha256") or target_code_sha,
+                        source="pack_sealed" if use_sealed else "score_run",
+                        cache_dir=cache_dir,
+                    )
+            finally:
+                if tmp_root is not None:
+                    shutil.rmtree(tmp_root, ignore_errors=True)
+
         tok = {}
-        tok_path = rdir / "token_usage.json"
-        if tok_path.exists():
+        if tok_path.is_file():
             try:
                 tok = json.loads(tok_path.read_text(encoding="utf-8"))
             except Exception:
@@ -558,7 +767,7 @@ def main() -> int:
     print(section_text)
 
     if args.dry_run:
-        print("\n[dry-run] 未改写排行榜与裁决留档文件。")
+        print("\n[dry-run] 未改写排行榜、裁决留档与独立缓存文件。")
         return 0
 
     verdicts_dir.mkdir(parents=True, exist_ok=True)

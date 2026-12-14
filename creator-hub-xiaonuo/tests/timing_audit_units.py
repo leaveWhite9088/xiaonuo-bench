@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -43,12 +44,22 @@ class TestTimingAudit(unittest.TestCase):
             rep_ok = timing_audit.build_report(timing_audit.collect(tmp))
             self.assertTrue(rep_ok["ok"])
             self.assertEqual(rep_ok["overlapRuns"], 0)
+            cli_ok = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "timing_audit.py"), str(tmp), "--strict", "--json"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(cli_ok.returncode, 0, cli_ok.stdout + cli_ok.stderr)
 
             # 加入与 alpha-s1 时间交叉的 alpha-s3
             _write_proto(tmp, "alpha-s3", "alpha", "2026-11-14T10:10:00+08:00", "2026-11-14T10:25:00+08:00")
             rep_bad = timing_audit.build_report(timing_audit.collect(tmp))
             self.assertFalse(rep_bad["ok"])
             self.assertGreaterEqual(rep_bad["overlapRuns"], 2)
+            cli_bad = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "timing_audit.py"), str(tmp), "--strict", "--json"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(cli_bad.returncode, 1)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

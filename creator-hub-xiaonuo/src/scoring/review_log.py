@@ -45,6 +45,10 @@ class DuplicateReviewError(ReviewLogError):
     """同一评委对同一匿名包 case 重复提交异常。"""
 
 
+class OverwriteReasonError(ReviewLogError):
+    """显式覆写开关与更正原因未成对提供或原因为空异常（对应退出码 3）。"""
+
+
 _DATE_STAMP_RE = re.compile(
     r"(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)"
 )
@@ -297,9 +301,9 @@ def query_judge_progress(
     return {
         "pack_id": pid,
         "judge_id": jid,
+        "submitted": submitted,
+        "missing": missing,
         "total_cases": len(ordered_cases),
-        "submitted_cases": submitted,
-        "missing_cases": missing,
     }
 
 
@@ -346,9 +350,20 @@ def append_review(
 
     overwrite_enabled = bool(allow_overwrite) or (not reject_duplicate)
     raw_reason = overwrite_reason if overwrite_reason is not None else rec.get("overwrite_reason")
+    reason_provided = raw_reason is not None
     reason_str = raw_reason.strip() if isinstance(raw_reason, str) else ""
     rec.pop("overwrite_reason", None)
     rec.pop("supersedes_review_id", None)
+
+    if overwrite_enabled and not reason_str:
+        raise OverwriteReasonError(
+            f"显式覆盖更正（pack={rec['pack_id']} case={rec['case_id']} judge={rec['judge_id']}）"
+            "必须同时提供非空更正原因（overwrite_reason），已拒绝写入。"
+        )
+    if reason_provided and not overwrite_enabled:
+        raise OverwriteReasonError(
+            f"提供了更正原因（overwrite_reason）但未开启显式允许覆盖开关（allow_overwrite），已拒绝写入。"
+        )
 
     validate_review(rec)
     rec_keys = judge_identity_keys(rec.get("judge_id"), rec.get("judge_model"))
@@ -363,11 +378,6 @@ def append_review(
                     "正常流程一评委一案仅可提交一次，请勿换名重复提交。"
                     "若需降低主观波动，请引入其他模型家族的新评委独立盲评取均值；"
                     "仅在人工确认需纠错时由维护侧显式开启允许覆盖开关并填写更正原因。"
-                )
-            if not reason_str:
-                raise ReviewLogError(
-                    f"显式覆盖更正（pack={rec['pack_id']} case={rec['case_id']} judge={rec['judge_id']}）"
-                    "必须同时提供非空更正原因（overwrite_reason），已拒绝写入。"
                 )
             rec["overwrite_reason"] = reason_str
             rec["supersedes_review_id"] = prev["review_id"]

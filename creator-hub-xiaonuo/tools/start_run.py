@@ -194,11 +194,14 @@ def main() -> int:
     (run_dir / "protocol.json").write_text(json.dumps(protocol, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     token_template = {
+        "schema_version": 1,
         "input_tokens": None,
         "output_tokens": None,
         "total_tokens": None,
+        "cache_read_tokens": None,
+        "cache_write_tokens": None,
         "source": "self_report",
-        "note": "收尾打包前请填入宿主累计 token 消耗；若宿主无法获取请保留 null 并说明原因",
+        "note": "请填写本轮消耗的词元统计；若宿主环境无法获取，请保留 null 并在 note 中说明原因",
     }
     (run_dir / "token_usage.json").write_text(
         json.dumps(token_template, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -230,8 +233,9 @@ def main() -> int:
     print("  2. 只阅读沙盒内的 TASK.md（开发提示词）与 CONTRACT.md（离线打开与基础 data-testid 契约）")
     print("  3. 在沙盒内完成 index.html（及可选本地样式/脚本文件）开发，确保断网双击直开")
     print(f"  4. 运行公开连通性冒烟检查：python {workspace_dir / 'smoke_public.py'}")
-    print(f"  5. 在 {run_dir / 'token_usage.json'} 填入词元消耗自报记录")
-    print(f"  6. 收工冻结计时并抓拍连环画生成匿名包：python src/scoring/judge_pack.py --model {run_name}")
+    print(f"  5. 在 {run_dir / 'token_usage.json'} 填入词元消耗自报记录，并确保清空 draft/ 目录")
+    print(f"  6. 收工冻结计时并生成双区匿名包：python src/scoring/judge_pack.py --model {run_name}")
+    print("     （打包完成后直接汇报匿名包路径即可收工，严禁运行任何评测、审计或出榜脚本！）")
     print("【隔离红线】严禁读取 docs/、configs/、src/、leaderboard/、构建与设计说明.md 或其他 runs/ 目录！")
     print("================================================================")
     return 0

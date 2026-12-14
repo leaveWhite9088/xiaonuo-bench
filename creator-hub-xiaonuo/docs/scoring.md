@@ -61,4 +61,4 @@ $$\text{cap\_factor} = \min\left(1.0,\ \frac{A}{30.0 \times \text{cap\_a\_ratio}
 
 **盲评提交与聚合口径**：
 - 提交入口按 `(pack_id, case_id, judge_id)` 默认拒绝同评委重复提交（退出码 `2`）；若需降低主观波动，应引入其他模型家族的新评委独立盲评取均值。
-- `leaderboard/reviews.jsonl` 坚持只追加不改写历史行，仅维护/汇总侧在人工确认纠错并同时提供 `--allow-overwrite` 与非空 `--overwrite-reason` 时才放行追加带 `supersedes_review_id` 追溯链的更正记录；`finalize.py` 汇总时实时读取盲评日志并按同评委最新一条生效，不对盲评结果做缓存（客观分缓存指纹 `env_commit` / `code_sha256` 独立复用不受影响）。
+- `leaderboard/reviews.jsonl` 坚持只追加不改写历史行，仅维护/汇总侧在人工确认纠错并同时提供 `--allow-overwrite` 与非空 `--overwrite-reason` 时才放行追加带 `supersedes_review_id` 追溯链的更正记录（未成对提供或原因为空直接以退出码 `3` 拒绝）；`finalize.py` 汇总时实时读取盲评日志并按同评委最新一条生效，不对盲评结果做缓存（独立客观分缓存存放于 `leaderboard/objective-cache/`，带防篡改摘要及 `env_commit` / `code_sha256` 双指纹）。

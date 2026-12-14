@@ -19,7 +19,10 @@ import finalize  # noqa: E402
 import isolation_audit  # noqa: E402
 import metrics  # noqa: E402
 from model_identity import canonical_model_id, matches_batch_run, sanitize_run_name  # noqa: E402
+import objective_cache  # noqa: E402
 import review_log  # noqa: E402
+import session_capture  # noqa: E402
+from start_run import compute_env_commit, compute_workspace_sha256  # noqa: E402
 
 
 class TestScoringAndInfra(unittest.TestCase):
@@ -327,7 +330,7 @@ class TestScoringAndInfra(unittest.TestCase):
             self.assertIn("重复拒绝", r_dup.stdout)
             self.assertEqual(len(review_log.read_reviews(log_p)), 3)
 
-            # 3) 仅开启 --allow-overwrite 但缺少或空白 --overwrite-reason 必须被拒绝
+            # 3) 仅开启 --allow-overwrite 但缺少或空白 --overwrite-reason，或有原因未开覆写，均必须返回退出码 3
             r_no_reason = run_submit(
                 "--case-id", "case-01", "--judge-id", "judge-alpha", "--judge-model", "model-a",
                 "--D1", "9.0", "--D2", "9.0", "--D3", "9.0",
@@ -335,7 +338,7 @@ class TestScoringAndInfra(unittest.TestCase):
                 "--note", "ALPHA_NOTE_NOREASON",
                 "--allow-overwrite",
             )
-            self.assertEqual(r_no_reason.returncode, 1)
+            self.assertEqual(r_no_reason.returncode, 3)
             r_blank_reason = run_submit(
                 "--case-id", "case-01", "--judge-id", "judge-alpha", "--judge-model", "model-a",
                 "--D1", "9.0", "--D2", "9.0", "--D3", "9.0",
@@ -343,7 +346,19 @@ class TestScoringAndInfra(unittest.TestCase):
                 "--note", "ALPHA_NOTE_BLANK",
                 "--allow-overwrite", "--overwrite-reason", "   ",
             )
-            self.assertEqual(r_blank_reason.returncode, 1)
+            self.assertEqual(r_blank_reason.returncode, 3)
+            r_reason_no_flag = run_submit(
+                "--case-id", "case-01", "--judge-id", "judge-alpha", "--judge-model", "model-a",
+                "--D1", "9.0", "--D2", "9.0", "--D3", "9.0",
+                "--evidence", "[S01][S07] ALPHA_EVIDENCE_REASON_ONLY",
+                "--note", "ALPHA_NOTE_REASON_ONLY",
+                "--overwrite-reason", "有原因但没传 allow-overwrite",
+            )
+            self.assertEqual(r_reason_no_flag.returncode, 3)
+            # 确认已彻底清理旧别名 --missing / --overwrite / --update
+            for old_flag in ("--missing", "--overwrite", "--update"):
+                r_old = run_submit(old_flag, "--judge-id", "judge-alpha")
+                self.assertNotEqual(r_old.returncode, 0, f"旧别名 {old_flag} 不应再被接受")
             self.assertEqual(len(review_log.read_reviews(log_p)), 3)
 
             # 4) 带非空更正原因显式纠错成功落盘、保留历史行与追溯字段，并在汇总时实时生效
@@ -374,8 +389,8 @@ class TestScoringAndInfra(unittest.TestCase):
             self.assertEqual(case1_agg["D3"], 8.4)
             self.assertEqual(case1_agg["D"], 26.15)
 
-            # 5) 查缺模式返回准确清单且零分数、零评语、零其他评委泄露（文本与 JSON 均验证）
-            r_miss_txt = run_submit("--missing", "--judge-id", "judge-alpha")
+            # 5) --check-missing 查缺模式返回准确清单且零分数、零评语、零其他评委泄露（文本与紧凑 JSON 均验证）
+            r_miss_txt = run_submit("--check-missing", "--judge-id", "judge-alpha")
             self.assertEqual(r_miss_txt.returncode, 0, r_miss_txt.stdout + r_miss_txt.stderr)
             self.assertIn("case-01", r_miss_txt.stdout)
             self.assertIn("case-02", r_miss_txt.stdout)
@@ -386,18 +401,17 @@ class TestScoringAndInfra(unittest.TestCase):
             ):
                 self.assertNotIn(forbidden, r_miss_txt.stdout)
 
-            r_miss_json = run_submit("--missing", "--judge-id", "judge-alpha", "--json")
+            r_miss_json = run_submit("--check-missing", "--judge-id", "judge-alpha", "--json")
             self.assertEqual(r_miss_json.returncode, 0, r_miss_json.stdout + r_miss_json.stderr)
             payload = json.loads(r_miss_json.stdout)
             self.assertEqual(
                 set(payload.keys()),
-                {"pack_id", "judge_id", "total_cases", "submitted_cases", "missing_cases"},
+                {"pack_id", "judge_id", "submitted", "missing"},
             )
             self.assertEqual(payload["pack_id"], "pack7788")
             self.assertEqual(payload["judge_id"], "judge-alpha")
-            self.assertEqual(payload["total_cases"], 3)
-            self.assertEqual(payload["submitted_cases"], ["case-01"])
-            self.assertEqual(payload["missing_cases"], ["case-02", "case-03"])
+            self.assertEqual(payload["submitted"], ["case-01"])
+            self.assertEqual(payload["missing"], ["case-02", "case-03"])
             for forbidden in ("judge-other-secret", "OTHER_SECRET", "ALPHA_NOTE", "9.3", "8.7"):
                 self.assertNotIn(forbidden, r_miss_json.stdout)
         finally:
@@ -557,20 +571,20 @@ class TestScoringAndInfra(unittest.TestCase):
 
             # 查缺模式同步比对归一化评委标识与非人工模型名
             prog_by_id = review_log.query_judge_progress(log_p, "pack01", ["case-01", "case-02"], "geminiargon4")
-            self.assertEqual(prog_by_id["submitted_cases"], ["case-01"])
-            self.assertEqual(prog_by_id["missing_cases"], ["case-02"])
+            self.assertEqual(prog_by_id["submitted"], ["case-01"])
+            self.assertEqual(prog_by_id["missing"], ["case-02"])
 
             prog_by_model = review_log.query_judge_progress(
                 log_p, "pack01", ["case-01", "case-02"], "fresh-alias", judge_model="Gemini_4_Argon-20261129"
             )
-            self.assertEqual(prog_by_model["submitted_cases"], ["case-01"])
-            self.assertEqual(prog_by_model["missing_cases"], ["case-02"])
+            self.assertEqual(prog_by_model["submitted"], ["case-01"])
+            self.assertEqual(prog_by_model["missing"], ["case-02"])
 
             prog_human_other = review_log.query_judge_progress(
                 log_p, "pack01", ["case-01", "case-02"], "charlie", judge_model="human"
             )
-            self.assertEqual(prog_human_other["submitted_cases"], [])
-            self.assertEqual(prog_human_other["missing_cases"], ["case-01", "case-02"])
+            self.assertEqual(prog_human_other["submitted"], [])
+            self.assertEqual(prog_human_other["missing"], ["case-01", "case-02"])
 
             # 汇总去重：即使历史日志中同一模型换名出现多条，也自动归并保留最新一条不重复计分
             r2 = review_log.append_review(
@@ -594,6 +608,279 @@ class TestScoringAndInfra(unittest.TestCase):
             argon_kept = [x for x in used if "argon" in x["judge_model"].lower()]
             self.assertEqual(len(argon_kept), 1)
             self.assertEqual(argon_kept[0]["review_id"], r2["review_id"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_independent_objective_cache_tamper_and_d_field_rejection(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ch_objcache_"))
+        try:
+            cdir = tmp / "objective-cache"
+            env_hash = compute_env_commit(ROOT)
+            sample_scores = {
+                "version": "xiaonuo-v4.0",
+                "not_implemented": False,
+                "page_loadable": True,
+                "A_outcome": 24.5,
+                "B_efficiency": 12.0,
+                "C_quality": 22.5,
+                "total_objective_70": 59.0,
+                "scored_at": "2026-12-13T10:00:00+08:00",
+            }
+            saved_p = objective_cache.save_objective_cache(
+                sample_scores,
+                run_name="UnitModel-s1",
+                model_id="unitmodel",
+                env_commit=env_hash,
+                code_sha256="code_sha_abc",
+                source="score_run",
+                cache_dir=cdir,
+            )
+            self.assertTrue(saved_p.is_file())
+
+            ok, loaded, _ = objective_cache.load_objective_cache(
+                "UnitModel-s1",
+                expected_env_commit=env_hash,
+                expected_code_sha256="code_sha_abc",
+                cache_dir=cdir,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(loaded["total_objective_70"], 59.0)
+
+            # 指纹变动拒绝命中
+            ok_bad_code, _, _ = objective_cache.load_objective_cache(
+                "UnitModel-s1",
+                expected_env_commit=env_hash,
+                expected_code_sha256="code_sha_diff",
+                cache_dir=cdir,
+            )
+            self.assertFalse(ok_bad_code)
+
+            # 严禁混入任何 D 层字段
+            bad_d_scores = dict(sample_scores, D1=9.0)
+            with self.assertRaises(ValueError):
+                objective_cache.save_objective_cache(
+                    bad_d_scores,
+                    run_name="BadDModel",
+                    model_id="baddmodel",
+                    env_commit=env_hash,
+                    code_sha256="code_sha_abc",
+                    cache_dir=cdir,
+                )
+
+            # 正常状态下独立缓存目录审计通过
+            rep_ok = objective_cache.audit_cache_dir(cdir, expected_env_commit=env_hash)
+            self.assertTrue(rep_ok["ok"], rep_ok["issues"])
+            self.assertEqual(rep_ok["checked_files"], 1)
+
+            # 手动篡改缓存分数后，防篡改摘要必须拦截
+            raw = json.loads(saved_p.read_text(encoding="utf-8"))
+            raw["objective_scores"]["A_outcome"] = 30.0
+            saved_p.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+            ok_tampered, _, reason = objective_cache.load_objective_cache(
+                "UnitModel-s1",
+                expected_env_commit=env_hash,
+                expected_code_sha256="code_sha_abc",
+                cache_dir=cdir,
+            )
+            self.assertFalse(ok_tampered)
+            self.assertIn("integrity_sha256", reason)
+            rep_bad = isolation_audit.audit_isolation(
+                runs_dir=tmp / "runs",
+                blind_dir=tmp / "blind",
+                blind_maps_dir=tmp / "blind-maps",
+                draft_dir=tmp / "draft",
+                objective_cache_dir=cdir,
+            )
+            self.assertFalse(rep_bad["ok"])
+            self.assertIn("integrity_sha256", "\n".join(rep_bad["issues"]))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_session_capture_redaction_and_missing_warning(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ch_sess_"))
+        try:
+            fake_log = tmp / "host_transcript.jsonl"
+            fake_log.write_text(
+                json.dumps(
+                    {
+                        "role": "assistant",
+                        "content": (
+                            f"Running SecretModelZ inside {ROOT} with key "
+                            "sk-secretkey1234567890abcdef and Bearer tok_1234567890abcdefghij"
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sess_ok_dir = tmp / "sess_ok"
+            meta_ok = session_capture.capture_session_into_dir(
+                sess_ok_dir,
+                explicit_path=fake_log,
+                sensitive_tokens=["SecretModelZ", "secretmodelz-s1"],
+                repo_root=ROOT,
+            )
+            self.assertEqual(meta_ok["status"], "captured")
+            self.assertEqual(meta_ok["transcript_file"], "transcript_redacted.jsonl")
+            self.assertIsNotNone(meta_ok["redacted_sha256"])
+            redacted_txt = (sess_ok_dir / "transcript_redacted.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("SecretModelZ", redacted_txt)
+            self.assertNotIn("sk-secretkey1234567890abcdef", redacted_txt)
+            self.assertNotIn("tok_1234567890abcdefghij", redacted_txt)
+            self.assertIn("<MODEL_REDACTED>", redacted_txt)
+            self.assertIn("<SECRET_REDACTED>", redacted_txt)
+            self.assertIn("<REPO_ROOT>", redacted_txt)
+
+            # 关闭自动扫描且无显式日志时，产出 missing 状态与明确告警而不中断
+            sess_miss_dir = tmp / "sess_miss"
+            meta_miss = session_capture.capture_session_into_dir(
+                sess_miss_dir,
+                disable_auto=True,
+                repo_root=ROOT,
+            )
+            self.assertEqual(meta_miss["status"], "missing")
+            self.assertIsNone(meta_miss["transcript_file"])
+            self.assertTrue(bool(meta_miss["warning"]))
+            self.assertTrue((sess_miss_dir / "session_meta.json").is_file())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_v2_dual_zone_audit_v1_compat_and_preflight_guards(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ch_v2_guard_"))
+        try:
+            runs_dir = tmp / "runs"
+            blind_dir = tmp / "blind"
+            bmaps_dir = tmp / "blind-maps"
+            draft_dir = tmp / "draft"
+            cache_dir = tmp / "objective-cache"
+            runs_log = tmp / "runs_log.jsonl"
+
+            # 1) 验证 start_run.py 生成统一 token_usage.json 标准字段
+            r_start = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "start_run.py"), "--model", "GuardModel", "--runs-dir", str(runs_dir), "--runs-log", str(runs_log)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r_start.returncode, 0, r_start.stdout + r_start.stderr)
+            tok_p = runs_dir / "GuardModel" / "token_usage.json"
+            tok_data = json.loads(tok_p.read_text(encoding="utf-8"))
+            for field in (
+                "schema_version", "input_tokens", "output_tokens", "total_tokens",
+                "cache_read_tokens", "cache_write_tokens", "source", "note",
+            ):
+                self.assertIn(field, tok_data)
+
+            # 2) 验证 judge_pack.py 前置门禁：draft/ 非空拒绝、预生成 评分.json 拒绝、非法 token_usage.json 拒绝
+            pack_py = str(ROOT / "src" / "scoring" / "judge_pack.py")
+            draft_dir.mkdir(parents=True, exist_ok=True)
+            (draft_dir / "leftover.txt").write_text("temp", encoding="utf-8")
+            r_draft = subprocess.run(
+                [sys.executable, pack_py, "--model", "GuardModel", "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir), "--blind-maps-dir", str(bmaps_dir), "--draft-dir", str(draft_dir), "--no-auto-session"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertNotEqual(r_draft.returncode, 0)
+            self.assertIn("draft/", r_draft.stdout)
+            shutil.rmtree(draft_dir)
+
+            (runs_dir / "GuardModel" / "评分.json").write_text("{}", encoding="utf-8")
+            r_prescore = subprocess.run(
+                [sys.executable, pack_py, "--model", "GuardModel", "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir), "--blind-maps-dir", str(bmaps_dir), "--draft-dir", str(draft_dir), "--no-auto-session"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertNotEqual(r_prescore.returncode, 0)
+            self.assertIn("评分.json", r_prescore.stdout)
+            # 同步验证 isolation_audit 也会拦截未冻结局中提前出现的 评分.json
+            rep_pre = isolation_audit.audit_isolation(
+                runs_dir=runs_dir, blind_dir=blind_dir, blind_maps_dir=bmaps_dir,
+                draft_dir=draft_dir, objective_cache_dir=cache_dir,
+            )
+            self.assertFalse(rep_pre["ok"])
+            self.assertIn("尚未冻结打包却已存在 评分.json", "\n".join(rep_pre["issues"]))
+            (runs_dir / "GuardModel" / "评分.json").unlink()
+
+            tok_p.write_text("{invalid json", encoding="utf-8")
+            r_badtok = subprocess.run(
+                [sys.executable, pack_py, "--model", "GuardModel", "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir), "--blind-maps-dir", str(bmaps_dir), "--draft-dir", str(draft_dir), "--no-auto-session"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertNotEqual(r_badtok.returncode, 0)
+            self.assertIn("token_usage.json", r_badtok.stdout)
+
+            # 3) 验证 isolation_audit 对 v1 兼容包放行，且能精准拦截 v2 封存区泄密
+            v1_pack = blind_dir / "v1pack0001"
+            (v1_pack / "case-01" / "storyboard").mkdir(parents=True)
+            (v1_pack / "case-01" / "code").mkdir(parents=True)
+            (v1_pack / "case-01" / "STORYBOARD.md").write_text("# sb\n", encoding="utf-8")
+            for i in range(1, 13):
+                (v1_pack / "case-01" / "storyboard" / f"S{i:02d}.png").write_bytes(b"PNG" + b"0" * 100)
+            shutil.copy2(ROOT / "src" / "sandbox_template" / "mock_backend.js", v1_pack / "case-01" / "code" / "mock_backend.js")
+            (v1_pack / "pack.json").write_text(json.dumps({"schema_version": 2, "pack_id": "v1pack0001", "cases": [{"case_id": "case-01"}]}), encoding="utf-8")
+            bmaps_dir.mkdir(parents=True, exist_ok=True)
+            (bmaps_dir / "v1model.v1pack0001.blind-map.json").write_text(
+                json.dumps({"model": "V1LegacyModel", "model_id": "v1legacymodel", "pack_id": "v1pack0001", "cases": {"case-01": {"run": "V1LegacyModel"}}}),
+                encoding="utf-8",
+            )
+            rep_v1 = isolation_audit.audit_isolation(
+                runs_dir=tmp / "empty_runs", blind_dir=blind_dir, blind_maps_dir=bmaps_dir,
+                draft_dir=draft_dir, objective_cache_dir=cache_dir,
+            )
+            self.assertTrue(rep_v1["ok"], rep_v1["issues"])
+            self.assertEqual(rep_v1["legacy_v1_packs"], 1)
+
+            # 构造一个封存区 protocol.json 泄露真实模型名的 v2 包，验证被拦截
+            v2_pack = blind_dir / "v2pack0002"
+            (v2_pack / "case-01" / "storyboard").mkdir(parents=True)
+            (v2_pack / "case-01" / "code").mkdir(parents=True)
+            (v2_pack / "case-01" / "STORYBOARD.md").write_text("# sb\n", encoding="utf-8")
+            for i in range(1, 13):
+                (v2_pack / "case-01" / "storyboard" / f"S{i:02d}.png").write_bytes(b"PNG" + b"0" * 100)
+            shutil.copy2(ROOT / "src" / "sandbox_template" / "mock_backend.js", v2_pack / "case-01" / "code" / "mock_backend.js")
+            (v2_pack / "README.md").write_text("严禁读取 sealed/ 目录\n", encoding="utf-8")
+            (v2_pack / "pack.json").write_text(
+                json.dumps({"schema_version": 2, "format_version": "xiaonuo-pack-v2", "pack_id": "v2pack0002", "sealed_dir": "sealed", "sealed_manifest": "sealed/manifest.json", "cases": [{"case_id": "case-01"}]}),
+                encoding="utf-8",
+            )
+            sealed_c = v2_pack / "sealed" / "cases" / "case-01"
+            (sealed_c / "deliverables" / "workspace").mkdir(parents=True)
+            (sealed_c / "session").mkdir(parents=True)
+            (v2_pack / "sealed" / "DO_NOT_READ_DURING_BLIND_REVIEW.txt").write_text("DO NOT READ", encoding="utf-8")
+            (sealed_c / "deliverables" / "workspace" / "index.html").write_text("<html></html>", encoding="utf-8")
+            shutil.copy2(ROOT / "src" / "sandbox_template" / "mock_backend.js", sealed_c / "deliverables" / "workspace" / "mock_backend.js")
+            ws_sha = compute_workspace_sha256(sealed_c / "deliverables" / "workspace")
+            deliv_sha = compute_workspace_sha256(sealed_c / "deliverables")
+            (sealed_c / "protocol.json").write_text(json.dumps({"run_name": "LeakedV2Model", "model_id": "LeakedV2Model", "code_sha256": ws_sha}), encoding="utf-8")
+            (sealed_c / "token_usage.json").write_text(json.dumps({"schema_version": 1, "total_tokens": 100}), encoding="utf-8")
+            (sealed_c / "session" / "session_meta.json").write_text(json.dumps({"schema_version": 1, "status": "missing", "warning": "none"}), encoding="utf-8")
+            (v2_pack / "sealed" / "manifest.json").write_text(
+                json.dumps({
+                    "schema_version": 2,
+                    "format_version": "xiaonuo-pack-v2",
+                    "benchmark": "creator-hub-xiaonuo",
+                    "pack_id": "v2pack0002",
+                    "created_at": "2026-12-13T00:00:00Z",
+                    "blind_judge_forbidden": True,
+                    "cases": [{
+                        "case_id": "case-01",
+                        "protocol_file": "cases/case-01/protocol.json",
+                        "token_usage_file": "cases/case-01/token_usage.json",
+                        "deliverables_dir": "cases/case-01/deliverables",
+                        "deliverables_sha256": deliv_sha,
+                        "session_meta_file": "cases/case-01/session/session_meta.json",
+                        "session_status": "missing",
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            (bmaps_dir / "leakedv2model.v2pack0002.blind-map.json").write_text(
+                json.dumps({"model": "LeakedV2Model", "model_id": "leakedv2model", "pack_id": "v2pack0002", "cases": {"case-01": {"run": "LeakedV2Model"}}}),
+                encoding="utf-8",
+            )
+            rep_v2_leak = isolation_audit.audit_isolation(
+                runs_dir=tmp / "empty_runs", blind_dir=blind_dir, blind_maps_dir=bmaps_dir,
+                draft_dir=draft_dir, objective_cache_dir=cache_dir,
+            )
+            self.assertFalse(rep_v2_leak["ok"])
+            self.assertIn("泄露模型或运行身份标识", "\n".join(rep_v2_leak["issues"]))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

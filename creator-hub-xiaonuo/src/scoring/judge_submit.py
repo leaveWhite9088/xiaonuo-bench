@@ -2,12 +2,13 @@
 # -*- coding: utf-8 -*-
 """评委提交单条盲评打分与无泄密缺案查询工具（judge_submit.py）。
 
-三项核心原则：
+三项核心原则与统一退出码：
 1. 默认一案一评防重：按 (pack_id, case_id, judge_id) 默认拒绝同一评委重复提交（退出码 2）；
 2. 显式纠错审计链：仅维护/汇总侧在人工确认需纠错时，同时传入 --allow-overwrite 与非空 --overwrite-reason
    才放行追加更正记录，并自动写入 overwrite_reason 与 supersedes_review_id；
-3. 无泄密缺案查询：传入 --missing --pack-dir ... --judge-id ... 仅输出该评委已提交和未提交的案例编号，
-   绝不输出任何分数、评语或其他评委的存在与结果。
+   覆写开关与更正原因未成对或原因为空时返回退出码 3；
+3. 无泄密缺案查询：传入 --check-missing --pack-dir ... --judge-id ...（可配 --json）仅输出该评委
+   已提交和未提交的案例编号，绝不输出任何分数、评语或其他评委的存在与结果。
 """
 from __future__ import annotations
 
@@ -47,13 +48,12 @@ def main() -> int:
     ap.add_argument("--judge-id", required=True, help="评委唯一标识（同一评委对不同包/案例保持一致）")
     ap.add_argument("--review-log", default=str(review_log.DEFAULT_LOG), help="中心评审日志路径")
     ap.add_argument(
-        "--missing",
         "--check-missing",
-        dest="missing",
+        dest="check_missing",
         action="store_true",
         help="只读无泄密查缺模式：仅输出该评委在此盲评包中已提交与尚未提交的案例编号清单",
     )
-    ap.add_argument("--json", dest="as_json", action="store_true", help="与 --missing 配合以 JSON 格式输出查缺清单")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="以紧凑 JSON 格式输出结果")
 
     ap.add_argument("--case-id", default=None, help="包内案例编号，如 case-01")
     ap.add_argument("--judge-model", default=None, help="评委模型或姓名标识，如 claude-opus-4")
@@ -67,17 +67,16 @@ def main() -> int:
     )
     ap.add_argument("--note", default=None, help="必须指出该作品的最强反证/最大交互或工程短板")
 
-    # 维护/汇总侧专用显式纠错开关（不面向普通评委指引暴露）
+    # 维护/汇总侧专用显式纠错开关（不面向普通评委指引暴露，必须成对非空）
     ap.add_argument(
         "--allow-overwrite",
-        "--overwrite",
-        "--update",
         dest="allow_overwrite",
         action="store_true",
         help=argparse.SUPPRESS,
     )
     ap.add_argument(
         "--overwrite-reason",
+        dest="overwrite_reason",
         default=None,
         help=argparse.SUPPRESS,
     )
@@ -96,7 +95,7 @@ def main() -> int:
         return 1
 
     # -------------------- 只读无泄密缺案查询模式 --------------------
-    if args.missing:
+    if args.check_missing:
         try:
             progress = review_log.query_judge_progress(
                 args.review_log,
@@ -109,13 +108,19 @@ def main() -> int:
             print("查缺失败：" + str(e))
             return 1
         if args.as_json:
-            print(json.dumps(progress, ensure_ascii=False, indent=2))
+            compact = {
+                "pack_id": progress["pack_id"],
+                "judge_id": progress["judge_id"],
+                "submitted": progress["submitted"],
+                "missing": progress["missing"],
+            }
+            print(json.dumps(compact, ensure_ascii=False, separators=(",", ":")))
         else:
-            sub_str = ", ".join(progress["submitted_cases"]) if progress["submitted_cases"] else "无"
-            mis_str = ", ".join(progress["missing_cases"]) if progress["missing_cases"] else "无"
+            sub_str = ", ".join(progress["submitted"]) if progress["submitted"] else "无"
+            mis_str = ", ".join(progress["missing"]) if progress["missing"] else "无"
             print(f"盲评缺案查询（只读无泄密）：pack_id={progress['pack_id']}  judge_id={progress['judge_id']}")
-            print(f"  已提交案例 ({len(progress['submitted_cases'])}/{progress['total_cases']}): {sub_str}")
-            print(f"  待补交案例 ({len(progress['missing_cases'])}/{progress['total_cases']}): {mis_str}")
+            print(f"  已提交案例 ({len(progress['submitted'])}/{progress['total_cases']}): {sub_str}")
+            print(f"  待补交案例 ({len(progress['missing'])}/{progress['total_cases']}): {mis_str}")
         return 0
 
     # -------------------- 盲评分数提交模式 --------------------
@@ -153,10 +158,10 @@ def main() -> int:
     reason_str = (args.overwrite_reason or "").strip()
     if args.allow_overwrite and not reason_str:
         print("提交失败：显式开启 --allow-overwrite 纠错通道时，必须同时通过 --overwrite-reason 填写非空更正原因。")
-        return 1
-    if reason_str and not args.allow_overwrite:
+        return 3
+    if args.overwrite_reason is not None and not args.allow_overwrite:
         print("提交失败：传入了 --overwrite-reason 但未显式开启 --allow-overwrite，已拒绝写入。")
-        return 1
+        return 3
 
     rec = {
         "schema_version": review_log.SCHEMA_VERSION,
@@ -176,14 +181,31 @@ def main() -> int:
             rec,
             reject_duplicate=not args.allow_overwrite,
             allow_overwrite=args.allow_overwrite,
-            overwrite_reason=reason_str or None,
+            overwrite_reason=reason_str if args.allow_overwrite else None,
         )
     except review_log.DuplicateReviewError as e:
         print("提交失败（重复拒绝）：" + str(e))
         return 2
+    except review_log.OverwriteReasonError as e:
+        print("提交失败（覆写原因缺失/未成对）：" + str(e))
+        return 3
     except review_log.ReviewLogError as e:
         print("提交失败：" + str(e))
         return 1
+
+    if args.as_json:
+        out_obj = {
+            "ok": True,
+            "review_id": saved["review_id"],
+            "pack_id": saved["pack_id"],
+            "case_id": saved["case_id"],
+            "total_D": saved["total"],
+        }
+        if saved.get("supersedes_review_id"):
+            out_obj["supersedes_review_id"] = saved["supersedes_review_id"]
+            out_obj["overwrite_reason"] = saved["overwrite_reason"]
+        print(json.dumps(out_obj, ensure_ascii=False, separators=(",", ":")))
+        return 0
 
     if saved.get("supersedes_review_id"):
         print("盲评更正记录追加成功（历史记录保留不变）。")

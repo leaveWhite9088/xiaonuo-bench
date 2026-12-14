@@ -37,15 +37,16 @@
 ## 标准同仓闭环流程
 
 ```sh
-# 阶段一：被测试者（选手）开局、对接只读 mock_backend.js 开发、冒烟自检与匿名连环画打包
+# 阶段一：被测试者（选手）开局、对接只读 mock_backend.js 开发、冒烟自检、填写 token_usage.json 并打包收工
 python tools/start_run.py --model Demo
 # -> 在 runs/Demo/workspace/ 内阅读 TASK.md 与 CONTRACT.md 完成前端开发（严禁修改 mock_backend.js）
 python runs/Demo/workspace/smoke_public.py
+# -> 填写 runs/Demo/token_usage.json 并确保清空 draft/，然后执行唯一收尾动作：
 python src/scoring/judge_pack.py --model Demo
-# -> 校验 mock_backend.js 原件哈希，冻结 t1 与代码 SHA-256 承诺，自动抓拍 12 张连环画（S01..S12）生成 leaderboard/blind/<pack_id>/
+# -> 校验 mock_backend.js 原件哈希，冻结 t1 与代码 SHA-256 承诺，生成 xiaonuo-pack-v2 双区匿名包 leaderboard/blind/<pack_id>/（盲评可读区含 12 张连环画 + sealed/ 封存区供离线统分与取证）
 
-# 阶段二：独立评委盲评（只读 leaderboard/blind/<pack_id>/，默认一评委一案仅可提交一次；中断补交可先 --missing 无泄密查缺）
-python src/scoring/judge_submit.py --missing --pack-dir leaderboard/blind/<pack_id> --judge-id judge-01
+# 阶段二：独立评委盲评（只读 leaderboard/blind/<pack_id>/ 盲评可读区，严禁读取 sealed/；默认一评委一案仅可提交一次；中断补交可先 --check-missing 无泄密查缺）
+python src/scoring/judge_submit.py --check-missing --pack-dir leaderboard/blind/<pack_id> --judge-id judge-01
 python src/scoring/judge_submit.py \
   --pack-dir leaderboard/blind/<pack_id> --case-id case-01 \
   --judge-id judge-01 --judge-model claude-opus-4 \
@@ -53,7 +54,7 @@ python src/scoring/judge_submit.py \
   --evidence "[S03][S07][S08][S10] SVG零重叠+14周连续空闲顺延+耦合带入+503退避回执生成 + [code/app.js] 架构高内聚" \
   --note "最强反证：移动端长文目录置于正文上方未支持一键折叠收起"
 
-# 阶段三：盲评全部收齐后，执行隔离/时间审计并一键拉起三波浏览器剧本定稿出榜
+# 阶段三：盲评全部收齐后，执行隔离/时间审计并一键统分出榜（优先命中 leaderboard/objective-cache/，并支持 --pack-dir 脱离 runs/ 离线统分）
 python tools/isolation_audit.py --strict
 python tools/timing_audit.py runs --strict
 python leaderboard/finalize.py
@@ -73,5 +74,5 @@ tools/                   开局工具（start_run.py）、评委靶向补测（j
 tests/                   计分/连环门控/木桶对比度/审计单元测试与端到端双基线全链路冒烟自检（smoke.ps1）
 docs/                    赛制协议（protocol.md）、计分细则（scoring.md）与设计说明（design.md）
 runs/                    当前赛季各模型运行沙盒、计时协议、词元自报及出榜物理测量报告留档
-leaderboard/             总榜（scores.md）、历史归档（archive/）、裁决档案（verdicts/）、评审日志与匿名盲评目录
+leaderboard/             总榜（scores.md）、独立客观缓存（objective-cache/）、裁决档案（verdicts/）、评审日志与双区匿名盲评目录
 ```
