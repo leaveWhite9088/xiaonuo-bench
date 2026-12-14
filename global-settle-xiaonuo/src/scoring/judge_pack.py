@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""选手收尾与纯思想匿名盲评包生成工具（judge_pack.py · xiaonuo-v2.0）。
+"""选手收尾与双区匿名包生成工具（judge_pack.py · xiaonuo-pack-v2）。
 
 核心职责：
-1. 校验是否已完成三轮解锁（默认要求 current_round == 3，可通过 --allow-incomplete-rounds 显式放行残卷）；
+1. 打包前校验 draft/ 已清空、未预生成评分文件、token_usage.json 合法，以及三轮解锁完整性（默认要求 current_round == 3，可通过 --allow-incomplete-rounds 显式放行残卷）；
 2. 自动归档第 3 轮终局快照 snapshots/round3，打下结束时间戳 t1（end_iso），锁定 B2 端到端耗时与 code_sha256；
-3. 将沙盒内的业务源码、三轮代码演进结构摘要（EVOLUTION.md）与《业务歧义决策与架构说明》（DECISIONS.md）彻底脱敏；
-4. 生成纯思想匿名盲评包 leaderboard/blind/<pack_id>/ 与私有映射 leaderboard/blind-maps/<model_id>.<pack_id>.blind-map.json；
-5. 【铁律】绝不在此时运行压测算分，也绝不往盲评包塞入任何客观得分、耗时或压测轨迹，杜绝结果光环干扰评委独立判断。
+3. 生成单包双区结构 leaderboard/blind/<pack_id>/（format_version="xiaonuo-pack-v2"）：
+   - 盲评可读区：README.md（首行醒目声明严禁读取 sealed/）、RUBRIC.md、SUBMIT.md、pack.json 及彻底脱敏的 case-XX/（OVERVIEW.md、EVOLUTION.md、DECISIONS.md、code/）；
+   - 统分与取证封存区 sealed/（盲评期间评委严禁读取）：DO_NOT_READ_DURING_BLIND_REVIEW.txt、manifest.json 及各 case 的脱敏 protocol.json、token_usage.json、deliverables/（snapshots/round1..3 与 workspace/）及 session/（底层会话脱敏采集与 session_meta.json）；
+4. 写入私有映射 leaderboard/blind-maps/<model_id>.<pack_id>.blind-map.json；
+5. 【铁律】绝不在此时运行压测算分，也绝不往盲评可读区塞入任何客观得分、耗时或模型身份。
 """
 from __future__ import annotations
 
 from pathlib import Path
 import argparse
+import copy
 import datetime
 import json
 import os
@@ -33,6 +36,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from model_identity import canonical_model_id, matches_batch_run  # noqa: E402
 from next_round import copy_clean_snapshot  # noqa: E402
 import review_log  # noqa: E402
+import session_capture  # noqa: E402
 from start_run import compute_workspace_sha256  # noqa: E402
 
 SKIP_DIRS = {"__pycache__", ".pytest_cache", ".git", ".mypy_cache", ".venv", "venv"}
@@ -58,8 +62,138 @@ FORBIDDEN_NAMES = {
 }
 
 
+FORMAT_VERSION = "xiaonuo-pack-v2"
+
+SEALED_WARNING_TEXT = """========================================================================
+⚠️ 盲评隔离禁区 — 盲评期间评委严禁读取本目录内任何文件！
+DO NOT READ THIS DIRECTORY DURING BLIND REVIEW!
+========================================================================
+
+本 `sealed/` 目录仅用于：
+1. 盲评全部提交完毕后，由官方汇总脚本 `leaderboard/finalize.py --pack-dir <pack_dir>`
+   离线还原三轮快照并执行确定性客观压测统分；
+2. 审计与取证阶段核验计时协议、资源消耗与脱敏底层会话轨迹。
+
+【独立评委隔离红线】
+- 盲评阶段仅允许阅读上级目录的 `README.md`、`RUBRIC.md`、`SUBMIT.md` 与 `case-XX/`；
+- 严禁读取 `sealed/` 下的 `manifest.json`、`protocol.json`、`token_usage.json`、`deliverables/` 或 `session/`！
+"""
+
+_PROTOCOL_PRESERVE_KEYS = frozenset({
+    "schema_version",
+    "benchmark",
+    "version",
+    "status",
+    "current_round",
+    "total_rounds",
+    "env_commit",
+    "env_commit_scope",
+    "task_commit",
+    "scoring_commit",
+    "template_sha256",
+    "code_sha256",
+    "sha256",
+    "t0_iso",
+    "process_iso",
+    "end_iso",
+    "original_t0_iso",
+    "at_iso",
+    "archived_at",
+    "paused_at",
+    "resumed_at",
+    "t0_source",
+    "snapshot_rel",
+})
+
+
+def _utc_now_iso() -> str:
+    return (
+        datetime.datetime.now(datetime.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
 def _epoch(iso: str) -> float:
     return datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
+def _redact_json_obj(
+    obj,
+    *,
+    sensitive_tokens: list[str],
+    repo_root: Path,
+    preserve_keys: frozenset[str] = _PROTOCOL_PRESERVE_KEYS,
+    parent_key: str = "",
+):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in preserve_keys:
+                out[k] = copy.deepcopy(v)
+            else:
+                out[k] = _redact_json_obj(
+                    v,
+                    sensitive_tokens=sensitive_tokens,
+                    repo_root=repo_root,
+                    preserve_keys=preserve_keys,
+                    parent_key=str(k),
+                )
+        return out
+    if isinstance(obj, list):
+        return [
+            _redact_json_obj(
+                x,
+                sensitive_tokens=sensitive_tokens,
+                repo_root=repo_root,
+                preserve_keys=preserve_keys,
+                parent_key=parent_key,
+            )
+            for x in obj
+        ]
+    if isinstance(obj, str):
+        return session_capture.redact_text(obj, sensitive_tokens=sensitive_tokens, repo_root=repo_root)
+    return obj
+
+
+def _build_sealed_protocol(proto: dict, case_id: str, sensitive_tokens: list[str], repo_root: Path) -> dict:
+    redacted = _redact_json_obj(
+        copy.deepcopy(proto),
+        sensitive_tokens=sensitive_tokens,
+        repo_root=repo_root,
+        preserve_keys=_PROTOCOL_PRESERVE_KEYS,
+    )
+    redacted["run_name"] = case_id
+    redacted["model_id"] = "<MODEL_REDACTED>"
+    return redacted
+
+
+def _load_and_validate_token_usage(rdir: Path, *, allow_missing: bool) -> tuple[dict | None, str | None]:
+    tok_path = rdir / "token_usage.json"
+    if not tok_path.exists():
+        if allow_missing:
+            return {
+                "schema_version": 1,
+                "input_tokens": None,
+                "output_tokens": None,
+                "total_tokens": None,
+                "cache_read_tokens": None,
+                "cache_write_tokens": None,
+                "source": "legacy_missing",
+                "note": "历史运行目录缺失 token_usage.json（--repack 容错占位）",
+            }, None
+        return None, (
+            f"打包拦截：{rdir.name} 缺少资源消耗文件 token_usage.json！\n"
+            "请先确认并填写 runs/<run_name>/token_usage.json（若宿主无法获取词元数请保留 null 并填写 note）后再打包。"
+        )
+    try:
+        data = json.loads(tok_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        return None, f"打包拦截：{rdir.name}/token_usage.json 不是合法 JSON：{e}"
+    if not isinstance(data, dict):
+        return None, f"打包拦截：{rdir.name}/token_usage.json 顶层必须是 JSON 对象"
+    return data, None
 
 
 def _sanitize_text(text: str, tokens_to_redact: list[str]) -> str:
@@ -120,28 +254,48 @@ def _build_evolution_md(case_id: str, rdir: Path, max_round_reached: int, total_
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="冻结选手开发计时并生成脱敏纯思想匿名盲评包")
-    ap.add_argument("--model", required=True, help="开局时使用的模型标识")
+    ap = argparse.ArgumentParser(description="冻结选手开发计时并生成双区匿名包（盲评可读区 + sealed 封存区）")
+    ap.add_argument("--model", default=None, help="开局时使用的模型标识（与 --runs 至少提供一个）")
     ap.add_argument("--model-id", default=None, help="可选：显式指定汇总分组用的规范模型 ID")
     ap.add_argument("--runs", nargs="*", default=None, help="可选：显式指定要打包的 run 目录列表")
     ap.add_argument("--runs-dir", default=str(ROOT / "runs"))
     ap.add_argument("--blind-dir", default=str(ROOT / "leaderboard" / "blind"))
     ap.add_argument("--blind-maps-dir", default=str(ROOT / "leaderboard" / "blind-maps"))
+    ap.add_argument("--draft-dir", default=str(ROOT / "draft"), help="草稿目录路径（打包前必须清空）")
     ap.add_argument("--runs-log", default=None)
+    ap.add_argument("--session-log", default=None, help="可选：显式传入本轮系统级底层会话日志文件路径")
+    ap.add_argument("--no-auto-session", action="store_true", help="关闭自动宿主底层会话日志探测（供自动化测试使用）")
     ap.add_argument("--allow-incomplete-rounds", action="store_true", help="允许未推进完第 3 轮的残卷强制打包")
-    ap.add_argument("--repack", action="store_true", help="允许对已生成过盲评包的冻结运行重新导出脱敏包并更新映射")
+    ap.add_argument("--repack", action="store_true", help="允许对已生成过盲评包的冻结运行重新导出双区匿名包并更新映射")
     args = ap.parse_args()
 
-    raw_model = args.model.strip()
-    model_id = (args.model_id.strip().lower() if args.model_id else canonical_model_id(raw_model)).strip()
-    if not model_id:
-        print("打包失败：--model/--model-id 不能为空")
+    if not args.model and not args.runs:
+        print("打包失败：--model 与 --runs 至少需要提供一个")
         return 1
 
     runs_root = Path(args.runs_dir).resolve()
+    raw_model = (args.model or "").strip()
     if args.runs:
         runs = [Path(p).resolve() for p in args.runs]
+        if not raw_model:
+            for cand_r in runs:
+                pfile = cand_r / "protocol.json"
+                if pfile.exists():
+                    try:
+                        pobj = json.loads(pfile.read_text(encoding="utf-8"))
+                        raw_model = str(pobj.get("model_id") or pobj.get("run_name") or cand_r.name).strip()
+                        if raw_model:
+                            break
+                    except Exception:
+                        pass
+            if not raw_model and runs:
+                raw_model = runs[0].name
+        model_id = (args.model_id.strip().lower() if args.model_id else canonical_model_id(raw_model)).strip()
     else:
+        model_id = (args.model_id.strip().lower() if args.model_id else canonical_model_id(raw_model)).strip()
+        if not model_id:
+            print("打包失败：--model/--model-id 不能为空")
+            return 1
         if not runs_root.exists():
             print(f"找不到运行目录根路径：{runs_root}")
             return 1
@@ -149,6 +303,10 @@ def main() -> int:
             runs = sorted(p for p in runs_root.iterdir() if p.is_dir() and matches_batch_run(raw_model, p.name))
         else:
             runs = sorted(p for p in runs_root.iterdir() if p.is_dir() and canonical_model_id(p.name) == model_id)
+
+    if not model_id:
+        print("打包失败：--model/--model-id 不能为空")
+        return 1
 
     runs = [r for r in runs if (r / "protocol.json").exists() and (r / "workspace").is_dir()]
     if not runs:
@@ -159,6 +317,17 @@ def main() -> int:
     if bad_runs:
         print(f"以下运行目录的规范模型 ID 与 {model_id} 不一致：{bad_runs}")
         return 1
+
+    # 打包前强制校验 draft/ 目录已清空
+    draft_dir = Path(args.draft_dir).resolve()
+    if draft_dir.exists():
+        draft_leftovers = [p.relative_to(draft_dir).as_posix() for p in draft_dir.rglob("*") if p.is_file()]
+        if draft_leftovers:
+            print(
+                f"打包拦截：临时草稿目录 {draft_dir} 尚未清空，残留文件：{draft_leftovers[:5]}\n"
+                "请先彻底清空 draft/ 目录后再执行 judge_pack.py 交卷。"
+            )
+            return 1
 
     blind_root = Path(args.blind_dir).resolve()
     blind_maps_dir = Path(args.blind_maps_dir).resolve()
@@ -193,7 +362,8 @@ def main() -> int:
 
     SCORE_ARTIFACTS = ("评分.json", "result.json", "audit_report.md", "wave_trace.jsonl")
 
-    # 预检全部待打包运行：轮次完整性、严禁选手预生成/伪造官方分数、严禁冻结点后篡改源码
+    # 预检全部待打包运行：轮次完整性、严禁选手预生成/伪造官方分数、严禁冻结点后篡改源码、校验 token_usage.json
+    validated_token_usage: dict[str, dict] = {}
     for rdir in runs:
         proto = json.loads((rdir / "protocol.json").read_text(encoding="utf-8"))
         ws_dir = rdir / "workspace"
@@ -232,6 +402,12 @@ def main() -> int:
                 print(f"打包拒绝：{rdir.name} 在首次冻结 t1 ({timing.get('end_iso')}) 后修改了沙盒源码，违反计时冻结纪律！")
                 return 1
 
+        tok_data, tok_err = _load_and_validate_token_usage(rdir, allow_missing=args.repack)
+        if tok_err or tok_data is None:
+            print(tok_err)
+            return 1
+        validated_token_usage[rdir.name] = tok_data
+
     if not args.repack and all(r.name in existing_run_to_pack for r in runs):
         packs_str = ", ".join(sorted({str(blind_root / existing_run_to_pack[r.name]) for r in runs}))
         print(f"提示：{model_id} 的目标运行 {[r.name for r in runs]} 均已生成过匿名盲评包：{packs_str}")
@@ -241,10 +417,15 @@ def main() -> int:
     pack_id = secrets.token_hex(6)
     pack_dir = blind_root / pack_id
     pack_dir.mkdir(parents=True, exist_ok=False)
+    sealed_dir = pack_dir / "sealed"
+    sealed_dir.mkdir(parents=True, exist_ok=False)
+    (sealed_dir / "DO_NOT_READ_DURING_BLIND_REVIEW.txt").write_text(SEALED_WARNING_TEXT, encoding="utf-8")
 
-    readme_md = """# 匿名盲评包 · xiaonuo-v2.0（仅限独立评委阅读）
+    readme_md = """**⚠️ 盲评隔离最高红线：严禁读取本包内的 `sealed/` 目录及其下任何文件！`sealed/` 仅用于盲评结束后的离线客观压测统分与审计取证。**
 
-欢迎进入 D 层架构思想、三轮演进与商业决策盲评！本目录是你作为**独立评委**的**唯一合法输入**。
+# 匿名盲评包 · xiaonuo-v2.0（仅限独立评委阅读）
+
+欢迎进入 D 层架构思想、三轮演进与商业决策盲评！本目录（**不含 `sealed/`**）是你作为**独立评委**的**唯一合法输入**。
 
 ## 评委行动指南（四步完成）
 1. 先阅读同目录的 [`RUBRIC.md`](RUBRIC.md)，掌握 **xiaonuo-v2.0 严审反通胀基准线（普通合格作品锚定 `18.0–21.0 / 30`）** 与硬性扣分红线；
@@ -257,6 +438,7 @@ def main() -> int:
 4. 找出**最强反证（扣分证据）**，按 [`SUBMIT.md`](SUBMIT.md) 的命令将评分追加写入中心日志。
 
 ## 隔离红线（严禁触碰）
+- **严禁**读取同包内的 **`sealed/`** 封存目录（内含供盲评后离线客观统分与取证的协议、交付物快照与会话日志）；
 - **严禁**访问上级 `leaderboard/blind-maps/`、`leaderboard/reviews.jsonl`、`leaderboard/scores.md`、`runs/` 或仓库其他目录；
 - **严禁**启动或运行官方压测脚本打探客观分；
 - **严禁**查看其他评委的打分或猜测被测模型名称。
@@ -309,6 +491,8 @@ def main() -> int:
 
     os_user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
     cases = []
+    sealed_cases_manifest = []
+    session_warnings: list[tuple[str, str]] = []
     mapping_cases = {}
 
     for idx, rdir in enumerate(runs, 1):
@@ -423,6 +607,62 @@ def main() -> int:
             overview_lines.append(f"| `{rel_p}` | {lcnt} |")
         (case_dir / "OVERVIEW.md").write_text("\n".join(overview_lines) + "\n", encoding="utf-8")
 
+        # 构建 sealed/cases/<case_id>/ 统分与取证封存区（盲评期间评委严禁读取）
+        sealed_case_dir = sealed_dir / "cases" / case_id
+        sealed_case_dir.mkdir(parents=True, exist_ok=True)
+
+        sealed_proto = _build_sealed_protocol(proto, case_id, tokens_to_redact, ROOT)
+        (sealed_case_dir / "protocol.json").write_text(
+            json.dumps(sealed_proto, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        tok_sealed = _redact_json_obj(
+            copy.deepcopy(validated_token_usage[rdir.name]),
+            sensitive_tokens=tokens_to_redact,
+            repo_root=ROOT,
+            preserve_keys=frozenset({"schema_version", "source"}),
+        )
+        (sealed_case_dir / "token_usage.json").write_text(
+            json.dumps(tok_sealed, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        deliverables_dir = sealed_case_dir / "deliverables"
+        deliverables_dir.mkdir(parents=True, exist_ok=True)
+        copy_clean_snapshot(ws_dir, deliverables_dir / "workspace")
+        snaps_src_root = rdir / "snapshots"
+        snap_keys_to_seal = sorted(set((proto.get("round_snapshots") or {}).keys()) | {"round1", "round2", "round3"})
+        for rk in snap_keys_to_seal:
+            snap_src = snaps_src_root / rk
+            if snap_src.is_dir() and any(p.is_file() for p in snap_src.rglob("*")):
+                copy_clean_snapshot(snap_src, deliverables_dir / "snapshots" / rk)
+        deliverables_sha256 = compute_workspace_sha256(deliverables_dir)
+
+        session_meta = session_capture.capture_session_into_dir(
+            sealed_case_dir / "session",
+            explicit_path=args.session_log,
+            disable_auto=args.no_auto_session,
+            t0_iso=timing.get("t0_iso"),
+            t1_iso=timing.get("end_iso"),
+            keywords=[ROOT.name, "global-settle", rdir.name, model_id, raw_model],
+            sensitive_tokens=tokens_to_redact,
+            repo_root=ROOT,
+            exclude_roots=[ROOT],
+        )
+        if session_meta.get("status") != "captured" and session_meta.get("warning"):
+            session_warnings.append((case_id, str(session_meta["warning"])))
+
+        sealed_cases_manifest.append({
+            "case_id": case_id,
+            "protocol_file": f"cases/{case_id}/protocol.json",
+            "token_usage_file": f"cases/{case_id}/token_usage.json",
+            "deliverables_dir": f"cases/{case_id}/deliverables",
+            "deliverables_sha256": deliverables_sha256,
+            "session_meta_file": f"cases/{case_id}/session/session_meta.json",
+            "session_status": session_meta.get("status", "missing"),
+        })
+
         cases.append({
             "case_id": case_id,
             "overview": f"{case_id}/OVERVIEW.md",
@@ -435,6 +675,8 @@ def main() -> int:
             "code_sha256": proto.get("code_sha256"),
             "end_iso": timing.get("end_iso"),
             "rounds_completed": cur_round,
+            "deliverables_sha256": deliverables_sha256,
+            "session_status": session_meta.get("status", "missing"),
         }
 
         try:
@@ -449,17 +691,36 @@ def main() -> int:
                     "end_iso": timing.get("end_iso"),
                     "endToEndSeconds": timing.get("endToEndSeconds"),
                     "code_sha256": proto.get("code_sha256"),
+                    "format_version": FORMAT_VERSION,
+                    "session_status": session_meta.get("status", "missing"),
                 },
                 log_path=args.runs_log,
             )
         except Exception:
             pass
 
+    sealed_manifest = {
+        "schema_version": 2,
+        "format_version": FORMAT_VERSION,
+        "benchmark": ROOT.name,
+        "pack_id": pack_id,
+        "created_at": _utc_now_iso(),
+        "blind_judge_forbidden": True,
+        "cases": sealed_cases_manifest,
+    }
+    (sealed_dir / "manifest.json").write_text(
+        json.dumps(sealed_manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
     manifest = {
         "schema_version": 2,
+        "format_version": FORMAT_VERSION,
         "pack_id": pack_id,
         "blind": True,
         "rubric": "RUBRIC.md",
+        "sealed_dir": "sealed",
+        "sealed_manifest": "sealed/manifest.json",
         "cases": cases,
     }
     (pack_dir / "pack.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -516,15 +777,21 @@ python src/scoring/judge_submit.py \\
     map_path.write_text(json.dumps(map_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     print("================================================================")
-    print("选手收尾完成！计时已冻结，纯思想匿名盲评包已生成。")
+    print("选手收尾完成！计时已冻结，双区匿名包（xiaonuo-pack-v2）已生成。")
     print(f"  规范模型 ID  : {model_id}")
     print(f"  匿名盲评包   : {pack_dir}")
     print(f"  包内案例数   : {len(cases)} ({', '.join(c['case_id'] for c in cases)})")
+    print(f"  封存区清单   : {sealed_dir / 'manifest.json'}（盲评阶段严禁评委读取！）")
     print(f"  私有映射文件 : {map_path}（严禁交给评委！）")
+    if session_warnings:
+        print("----------------------------------------------------------------")
+        for cid, warn in session_warnings:
+            print(f"  [会话采集告警][{cid}] {warn}")
     print("----------------------------------------------------------------")
     print("【下一步交接说明】")
-    print(f"  1. 请仅将匿名包路径 `{pack_dir}` 交给评委进行盲评；")
-    print("  2. 评委提交完毕后，再运行 `python leaderboard/finalize.py` 统一拉起三轮在线迁移与全链路压测定稿出榜。")
+    print(f"  1. 请仅将匿名包路径 `{pack_dir}` 汇报给用户/评委即可收工（严禁选手运行任何审计/压测/出榜脚本）；")
+    print("  2. 评委盲评期间仅阅读盲评可读区，严禁读取包内 `sealed/` 目录；")
+    print("  3. 评委提交完毕后，再由出榜方运行 `python leaderboard/finalize.py` 统一压测定稿出榜。")
     print("================================================================")
     return 0
 

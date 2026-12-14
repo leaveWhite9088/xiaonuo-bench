@@ -15,10 +15,36 @@ except Exception:
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print("用法: python tests/assert_smoke.py <tmp_dir> [--after-rejudge]")
+        print("用法: python tests/assert_smoke.py <tmp_dir> [--after-rejudge | --offline-check]")
         return 1
     tmp = Path(sys.argv[1]).resolve()
     after_rejudge = "--after-rejudge" in sys.argv[2:]
+    offline_check = "--offline-check" in sys.argv[2:]
+
+    if offline_check:
+        off = tmp / "offline_eval"
+        off_cache_file = off / "objective-cache" / "RefModel-s1.json"
+        assert off_cache_file.is_file(), f"离线凭包统分未落盘客观缓存: {off_cache_file}"
+        off_cache = json.loads(off_cache_file.read_text(encoding="utf-8"))
+        off_sc = off_cache["scores"]
+        assert off_sc["A_outcome"] == 30.0, f"离线凭包统分期望 A=30.0, 实际 {off_sc}"
+        assert off_sc["A_detail"]["A4_migration_regression"] == 4.0, f"离线凭包统分期望 A4=4.0, 实际 {off_sc}"
+        assert off_sc["C_quality"] == 25.0, f"离线凭包统分期望 C=25.0, 实际 {off_sc}"
+        assert off_sc["B_detail"]["B2_time9"] == 9.0, f"离线凭包统分期望 B2=9.0, 实际 {off_sc}"
+        assert "D" not in off_sc and "D1" not in off_sc, "离线缓存文件严禁混入盲评字段"
+        orig_cache = json.loads((tmp / "objective-cache" / "RefModel-s1.json").read_text(encoding="utf-8"))
+        assert off_cache["deliverable_sha256"] == orig_cache["deliverable_sha256"], (
+            "封存区离线还原算出的 deliverable_sha256 必须与原 runs/ 目录比特级一致！"
+        )
+        assert off_cache["scoring_sha256"] == orig_cache["scoring_sha256"]
+        off_verdict = json.loads((off / "verdicts" / "refmodel.json").read_text(encoding="utf-8"))
+        assert off_verdict["runs"][0]["objective_from_sealed"] is True
+        assert off_verdict["mean"]["D"] == 27.75
+        print(
+            f"离线凭双区匿名包 sealed/ 封存区统分严格断言通过！"
+            f"A=30.00, C=25.00, deliverable_sha256 与原始运行 100% 一致 ({off_cache['deliverable_sha256'][:12]})"
+        )
+        return 0
 
     stub_sc = json.loads((tmp / "runs" / "EmptyStub" / "评分.json").read_text(encoding="utf-8"))
     assert stub_sc["not_implemented"] is True, f"EmptyStub not_implemented 应为 True: {stub_sc}"

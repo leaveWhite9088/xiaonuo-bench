@@ -9,25 +9,31 @@
 评测在同一仓库中由**被测试者**与**评委**两个角色直接衔接，按严格时序推进：
 
 1. **被测试者开局（`tools/start_run.py`）**：
-   - 记录起点时间 `t0`，计算核心评测脚本与阶段题库的联合哈希 `env_commit` 写入 `runs/<名>/protocol.json`（`schema_version: 2`, `current_round: 1`）；
+   - 记录起点时间 `t0`，计算客观评测脚本与阶段题库的联合哈希 `env_commit`（`env_commit_scope: "objective_and_task"`）、`task_commit` 与 `scoring_commit` 写入 `runs/<名>/protocol.json`（`schema_version: 2`, `current_round: 1`）；
+   - 自动创建统一标准资源消耗文件 `runs/<名>/token_usage.json`（含 `schema_version`、`input_tokens`、`output_tokens`、`total_tokens`、`cache_read_tokens`、`cache_write_tokens`、`source`、`note`）；
    - 将第 1 轮模板 `src/sandbox_template/`（12 个接口）释放到 `runs/<名>/workspace/`，并在 `leaderboard/runs_log.jsonl` 登记开局事件。
 2. **被测试者两轮自助进阶（`tools/next_round.py`）**：
    - 选手在完成第 1 轮（12 接口）后运行 `tools/next_round.py --model <名>`：工具先执行当前轮次 `smoke_public.py` 门禁自检（若确需软绕过须显式传 `--force-advance` 并留痕），随后将当前干净源码归档至 `runs/<名>/snapshots/round1/` 并计算 SHA-256 写入 `protocol.json → round_snapshots`，最后将 `src/stages/round2/` 解锁进沙盒；
    - 完成第 2 轮（累计 28 接口）后再次运行 `tools/next_round.py --model <名>`，同理归档 `snapshots/round2/` 并解锁 `src/stages/round3/`（累计 38 接口）。
-3. **被测试者收官打包交接（`src/scoring/judge_pack.py`）**：
-   - 完成全部 3 轮开发、填写 `DECISIONS.md` 与 `token_usage.json` 后，运行 `judge_pack.py` 冻结结束时钟 `t1`（`end_iso`），归档 `snapshots/round3/` 并锁定终局 `code_sha256`；
-   - 自动抹除模型名、运行目录名与本机路径特征，对比三轮快照自动生成模块演进体积表 `EVOLUTION.md`，输出纯思想匿名包 `leaderboard/blind/<pack_id>/` 与私有映射 `leaderboard/blind-maps/<规范模型ID>.<pack_id>.blind-map.json`。
-   - **铁律**：打包阶段绝不运行官方压测，盲评包内绝不含任何客观分、耗时或测试结果。
+3. **被测试者收官打包交接（`src/scoring/judge_pack.py` · `xiaonuo-pack-v2` 双区匿名包）**：
+   - 完成全部 3 轮开发、填写 `DECISIONS.md` 与 `token_usage.json`、清空 `draft/` 后，运行 `judge_pack.py --model <名>`（支持 `--model-id`、`--runs`、`--session-log`、`--no-auto-session`、`--repack`、`--allow-incomplete-rounds`）；
+   - 打包前强制校验 `draft/` 为空、未预生成任何评分产物且 `token_usage.json` 为合法 JSON；随后冻结结束时钟 `t1`（`end_iso`），归档 `snapshots/round3/` 并锁定终局 `code_sha256`；
+   - 输出单包双区目录 `leaderboard/blind/<pack_id>/`（`format_version: "xiaonuo-pack-v2"`）与私有映射 `leaderboard/blind-maps/<规范模型ID>.<pack_id>.blind-map.json`：
+     - **盲评可读区**：`README.md`（首行醒目声明严禁读 `sealed/`）、`RUBRIC.md`、`SUBMIT.md`、`pack.json` 及彻底脱敏的 `case-XX/`（`OVERVIEW.md`、`EVOLUTION.md`、`DECISIONS.md`、`code/`）；
+     - **封存区 `sealed/`（盲评期间评委严禁读取）**：`DO_NOT_READ_DURING_BLIND_REVIEW.txt`、`manifest.json` 及各 `cases/<case_id>/` 下的脱敏 `protocol.json`（模型名替换为 `<MODEL_REDACTED>`、运行名替换为 `case_id`）、`token_usage.json`、`deliverables/`（含 `snapshots/round1..3/` 与终局 `workspace/`，忽略 `.db`/`.db-wal`/`.db-shm`/`__pycache__`）以及 `session/`（由 `src/scoring/session_capture.py` 自动探测或按 `--session-log` 采集并脱敏模型名/路径/用户名/密钥；探测不到时生成 `status="missing"` 的 `session_meta.json` 与告警，不中断打包）。
+   - **铁律**：选手打包后什么都不做；打包阶段绝不运行官方压测，盲评可读区内绝不含任何客观分、耗时或测试结果。
 4. **评委独立盲评、防重拦截与无泄密查缺（`src/scoring/judge_submit.py`）**：
-   - 评委仅接触 `leaderboard/blind/<pack_id>/`；
+   - 评委仅接触 `leaderboard/blind/<pack_id>/` 的**盲评可读区**，严禁读取同包内 `sealed/` 目录；
    - 按防通胀锚定标尺围绕 D1（商业判断 11）、D2（三轮演进架构 10）、D3（代码品味与诚实度 9）独立打分，逐条核验 `DECISIONS.md` 的 5 条声明与源码一致性，将评分原子追加至 `leaderboard/reviews.jsonl`（只写不读）；
-   - **默认一案一评防重**：按 `(pack_id, case_id, judge_id)` 作为唯一键，默认拒绝同一评委对已评案例的重复提交（返回退出码 `2`）。若需降低主观评分波动，应引入其他模型家族的新评委独立盲评取均值，而非同评委自评多遍；
-   - **无泄密查缺补交**：调度侧在遇到评委异常中断或超时需补交时，先执行 `judge_submit.py --pack-dir <包> --judge-id <ID> --check-missing` 获取该评委已提交与待提交的案例清单（严禁输出任何分数、评语或其他评委信息），再仅对缺失案例派发；
-   - **维护侧人工显式纠错通道**：评审日志坚持只追加、不改写历史行；仅当人工确认存在硬事实漏判或锚点修订时，维护侧可同时传入 `--allow-overwrite` 与非空 `--reason "<更正原因>"` 追加一条附带 `supersedes_review_id` 与 `overwrite_reason` 审计链的更正记录（仅开覆盖开关未写原因必须拒绝），该开关不向普通评委指引暴露。
-5. **评委收官核验、客观分双指纹缓存与实时合成出榜（`leaderboard/finalize.py`）**：
-   - 盲评全部收齐或后续更新后，先运行 `isolation_audit.py --strict` 与 `timing_audit.py runs --strict`，再执行 `leaderboard/finalize.py`；
+   - **统一退出码契约**：`0` 成功、`1` 参数/校验/IO 错误、`2` 同评委同案例重复提交被拒绝、`3` 覆写缺少非空 `--overwrite-reason` 或未开 `--allow-overwrite` 却传了 `--overwrite-reason`；
+   - **默认一案一评防重**：按 `(pack_id, case_id, judge_id)` 作为唯一键，默认拒绝同一评委对已评案例的重复提交（退出码 `2`）。若需降低主观评分波动，应引入其他模型家族的新评委独立盲评取均值，而非同评委自评多遍；
+   - **无泄密查缺补交**：调度侧在遇到评委异常中断或超时需补交时，先执行 `judge_submit.py --pack-dir <包> --judge-id <ID> --check-missing [--json]` 获取该评委已提交与待提交的案例清单（严禁输出任何分数、评语或其他评委信息），再仅对缺失案例派发；
+   - **维护侧人工显式纠错通道**：评审日志坚持只追加、不改写历史行；仅当人工确认存在硬事实漏判或锚点修订时，维护侧可同时传入隐藏参数 `--allow-overwrite` 与非空 `--overwrite-reason "<更正原因>"` 追加一条附带 `supersedes_review_id` 与 `overwrite_reason` 审计链的更正记录（缺原因或未成对使用返回退出码 `3`），该开关不向普通评委指引暴露。
+5. **评委收官核验、客观分双指纹缓存、凭包离线统分与实时合成出榜（`leaderboard/finalize.py`）**：
+   - 盲评全部收齐或后续更新后，先运行 `python tools/isolation_audit.py --strict`（区分盲评可读区与 `sealed/` 封存区校验，兼容历史 v1 包，并全量校验 `leaderboard/objective-cache/`）与 `python tools/timing_audit.py runs --strict`，再执行 `python leaderboard/finalize.py`；
    - 客观分与盲评分分离存储、独立核验：逐个校验三轮 `round_snapshots` SHA-256、终局 `code_sha256` 与题目契约 `task_commit`（严禁选手阶段预生成或篡改官方得分）；
-   - **双指纹客观分防篡改缓存（`leaderboard/objective-cache/`）**：比对当前评分配置/评分脚本整体指纹 `scoring_sha256` 与该局冻结交付物快照指纹 `deliverable_sha256` 及 `objective_digest`；两项指纹均未变动时直接复用已定稿客观分 `A + B + C = 70` 分，仅对新增或发生变动的局拉起 `score_run.py` 重跑（保留 `--force-rescore` 开关供强制全量重算）；
+   - **脱离 `runs/` 凭封存区离线统分**：支持 `--pack-dir <path>` 参数，当本地 `runs/<run_name>/` 缺失或显式指定 `--pack-dir` 时，自动从 `leaderboard/blind/<pack_id>/sealed/cases/<case_id>/` 还原临时三轮快照运行目录执行完整压测统分并落入 `leaderboard/objective-cache/`；
+   - **双指纹客观分防篡改缓存（`leaderboard/objective-cache/`）**：比对当前评分配置/评分脚本整体指纹 `scoring_sha256` 与该局冻结交付物快照指纹 `deliverable_sha256` 及 `objective_digest`；两项指纹均未变动时直接复用已定稿客观分 `A + B + C = 70` 分，仅对新增或发生变动的局拉起 `score_run.py` 重跑（提供 `--recompute` 主开关并保留 `--force-rescore` 兼容别名供强制全量重算）；
    - **盲评零缓存实时生效**：每次执行均实时重新读取 `leaderboard/reviews.jsonl` 最新评委打分合成 `D = 30` 分，同一模型存在多局运行记录时保留每局详细明细并按多局算术平均数重排更新 `leaderboard/scores.md` 与 `leaderboard/verdicts/<模型>.json`。
 
 ---

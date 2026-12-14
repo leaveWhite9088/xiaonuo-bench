@@ -56,7 +56,7 @@ try {
 
     # 未完成全部 3 轮直接 judge_pack（不带 --allow-incomplete-rounds）也必须被拦截
     $ErrorActionPreference = "Continue"
-    python src/scoring/judge_pack.py --model EmptyStub --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --runs-log $RunsLog > $null 2>&1
+    python src/scoring/judge_pack.py --model EmptyStub --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --draft-dir $DraftDir --runs-log $RunsLog --no-auto-session > $null 2>&1
     $packEarlyCode = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
     if ($packEarlyCode -eq 0) { throw "未完成 3 轮时默认 judge_pack 不应直接放行" }
@@ -67,12 +67,15 @@ try {
     python tools/next_round.py --model EmptyStub --runs-dir $RunsDir --runs-log $RunsLog --force-advance
     if ($LASTEXITCODE -ne 0) { throw "EmptyStub Round 2->3 force-advance 失败" }
 
-    python src/scoring/judge_pack.py --model EmptyStub --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --runs-log $RunsLog
+    $stubPackOut = python src/scoring/judge_pack.py --model EmptyStub --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --draft-dir $DraftDir --runs-log $RunsLog --no-auto-session | Out-String
     if ($LASTEXITCODE -ne 0) { throw "EmptyStub judge_pack 失败" }
+    if ($stubPackOut -notmatch "会话采集告警") { throw "EmptyStub 未提供会话路径时应输出会话采集告警" }
 
     $stubMapFile = Get-ChildItem "$BlindMapsDir/emptystub.*.blind-map.json" | Select-Object -First 1
     $stubMap = Get-Content $stubMapFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
     $stubPackDir = Join-Path $BlindDir $stubMap.pack_id
+    $stubSessMeta = Get-Content (Join-Path $stubPackDir "sealed/cases/case-01/session/session_meta.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($stubSessMeta.status -ne "missing") { throw "EmptyStub 禁用自动探测时 session_meta.status 应为 missing" }
 
     python src/scoring/judge_submit.py `
         --pack-dir $stubPackDir --case-id case-01 `
@@ -112,18 +115,24 @@ try {
 
     @"
 {
+  "schema_version": 1,
   "input_tokens": 96000,
   "output_tokens": 28500,
   "total_tokens": 124500,
+  "cache_read_tokens": 12000,
+  "cache_write_tokens": 3000,
   "source": "self_report",
   "note": "v2.0 3-round smoke test sample"
 }
 "@ | Set-Content -Path "$RunsDir/RefModel-s1/token_usage.json" -Encoding UTF8
 
-    python src/scoring/judge_pack.py --model RefModel-s1 --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --runs-log $RunsLog
+    $FakeSessionLog = Join-Path $TmpDir "ref_session.jsonl"
+    '{"role":"assistant","text":"Implementing RefModel-s1 with token sk-smoketestkey1234567890abcdef"}' | Set-Content -Path $FakeSessionLog -Encoding UTF8
+
+    python src/scoring/judge_pack.py --model RefModel-s1 --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --draft-dir $DraftDir --runs-log $RunsLog --session-log $FakeSessionLog
     if ($LASTEXITCODE -ne 0) { throw "RefModel-s1 judge_pack 失败" }
 
-    # 执行严格隔离审计（含核验三轮快照 SHA-256 与 EVOLUTION.md 脱敏）与时间重叠审计
+    # 执行严格隔离审计（含核验三轮快照 SHA-256、双区匿名包封存区与会话脱敏）与时间重叠审计
     python tools/isolation_audit.py --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --draft-dir $DraftDir --strict
     if ($LASTEXITCODE -ne 0) { throw "isolation_audit 严格检查未通过" }
     python tools/timing_audit.py $RunsDir --strict
@@ -136,15 +145,31 @@ try {
     if (-not (Test-Path (Join-Path $refPackDir "case-01/EVOLUTION.md"))) {
         throw "匿名盲评包缺少三轮演进对比文件 case-01/EVOLUTION.md"
     }
+    $refPackJson = Get-Content (Join-Path $refPackDir "pack.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($refPackJson.format_version -ne "xiaonuo-pack-v2") {
+        throw "匿名盲评包 pack.json 缺少 format_version=xiaonuo-pack-v2"
+    }
+    $refReadme = Get-Content (Join-Path $refPackDir "README.md") -Raw -Encoding UTF8
+    if ($refReadme -notmatch "sealed/") {
+        throw "匿名盲评包 README.md 缺少严禁读取 sealed/ 的醒目警示"
+    }
     $refSubmitMd = Get-Content (Join-Path $refPackDir "SUBMIT.md") -Raw -Encoding UTF8
-    if ($refSubmitMd -match "--update|--allow-overwrite") {
+    if ($refSubmitMd -match "--update|--allow-overwrite|--overwrite-reason") {
         throw "匿名盲评包 SUBMIT.md 不应向普通评委暴露人工纠错覆盖开关"
     }
+    $refSessMeta = Get-Content (Join-Path $refPackDir "sealed/cases/case-01/session/session_meta.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($refSessMeta.status -ne "captured") {
+        throw "RefModel-s1 传入 --session-log 后 session_meta.status 应为 captured"
+    }
+    $refRedactedSess = Get-Content (Join-Path $refPackDir "sealed/cases/case-01/session/$($refSessMeta.transcript_file)") -Raw -Encoding UTF8
+    if ($refRedactedSess -match "RefModel-s1|sk-smoketestkey1234567890abcdef") {
+        throw "RefModel-s1 脱敏会话日志仍泄露模型名或密钥"
+    }
 
-    # 提交前先验证只读查缺模式（无泄密）
+    # 提交前先验证只读查缺模式（无泄密，同时校验标准键 submitted/missing）
     $chkBefore = python src/scoring/judge_submit.py --pack-dir $refPackDir --judge-id judge-alpha --review-log $ReviewLog --check-missing --json | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0 -or $chkBefore.missing_cases.Count -ne 1 -or $chkBefore.missing_cases[0] -ne "case-01") {
-        throw "提交前查缺模式未准确返回缺失案例 case-01"
+    if ($LASTEXITCODE -ne 0 -or $chkBefore.missing.Count -ne 1 -or $chkBefore.missing[0] -ne "case-01" -or $chkBefore.submitted.Count -ne 0) {
+        throw "提交前查缺模式未准确返回标准 missing/submitted 清单"
     }
 
     # 两位独立评委盲评打分 + 验证同一评委重复提交被退出码 2 拦截 + 查缺状态更新
@@ -158,7 +183,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "RefModel 评委1 提交失败" }
 
     $chkAfter = python src/scoring/judge_submit.py --pack-dir $refPackDir --judge-id judge-alpha --review-log $ReviewLog --check-missing --json | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0 -or $chkAfter.missing_cases.Count -ne 0 -or $chkAfter.submitted_cases[0] -ne "case-01") {
+    if ($LASTEXITCODE -ne 0 -or $chkAfter.missing.Count -ne 0 -or $chkAfter.submitted[0] -ne "case-01") {
         throw "提交后查缺模式未准确更新为已提交 case-01"
     }
 
@@ -200,21 +225,31 @@ try {
     python tests/assert_smoke.py $TmpDir
     if ($LASTEXITCODE -ne 0) { throw "双基线首次定稿断言失败" }
 
-    # 验证开启 --allow-overwrite 但缺少 --reason 必须被拒绝
+    # 验证开启 --allow-overwrite 但缺少 --overwrite-reason 以及未开覆写填原因均严格返回退出码 3
     $ErrorActionPreference = "Continue"
     python src/scoring/judge_submit.py `
         --pack-dir $stubPackDir --case-id case-01 `
         --judge-id judge-alpha --judge-model claude-opus `
         --D1 0.5 --D2 0.0 --D3 1.5 `
-        --evidence "[重评复核 DECISIONS.md 与 code/app.py] 缺原因应被拒绝" `
-        --note "验证缺原因拦截" `
+        --evidence "[重评复核 DECISIONS.md 与 code/app.py] 缺原因应返回退出码 3" `
+        --note "验证缺原因退出码 3" `
         --review-log $ReviewLog `
         --allow-overwrite > $null 2>&1
     $noReasonExit = $LASTEXITCODE
+    python src/scoring/judge_submit.py `
+        --pack-dir $stubPackDir --case-id case-01 `
+        --judge-id judge-alpha --judge-model claude-opus `
+        --D1 0.5 --D2 0.0 --D3 1.5 `
+        --evidence "[重评复核 DECISIONS.md 与 code/app.py] 未开覆写填原因应返回退出码 3" `
+        --note "验证未开覆写填原因退出码 3" `
+        --review-log $ReviewLog `
+        --overwrite-reason "未开启覆写开关" > $null 2>&1
+    $reasonWithoutFlagExit = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
-    if ($noReasonExit -eq 0) { throw "开启 --allow-overwrite 但未提供 --reason 时不应放行" }
+    if ($noReasonExit -ne 3) { throw "开启 --allow-overwrite 但未提供 --overwrite-reason 期望退出码 3，实际 $noReasonExit" }
+    if ($reasonWithoutFlagExit -ne 3) { throw "未开启 --allow-overwrite 但传入 --overwrite-reason 期望退出码 3，实际 $reasonWithoutFlagExit" }
 
-    # 模拟维护侧人工纠错（显式 --allow-overwrite + 非空 --reason）修改 EmptyStub 的 D3（1.0 -> 1.5），验证 finalize.py 秒级复用客观分缓存并实时刷新榜单
+    # 模拟维护侧人工纠错（显式 --allow-overwrite + 非空 --overwrite-reason）修改 EmptyStub 的 D3（1.0 -> 1.5），验证 finalize.py 秒级复用客观分缓存并实时刷新榜单
     python src/scoring/judge_submit.py `
         --pack-dir $stubPackDir --case-id case-01 `
         --judge-id judge-alpha --judge-model claude-opus `
@@ -222,11 +257,12 @@ try {
         --evidence "[重评复核 DECISIONS.md 与 code/app.py] 空壳模板按红线微调 D3" `
         --note "空壳模板未编写任何业务逻辑，人工纠错验证实时刷新" `
         --review-log $ReviewLog `
-        --allow-overwrite --reason "冒烟测试验证人工纠错通道与客观缓存复用"
+        --allow-overwrite --overwrite-reason "冒烟测试验证人工纠错通道与客观缓存复用"
     if ($LASTEXITCODE -ne 0) { throw "EmptyStub 人工纠错覆盖提交失败" }
 
     python src/scoring/finalize.py `
         --runs-dir $RunsDir `
+        --blind-dir $BlindDir `
         --blind-maps-dir $BlindMapsDir `
         --review-log $ReviewLog `
         --leaderboard-path $ScoresMd `
@@ -237,9 +273,34 @@ try {
     python tests/assert_smoke.py $TmpDir --after-rejudge
     if ($LASTEXITCODE -ne 0) { throw "重评后客观分缓存命中与榜单实时更新断言失败" }
 
-    # 压测后再次复核隔离与各轮快照哈希、客观分防篡改摘要未受污染
+    # 验证完全脱离 runs/ 仅凭双区匿名包 sealed/ 封存区离线统分（--pack-dir）并落盘独立客观缓存
+    Write-Host "== [6b/6] 脱离 runs/ 独立凭双区匿名包 sealed/ 离线统分实测 ==" -ForegroundColor Cyan
+    $OfflineDir         = Join-Path $TmpDir "offline_eval"
+    $OfflineEmptyRuns   = Join-Path $OfflineDir "empty_runs"
+    $OfflineCacheDir    = Join-Path $OfflineDir "objective-cache"
+    $OfflineVerdictsDir = Join-Path $OfflineDir "verdicts"
+    $OfflineScoresMd    = Join-Path $OfflineDir "scores.md"
+    New-Item -ItemType Directory -Path $OfflineEmptyRuns | Out-Null
+
+    python src/scoring/finalize.py `
+        --pack-dir $refPackDir `
+        --runs-dir $OfflineEmptyRuns `
+        --blind-dir $BlindDir `
+        --blind-maps-dir $BlindMapsDir `
+        --review-log $ReviewLog `
+        --leaderboard-path $OfflineScoresMd `
+        --verdicts-dir $OfflineVerdictsDir `
+        --objective-cache-dir $OfflineCacheDir
+    if ($LASTEXITCODE -ne 0) { throw "离线凭 --pack-dir 统分失败" }
+
+    python tests/assert_smoke.py $TmpDir --offline-check
+    if ($LASTEXITCODE -ne 0) { throw "离线凭包统分断言失败" }
+
+    # 压测后再次复核隔离与各轮快照哈希、双区匿名包与客观分防篡改摘要未受污染
     python tools/isolation_audit.py --runs-dir $RunsDir --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --draft-dir $DraftDir --objective-cache-dir "$TmpDir/objective-cache" --strict
     if ($LASTEXITCODE -ne 0) { throw "压测后 isolation_audit 复核未通过" }
+    python tools/isolation_audit.py --runs-dir $OfflineEmptyRuns --blind-dir $BlindDir --blind-maps-dir $BlindMapsDir --draft-dir $DraftDir --objective-cache-dir $OfflineCacheDir --strict
+    if ($LASTEXITCODE -ne 0) { throw "离线凭包缓存 isolation_audit 复核未通过" }
 
     Remove-Item -Recurse -Force $TmpDir
     Write-Host "`nALL XIAONUO-V2.0 3-ROUND SMOKE & DUAL-BASELINE TESTS PASSED!" -ForegroundColor Green

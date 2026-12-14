@@ -45,6 +45,10 @@ class DuplicateReviewError(ReviewLogError):
     """同一评委对同一匿名包 case 重复提交异常。"""
 
 
+class OverwriteReasonError(ReviewLogError):
+    """显式纠错覆盖缺少非空 overwrite_reason 异常。"""
+
+
 @contextmanager
 def file_lock(target_path: Path, timeout: float = 15.0):
     """基于原子排他锁文件的跨进程写入保护。"""
@@ -287,9 +291,11 @@ def list_judge_case_status(
     return {
         "pack_id": pid,
         "judge_id": jid,
-        "total_cases": len(ordered_cases),
+        "submitted": submitted,
+        "missing": missing,
         "submitted_cases": submitted,
         "missing_cases": missing,
+        "total_cases": len(ordered_cases),
         "complete": len(missing) == 0,
     }
 
@@ -346,8 +352,8 @@ def append_review(
                     "如需降低主观波动请引入其他模型家族的新评委取均值，切勿同评委重复打分。"
                 )
             if not clean_reason:
-                raise ReviewLogError(
-                    "显式纠错覆盖必须提供非空的更正原因（overwrite_reason / --reason），"
+                raise OverwriteReasonError(
+                    "显式纠错覆盖必须提供非空的更正原因（--overwrite-reason / overwrite_reason），"
                     "如“硬事实漏判”或“锚点修订”。"
                 )
             rec["revision"] = len(prior_same_judge) + 1

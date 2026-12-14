@@ -6,7 +6,8 @@
 | --- | --- | --- |
 | `scores.md` | 汇总后公开 | 由 `finalize.py` 自动合成的 `xiaonuo-v2.0` 大榜与各模型压测/盲评明细表 |
 | `verdicts/<模型>.json` | 汇总后公开 | 每个规范模型 ID 的完整结构化裁决留档（均值、极差半宽、批次明细） |
-| `blind/<pack_id>/` | **评委盲评阶段唯一输入** | 由 `judge_pack.py` 生成的脱敏纯思想匿名包（含 `EVOLUTION.md`，绝不含模型名与客观分） |
+| `blind/<pack_id>/` | **评委盲评阶段唯一输入（仅盲评区，严禁读 `sealed/`）** | 由 `judge_pack.py` 生成的双区匿名包（`xiaonuo-pack-v2`）：盲评可读区含 `EVOLUTION.md`，不含模型名与客观分；`sealed/` 封存区仅供盲评后离线统分与会话取证 |
+| `objective-cache/*.json` | 汇总与审计阶段 | 独立存储已定稿客观分与双指纹摘要，严禁混入 D 层盲评字段 |
 | `blind-maps/*.json` | **仅出榜阶段读取** | 匿名包 `pack_id`/`case_id` 到真实模型与运行目录的私有映射（盲评阶段严禁读取） |
 | `reviews.jsonl` | **评委盲评只写不读** | 由 `judge_submit.py` 加锁原子追加的中心评审日志 |
 | `runs_log.jsonl` | 仅出榜与审计阶段可见 | 记录每次 `start`、`advance_round`、`pack`、`finalize` 生命周期事件的运行台账 |

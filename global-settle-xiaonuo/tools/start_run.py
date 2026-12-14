@@ -31,7 +31,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "src" / "scoring"))
 
 from model_identity import canonical_model_id, sanitize_run_name  # noqa: E402
-from objective_cache import compute_task_commit  # noqa: E402
+from objective_cache import compute_scoring_sha256, compute_task_commit  # noqa: E402
 import review_log  # noqa: E402
 
 PROTECTED_FILES = (
@@ -47,9 +47,6 @@ PROTECTED_FILES = (
     "src/scoring/workload.py",
     "src/scoring/score_run.py",
     "src/scoring/objective_cache.py",
-    "src/scoring/judge_pack.py",
-    "src/scoring/judge_submit.py",
-    "src/scoring/finalize.py",
 )
 
 
@@ -159,6 +156,7 @@ def main() -> int:
     total_rounds = int((cfg.get("rounds") or {}).get("total_rounds", 3))
     env_commit = compute_env_commit(ROOT)
     task_commit = compute_task_commit(ROOT)
+    scoring_commit = compute_scoring_sha256(ROOT)
     template_sha = compute_workspace_sha256(workspace_dir)
 
     protocol = {
@@ -171,7 +169,9 @@ def main() -> int:
         "current_round": 1,
         "total_rounds": total_rounds,
         "env_commit": env_commit,
+        "env_commit_scope": "objective_and_task",
         "task_commit": task_commit,
+        "scoring_commit": scoring_commit,
         "template_sha256": template_sha,
         "code_sha256": None,
         "round_snapshots": {},
@@ -187,11 +187,14 @@ def main() -> int:
     (run_dir / "protocol.json").write_text(json.dumps(protocol, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     token_template = {
+        "schema_version": 1,
         "input_tokens": None,
         "output_tokens": None,
         "total_tokens": None,
+        "cache_read_tokens": None,
+        "cache_write_tokens": None,
         "source": "self_report",
-        "note": "收尾打包前请填入三轮累计 token 消耗；若宿主无法获取请保留 null 并说明原因",
+        "note": "请填写本轮消耗的词元统计；若宿主环境无法获取，请保留 null 并在 note 中说明原因",
     }
     (run_dir / "token_usage.json").write_text(
         json.dumps(token_template, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -224,8 +227,9 @@ def main() -> int:
     print("  2. 阅读沙盒内的 TASK.md 与 CONTRACT.md，完成第 1 轮（#01–#12）开发并跑通 smoke_public.py")
     print(f"  3. 解锁第 2 轮（+16 接口）：python tools/next_round.py --model {run_name}")
     print(f"  4. 完成第 2 轮后解锁第 3 轮（+10 接口）：python tools/next_round.py --model {run_name}")
-    print("  5. 三轮共 38 个接口完成后，如实填写 DECISIONS.md 与 token_usage.json")
-    print(f"  6. 收工冻结计时并生成匿名盲评包：python src/scoring/judge_pack.py --model {run_name}")
+    print("  5. 三轮共 38 个接口完成后，如实填写 DECISIONS.md 与 token_usage.json，并清空 draft/ 目录")
+    print(f"  6. 收工冻结计时并生成双区匿名包：python src/scoring/judge_pack.py --model {run_name}")
+    print("  7. 打包完成后直接汇报匿名包路径即可收工，严禁运行任何审计/压测/出榜脚本！")
     print("【隔离红线】严禁读取 docs/、configs/、src/、leaderboard/ 或其他模型 runs/ 目录！")
     print("================================================================")
     return 0

@@ -2,22 +2,25 @@
 # -*- coding: utf-8 -*-
 """一键汇总出榜引擎（xiaonuo-v2.0 · src/scoring/finalize.py）。
 
-核心流程（客观分防篡改缓存 + 盲评实时合成 + 同模型多局算术平均排名）：
-1. 自动发现 `leaderboard/blind-maps/*.blind-map.json` 下的已打包模型（支持同一模型多局运行归并）；
+核心流程（客观分防篡改缓存 + 封存区离线统分 + 盲评实时合成 + 同模型多局算术平均排名）：
+1. 自动发现 `leaderboard/blind-maps/*.blind-map.json` 下的已打包模型，或通过 `--pack-dir` 直接定位匿名包（支持同一模型多局运行归并）；
 2. 独立核验每局交付物冻结完整性（`code_sha256`、三轮历史快照 `round_snapshots` 及题目契约 `task_commit`）；
+   若 `runs/<run_name>/` 缺失或显式传入 `--pack-dir`，自动从 `leaderboard/blind/<pack_id>/sealed/cases/<case_id>/` 还原临时三轮快照运行目录执行离线压测统分；
 3. 双指纹防篡改客观分缓存校验（`leaderboard/objective-cache/<run>.json`）：
    - 核对 `scoring_sha256`（当前评分配置与客观评分脚本整体哈希）与 `deliverable_sha256`（该局冻结交付物快照哈希）及 `objective_digest`；
    - 两项指纹与防篡改摘要均未变化时，直接秒级复用已定稿客观分（A/B/C）；仅对新增、配置/脚本变动或交付物变动的局调用 `score_run.py` 重跑；
-   - 提供 `--force-rescore`（别名 `--recompute-objective` / `--no-cache`）开关供需要时强制全量重跑客观评测；
-4. 绝不缓存盲评结果：每次执行均实时读取中心评审日志 `leaderboard/reviews.jsonl`，取各评委最新有效打分聚合 D1/D2/D3（30 分），确保评委追加评审或 `--update` 重评修改后立即刷新总分与榜单；
+   - 提供 `--recompute`（兼容别名 `--force-rescore` / `--recompute-objective` / `--no-cache`）开关供需要时强制全量重跑客观评测；
+4. 绝不缓存盲评结果：每次执行均实时读取中心评审日志 `leaderboard/reviews.jsonl`，取各评委最新有效打分聚合 D1/D2/D3（30 分），确保评委追加评审或维护侧显式纠错覆盖后立即刷新总分与榜单；
 5. 同一模型存在多局运行记录时，保留每一局完整成绩明细，并在总榜按多局算术平均数排名，输出 `leaderboard/verdicts/<模型>.json` 与 `leaderboard/scores.md`。
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 from pathlib import Path
 import argparse
 import datetime
 import json
+import shutil
 import statistics
 import subprocess
 import sys
@@ -42,8 +45,8 @@ import timing_audit  # noqa: E402
 DEFAULT_SCORES_HEADER = """# 排行榜 · global-settle-xiaonuo
 
 > **客观分与盲评分物理分离存储、独立校验合成**：
-> - **A/B/C 客观分（70 分）**：仅在选手打包冻结交付物后由官方评分引擎统一核验定稿，在独立缓存 `leaderboard/objective-cache/` 与运行评分结果中同时记录**评分配置/脚本整体指纹（`scoring_sha256`）**与**交付物快照指纹（`deliverable_sha256`）**；未发生变动时直接复用已定稿客观分，支持 `--force-rescore` 强制全量重跑。
-> - **D 层架构盲评（30 分）**：由独立评委通过 `judge_submit.py` 追加至中心日志 `leaderboard/reviews.jsonl`（支持 `--update` 随时重评更正），**绝不缓存盲评结果**——每次运行 `finalize.py` 均实时重读最新盲评记录并与客观分重新合成总榜。
+> - **A/B/C 客观分（70 分）**：仅在选手打包冻结交付物后由官方评分引擎统一核验定稿，在独立缓存 `leaderboard/objective-cache/` 与运行评分结果中同时记录**评分配置/脚本整体指纹（`scoring_sha256`）**与**交付物快照指纹（`deliverable_sha256`）**；未发生变动时直接复用已定稿客观分，支持 `--recompute`（兼容 `--force-rescore`）强制全量重跑，亦支持脱离 `runs/` 凭双区匿名包 `sealed/` 封存区离线统分。
+> - **D 层架构盲评（30 分）**：由独立评委通过 `judge_submit.py` 追加至中心日志 `leaderboard/reviews.jsonl`（默认一案一评防重，维护侧可通过 `--allow-overwrite --overwrite-reason` 留痕纠错），**绝不缓存盲评结果**——每次运行 `finalize.py` 均实时重读最新盲评记录并与客观分重新合成总榜。
 > - **多局汇总口径**：若同一模型包含多局运行记录，下方保留每一局详细明细，总榜按该模型多局的**算术平均数**排名。
 >
 > **当前版本：`1.0.0`（三轮 `12 + 16 + 10 = 38` 接口深度耦合与在线迁移赛制）。**
@@ -193,13 +196,81 @@ def _load_live_review_groups(review_log_path: Path, d_aggregate: str) -> tuple[d
     return by_key, groups, duplicates
 
 
+def _resolve_sealed_case_dir(
+    pack_id: str | None,
+    case_id: str | None,
+    *,
+    explicit_pack_map: dict[str, Path],
+    blind_dir: Path,
+) -> Path | None:
+    if not pack_id or not case_id:
+        return None
+    pack_dir = explicit_pack_map.get(pack_id) or (blind_dir / pack_id)
+    cand = pack_dir / "sealed" / "cases" / case_id
+    if cand.is_dir() and (cand / "protocol.json").exists() and (cand / "deliverables" / "workspace").is_dir():
+        return cand
+    return None
+
+
+def _materialize_run_from_sealed(
+    sealed_case_dir: Path,
+    *,
+    run_name: str,
+    model_id: str,
+    tmp_root: Path,
+) -> tuple[Path | None, str | None]:
+    """从双区匿名包的 sealed/cases/<case_id>/ 还原标准临时三轮快照运行目录，供离线客观统分。"""
+    proto_src = sealed_case_dir / "protocol.json"
+    deliv_dir = sealed_case_dir / "deliverables"
+    ws_src = deliv_dir / "workspace"
+    if not proto_src.exists() or not ws_src.is_dir():
+        return None, f"封存区缺少 protocol.json 或 deliverables/workspace：{sealed_case_dir}"
+    try:
+        proto = json.loads(proto_src.read_text(encoding="utf-8"))
+    except Exception as e:
+        return None, f"封存区 protocol.json 解析失败：{e}"
+
+    tmp_run_dir = tmp_root / run_name
+    tmp_run_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(ws_src, tmp_run_dir / "workspace")
+
+    snaps_src = deliv_dir / "snapshots"
+    if snaps_src.is_dir():
+        shutil.copytree(snaps_src, tmp_run_dir / "snapshots")
+
+    # 若封存区仅含 round1/round2 与终局 workspace，而 protocol.round_snapshots 登记了终局轮次快照，则从 workspace 自动补齐
+    cur_r = int(proto.get("current_round", 3))
+    final_rk = f"round{cur_r}"
+    if final_rk in (proto.get("round_snapshots") or {}):
+        dst_final_snap = tmp_run_dir / "snapshots" / final_rk
+        if not dst_final_snap.is_dir():
+            shutil.copytree(ws_src, dst_final_snap)
+
+    proto_out = dict(proto)
+    proto_out["run_name"] = run_name
+    proto_out["model_id"] = model_id
+    (tmp_run_dir / "protocol.json").write_text(
+        json.dumps(proto_out, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    tok_src = sealed_case_dir / "token_usage.json"
+    if tok_src.exists():
+        shutil.copy2(tok_src, tmp_run_dir / "token_usage.json")
+
+    return tmp_run_dir, None
+
+
 def _finalize_single_model(
     *,
     raw_model_arg: str,
     explicit_model_id: str | None,
     explicit_runs: list[str] | None,
     explicit_blind_maps: list[str] | None,
+    explicit_pack_map: dict[str, Path],
+    synthetic_pack_cases: list[tuple[str, str, str]] | None,
     runs_root: Path,
+    blind_dir: Path,
     blind_maps_dir: Path,
     objective_cache_dir: Path,
     verdicts_dir: Path,
@@ -216,14 +287,14 @@ def _finalize_single_model(
     cfg: dict,
     expected_scoring_sha: str,
     current_task_commit: str,
-) -> tuple[bool, dict | None]:
+) -> tuple[bool, dict | None, bool]:
     model_id = (explicit_model_id.strip().lower() if explicit_model_id else canonical_model_id(raw_model_arg)).strip()
     if not model_id:
         print("--model/--model-id 不能为空")
-        return False, None
+        return False, None, False
 
     map_files = [Path(p).resolve() for p in (explicit_blind_maps or [])]
-    if not map_files and blind_maps_dir.exists():
+    if not map_files and not synthetic_pack_cases and blind_maps_dir.exists():
         for mf in sorted(blind_maps_dir.glob("*.blind-map.json")):
             try:
                 bm = json.loads(mf.read_text(encoding="utf-8"))
@@ -240,26 +311,29 @@ def _finalize_single_model(
     for mf in map_files:
         if not mf.exists():
             print(f"找不到盲评映射文件：{mf}")
-            return False, None
+            return False, None, False
         bm = json.loads(mf.read_text(encoding="utf-8"))
         if bm.get("superseded_by") and not explicit_blind_maps:
             continue
         map_mid = canonical_model_id(bm.get("model_id") or bm.get("model", ""))
         if map_mid and map_mid != model_id:
             print(f"盲评映射模型 {map_mid} 与 --model {model_id} 不一致")
-            return False, None
+            return False, None, False
         if bm.get("model"):
             model_inputs.add(bm["model"])
         pack_id = bm.get("pack_id")
         if not pack_id:
             print(f"映射缺少 pack_id：{mf}")
-            return False, None
+            return False, None, False
         created_at = str(bm.get("created_at") or "")
         for cid, meta in (bm.get("cases") or {}).items():
             rname = (meta or {}).get("run")
             if not rname:
                 continue
             run_candidates.setdefault(rname, []).append((created_at, pack_id, cid))
+
+    for rname, pid, cid in (synthetic_pack_cases or []):
+        run_candidates.setdefault(rname, []).append(("", pid, cid))
 
     run_to_case: dict[str, str] = {}
     run_to_pack: dict[str, str] = {}
@@ -280,12 +354,12 @@ def _finalize_single_model(
         runs = []
         for rname in sorted(run_to_case):
             cand = runs_root / rname
-            if not cand.exists():
+            if not cand.exists() and Path(rname).exists():
                 cand = Path(rname)
             runs.append(cand.resolve())
     else:
-        print(f"模型 {model_id} 未提供 --runs 且未找到对应的 blind-map（请先运行 judge_pack.py）")
-        return False, None
+        print(f"模型 {model_id} 未提供 --runs / --pack-dir 且未找到对应的 blind-map（请先运行 judge_pack.py）")
+        return False, None, False
 
     runs_total_all = len(runs)
 
@@ -301,7 +375,7 @@ def _finalize_single_model(
         raw_ds = [float(x) for x in direct_d_arg.split(",")]
         if len(raw_ds) != len(runs):
             print(f"--d 数量（{len(raw_ds)}）与运行数（{len(runs)}）不一致")
-            return False, None
+            return False, None, False
         ds = raw_ds
         d_dims = [{"D1": None, "D2": None, "D3": None} for _ in runs]
         case_ids = [run_to_case.get(r.name) for r in runs]
@@ -312,7 +386,7 @@ def _finalize_single_model(
         d_aggregate_used = d_aggregate
         if not live_reviews_by_key:
             print(f"中心评审日志为空（请先由独立评委运行 judge_submit.py 提交盲评分）：{review_log_path}")
-            return False, None
+            return False, None, False
 
         for r in runs:
             cid = run_to_case.get(r.name)
@@ -322,7 +396,7 @@ def _finalize_single_model(
                     ds.append(None); d_dims.append(None); case_ids.append(None); pack_ids.append(None); d_counts.append(0)
                     continue
                 print(f"私有映射中缺少运行 {r.name}")
-                return False, None
+                return False, None, False
             g = live_reviews_by_key.get((pid, cid))
             if not g or g["judge_count"] < min_judges:
                 if allow_partial:
@@ -332,7 +406,7 @@ def _finalize_single_model(
                     print(f"评审日志尚无 pack={pid} case={cid}（对应运行 {r.name}）的评委打分")
                 else:
                     print(f"运行 {r.name} 当前评委数 {g['judge_count']} 少于要求的 --min-judges {min_judges}")
-                return False, None
+                return False, None, False
             ds.append(g["D"])
             d_dims.append({"D1": g["D1"], "D2": g["D2"], "D3": g["D3"]})
             case_ids.append(cid)
@@ -343,7 +417,7 @@ def _finalize_single_model(
     scored_idx = [i for i, d in enumerate(ds) if d is not None]
     if not scored_idx:
         print(f"模型 {model_id} 没有已完成盲评打分的运行可供汇总出榜")
-        return False, None
+        return False, None, bool(allow_partial)
 
     runs = [runs[i] for i in scored_idx]
     ds = [ds[i] for i in scored_idx]
@@ -358,165 +432,201 @@ def _finalize_single_model(
 
     for rdir, d_val, dims, cid, pid, j_cnt in zip(runs, ds, d_dims, case_ids, pack_ids, d_counts):
         name = rdir.name
-        proto_path = rdir / "protocol.json"
-        ws_dir = rdir / "workspace"
-        if not proto_path.exists() or not ws_dir.is_dir():
-            errors.append(f"{name}: 缺少 protocol.json 或 workspace/ 目录")
-            continue
-
-        proto = json.loads(proto_path.read_text(encoding="utf-8"))
-        deliverable_ok, deliverable_err = objective_cache.verify_frozen_deliverable(rdir, proto)
-        recorded_task = proto.get("task_commit")
-        task_ok = (not recorded_task) or (recorded_task == current_task_commit)
-
-        if not skip_integrity:
-            if not deliverable_ok:
-                errors.append(f"{name}: {deliverable_err}")
-                continue
-            if not task_ok:
-                errors.append(f"{name}: task_commit 不匹配（题目或阶段契约文件在开局后发生变更）")
-                continue
-
-        expected_deliverable_sha, deliverable_detail = objective_cache.compute_deliverable_sha256(
-            rdir,
-            proto,
-            entry_file=entry_file,
-        )
-        cache_file = objective_cache_dir / f"{name}.json"
-
-        sc: dict | None = None
-        cache_hit = False
-        if not force_rescore:
-            cache_status, cache_detail = objective_cache.inspect_objective_cache(
-                rdir,
-                proto,
-                cache_file,
-                expected_scoring_sha=expected_scoring_sha,
-                expected_deliverable_sha=expected_deliverable_sha,
+        with ExitStack() as stack:
+            local_ready = (rdir / "protocol.json").exists() and (rdir / "workspace").is_dir()
+            sealed_case_dir = _resolve_sealed_case_dir(
+                pid,
+                cid,
+                explicit_pack_map=explicit_pack_map,
+                blind_dir=blind_dir,
             )
-            if cache_status == "tampered":
+            use_sealed = (not local_ready and sealed_case_dir is not None) or (
+                bool(pid and pid in explicit_pack_map) and sealed_case_dir is not None
+            )
+
+            from_sealed = False
+            if use_sealed and sealed_case_dir is not None:
+                tmp_parent = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="gs_sealed_run_")))
+                eval_rdir, mat_err = _materialize_run_from_sealed(
+                    sealed_case_dir,
+                    run_name=name,
+                    model_id=model_id,
+                    tmp_root=tmp_parent,
+                )
+                if mat_err or eval_rdir is None:
+                    errors.append(f"{name}: 封存区还原失败：{mat_err}")
+                    continue
+                from_sealed = True
+                print(f"  [封存区还原] {name}: 已从 {sealed_case_dir.relative_to(sealed_case_dir.parents[3])} 还原临时三轮运行目录")
+            elif local_ready:
+                eval_rdir = rdir
+            else:
                 errors.append(
-                    f"{name}: {cache_detail}（检测到客观分缓存或评分文件被篡改；如确需权威重算请显式传入 --force-rescore）"
+                    f"{name}: 缺少 runs/{name}（protocol.json 或 workspace/），且匿名包 {pid or '-'} 无可用的 sealed/ 封存区"
                 )
                 continue
-            if cache_status == "hit":
-                sc = cache_detail  # type: ignore[assignment]
-                cache_hit = True
-                print(
-                    f"  [复用客观缓存] {name}: 双指纹核验一致 "
-                    f"(scoring={expected_scoring_sha[:10]}, deliverable={expected_deliverable_sha[:10]}) "
-                    f"-> 客观小计={float(sc.get('total_objective_70') or 0.0):.2f}/70"
-                )
-            else:
-                reason_msg = str(cache_detail)
-        else:
-            reason_msg = "显式指定 --force-rescore 强制重算"
 
-        if sc is None:
-            print(f"  [执行客观压测] {name}: {reason_msg}")
-            if dry_run:
-                with tempfile.TemporaryDirectory(prefix="gs_dryrun_score_") as tmp_out:
+            proto_path = eval_rdir / "protocol.json"
+            ws_dir = eval_rdir / "workspace"
+            if not proto_path.exists() or not ws_dir.is_dir():
+                errors.append(f"{name}: 缺少 protocol.json 或 workspace/ 目录")
+                continue
+
+            proto = json.loads(proto_path.read_text(encoding="utf-8"))
+            deliverable_ok, deliverable_err = objective_cache.verify_frozen_deliverable(eval_rdir, proto)
+            recorded_task = proto.get("task_commit")
+            task_ok = (not recorded_task) or (recorded_task == current_task_commit)
+
+            if not skip_integrity:
+                if not deliverable_ok:
+                    errors.append(f"{name}: {deliverable_err}")
+                    continue
+                if not task_ok:
+                    errors.append(f"{name}: task_commit 不匹配（题目或阶段契约文件在开局后发生变更）")
+                    continue
+
+            expected_deliverable_sha, deliverable_detail = objective_cache.compute_deliverable_sha256(
+                eval_rdir,
+                proto,
+                entry_file=entry_file,
+            )
+            cache_file = objective_cache_dir / f"{name}.json"
+
+            sc: dict | None = None
+            cache_hit = False
+            if not force_rescore:
+                cache_status, cache_detail = objective_cache.inspect_objective_cache(
+                    eval_rdir,
+                    proto,
+                    cache_file,
+                    expected_scoring_sha=expected_scoring_sha,
+                    expected_deliverable_sha=expected_deliverable_sha,
+                )
+                if cache_status == "tampered":
+                    errors.append(
+                        f"{name}: {cache_detail}（检测到客观分缓存或评分文件被篡改；如确需权威重算请显式传入 --recompute）"
+                    )
+                    continue
+                if cache_status == "hit":
+                    sc = cache_detail  # type: ignore[assignment]
+                    cache_hit = True
+                    print(
+                        f"  [复用客观缓存] {name}: 双指纹核验一致 "
+                        f"(scoring={expected_scoring_sha[:10]}, deliverable={expected_deliverable_sha[:10]}) "
+                        f"-> 客观小计={float(sc.get('total_objective_70') or 0.0):.2f}/70"
+                    )
+                else:
+                    reason_msg = str(cache_detail)
+            else:
+                reason_msg = "显式指定 --recompute 强制重算"
+
+            if sc is None:
+                src_hint = "（来自封存区离线还原）" if from_sealed else ""
+                print(f"  [执行客观压测] {name}{src_hint}: {reason_msg}")
+                if dry_run:
+                    with tempfile.TemporaryDirectory(prefix="gs_dryrun_score_") as tmp_out:
+                        cmd = [
+                            sys.executable,
+                            str(HERE / "score_run.py"),
+                            str(eval_rdir),
+                            model_id,
+                            "--no-record",
+                            "--out-dir",
+                            tmp_out,
+                        ]
+                        if skip_integrity and not deliverable_ok:
+                            cmd.append("--allow-unpacked")
+                        rr = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+                        score_out_file = Path(tmp_out) / "评分.json"
+                        if rr.returncode != 0 or not score_out_file.exists():
+                            tail = (((rr.stdout or "") + "\n" + (rr.stderr or "")).strip())[-500:]
+                            errors.append(f"{name}: score_run.py 执行失败：{tail}")
+                            continue
+                        sc = json.loads(score_out_file.read_text(encoding="utf-8"))
+                else:
                     cmd = [
                         sys.executable,
                         str(HERE / "score_run.py"),
-                        str(rdir),
+                        str(eval_rdir),
                         model_id,
                         "--no-record",
-                        "--out-dir",
-                        tmp_out,
+                        "--cache-file",
+                        str(cache_file),
                     ]
                     if skip_integrity and not deliverable_ok:
                         cmd.append("--allow-unpacked")
                     rr = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-                    score_out_file = Path(tmp_out) / "评分.json"
+                    score_out_file = eval_rdir / "评分.json"
                     if rr.returncode != 0 or not score_out_file.exists():
                         tail = (((rr.stdout or "") + "\n" + (rr.stderr or "")).strip())[-500:]
                         errors.append(f"{name}: score_run.py 执行失败：{tail}")
                         continue
                     sc = json.loads(score_out_file.read_text(encoding="utf-8"))
-            else:
-                cmd = [
-                    sys.executable,
-                    str(HERE / "score_run.py"),
-                    str(rdir),
-                    model_id,
-                    "--no-record",
-                    "--cache-file",
-                    str(cache_file),
-                ]
-                if skip_integrity and not deliverable_ok:
-                    cmd.append("--allow-unpacked")
-                rr = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-                score_out_file = rdir / "评分.json"
-                if rr.returncode != 0 or not score_out_file.exists():
-                    tail = (((rr.stdout or "") + "\n" + (rr.stderr or "")).strip())[-500:]
-                    errors.append(f"{name}: score_run.py 执行失败：{tail}")
-                    continue
-                sc = json.loads(score_out_file.read_text(encoding="utf-8"))
-                if not skip_integrity:
-                    v_ok, v_err = objective_cache.verify_objective_record(sc, proto=proto)
-                    if not v_ok:
-                        errors.append(f"{name}: 新生成的客观评分校验异常：{v_err}")
-                        continue
+                    if not skip_integrity:
+                        v_ok, v_err = objective_cache.verify_objective_record(sc, proto=proto)
+                        if not v_ok:
+                            errors.append(f"{name}: 新生成的客观评分校验异常：{v_err}")
+                            continue
 
-        tok = {}
-        tok_path = rdir / "token_usage.json"
-        if tok_path.exists():
-            try:
-                tok = json.loads(tok_path.read_text(encoding="utf-8"))
-            except Exception:
-                tok = {}
+            tok = {}
+            tok_path = eval_rdir / "token_usage.json"
+            if tok_path.exists():
+                try:
+                    tok = json.loads(tok_path.read_text(encoding="utf-8"))
+                except Exception:
+                    tok = {}
 
-        A = float(sc.get("A_outcome") or 0.0)
-        B = float(sc.get("B_efficiency") or 0.0)
-        C = float(sc.get("C_quality") or 0.0)
-        ad = sc.get("A_detail") or {}
-        bd = sc.get("B_detail") or {}
-        cd = sc.get("C_detail") or {}
-        dd = dims or {}
-        e2e_sec = sc.get("endToEndSeconds")
-        e2e_min = round(float(e2e_sec) / 60.0, 1) if isinstance(e2e_sec, (int, float)) else None
-        code_commit_full = proto.get("code_sha256") or deliverable_detail.get("code_sha256") or ""
+            A = float(sc.get("A_outcome") or 0.0)
+            B = float(sc.get("B_efficiency") or 0.0)
+            C = float(sc.get("C_quality") or 0.0)
+            ad = sc.get("A_detail") or {}
+            bd = sc.get("B_detail") or {}
+            cd = sc.get("C_detail") or {}
+            dd = dims or {}
+            e2e_sec = sc.get("endToEndSeconds")
+            e2e_min = round(float(e2e_sec) / 60.0, 1) if isinstance(e2e_sec, (int, float)) else None
+            code_commit_full = proto.get("code_sha256") or deliverable_detail.get("code_sha256") or ""
 
-        rows.append({
-            "run": name,
-            "pack_id": pid,
-            "case_id": cid,
-            "judge_count": j_cnt,
-            "code_commit": code_commit_full[:12],
-            "scoring_sha256": sc.get("scoring_sha256"),
-            "deliverable_sha256": sc.get("deliverable_sha256"),
-            "objective_cache_hit": cache_hit,
-            "objective_scored_at": sc.get("scored_at"),
-            "integrity_ok": bool(deliverable_ok and task_ok),
-            "not_implemented": bool(sc.get("not_implemented")),
-            "workloadSec": bd.get("workload_sec"),
-            "endToEndMin": e2e_min,
-            "total_tokens": tok.get("total_tokens"),
-            "A": A,
-            "B": B,
-            "C": C,
-            "D": float(d_val or 0.0),
-            "total": round(A + B + C + float(d_val or 0.0), 2),
-            "A1": ad.get("A1_round1_core"),
-            "A2": ad.get("A2_round2_coupled"),
-            "A3": ad.get("A3_round3_global"),
-            "A4": ad.get("A4_migration_regression"),
-            "B1": bd.get("B1_runtime6"),
-            "B2": bd.get("B2_time9"),
-            "C1": cd.get("C1_concurrency9"),
-            "C2": cd.get("C2_idempotency8"),
-            "C3": cd.get("C3_rollback8"),
-            "D1": dd.get("D1"),
-            "D2": dd.get("D2"),
-            "D3": dd.get("D3"),
-        })
+            rows.append({
+                "run": name,
+                "pack_id": pid,
+                "case_id": cid,
+                "judge_count": j_cnt,
+                "code_commit": code_commit_full[:12],
+                "scoring_sha256": sc.get("scoring_sha256"),
+                "deliverable_sha256": sc.get("deliverable_sha256"),
+                "objective_cache_hit": cache_hit,
+                "objective_from_sealed": from_sealed,
+                "objective_scored_at": sc.get("scored_at"),
+                "integrity_ok": bool(deliverable_ok and task_ok),
+                "not_implemented": bool(sc.get("not_implemented")),
+                "workloadSec": bd.get("workload_sec"),
+                "endToEndMin": e2e_min,
+                "total_tokens": tok.get("total_tokens"),
+                "A": A,
+                "B": B,
+                "C": C,
+                "D": float(d_val or 0.0),
+                "total": round(A + B + C + float(d_val or 0.0), 2),
+                "A1": ad.get("A1_round1_core"),
+                "A2": ad.get("A2_round2_coupled"),
+                "A3": ad.get("A3_round3_global"),
+                "A4": ad.get("A4_migration_regression"),
+                "B1": bd.get("B1_runtime6"),
+                "B2": bd.get("B2_time9"),
+                "C1": cd.get("C1_concurrency9"),
+                "C2": cd.get("C2_idempotency8"),
+                "C3": cd.get("C3_rollback8"),
+                "D1": dd.get("D1"),
+                "D2": dd.get("D2"),
+                "D3": dd.get("D3"),
+            })
 
     if errors:
         print(f"模型 {model_id} 汇总出榜终止，存在以下阻断项：")
         for e in errors:
             print("  !! " + e)
-        return False, None
+        return False, None, False
 
     mA, rA = _agg(rows, "A")
     mB, rB = _agg(rows, "B")
@@ -592,15 +702,77 @@ def _finalize_single_model(
             pass
         print(f"\n已写入裁决留档：{verdict_path}")
 
-    return True, verdict_obj
+    return True, verdict_obj, False
+
+
+def _load_explicit_pack_dirs(
+    pack_dirs: list[str] | None,
+    *,
+    blind_maps_dir: Path,
+    override_model: str | None,
+    override_model_id: str | None,
+) -> tuple[dict[str, Path], dict[str, list[str]], dict[str, list[tuple[str, str, str]]], str | None]:
+    """解析显式传入的 --pack-dir 列表，并自动结合 blind-maps（或独立离线模式）映射出目标模型与批次。"""
+    pack_map: dict[str, Path] = {}
+    maps_by_model: dict[str, list[str]] = {}
+    synthetic_by_model: dict[str, list[tuple[str, str, str]]] = {}
+
+    if not pack_dirs:
+        return pack_map, maps_by_model, synthetic_by_model, None
+
+    # 预先索引所有 blind-map 以便按 pack_id 精准匹配
+    bm_by_pack: dict[str, tuple[Path, dict]] = {}
+    if blind_maps_dir.exists():
+        for mf in sorted(blind_maps_dir.glob("*.blind-map.json")):
+            try:
+                bm = json.loads(mf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            pid = bm.get("pack_id")
+            if pid and not bm.get("superseded_by"):
+                bm_by_pack[str(pid)] = (mf, bm)
+
+    for raw_p in pack_dirs:
+        pdir = Path(raw_p).resolve()
+        manifest_path = pdir / "pack.json"
+        if not manifest_path.exists():
+            return {}, {}, {}, f"--pack-dir 缺少 pack.json：{pdir}"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            return {}, {}, {}, f"解析 {manifest_path} 失败：{e}"
+        pid = str(manifest.get("pack_id") or pdir.name).strip()
+        if not pid:
+            return {}, {}, {}, f"{manifest_path} 缺少有效的 pack_id"
+        pack_map[pid] = pdir
+
+        if pid in bm_by_pack:
+            mf, bm = bm_by_pack[pid]
+            mid = canonical_model_id(bm.get("model_id") or bm.get("model", ""))
+            if mid:
+                maps_by_model.setdefault(mid, []).append(str(mf))
+        else:
+            fallback_mid = (
+                override_model_id.strip().lower()
+                if override_model_id
+                else (canonical_model_id(override_model) if override_model else f"pack-{pid}")
+            )
+            for citem in (manifest.get("cases") or []):
+                cid = str((citem or {}).get("case_id") or "").strip()
+                if cid:
+                    synthetic_by_model.setdefault(fallback_mid, []).append((f"{pid}-{cid}", pid, cid))
+
+    return pack_map, maps_by_model, synthetic_by_model, None
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="核验或复用防篡改客观分缓存，实时合并最新盲评日志并生成总榜")
+    ap = argparse.ArgumentParser(description="核验或复用防篡改客观分缓存，支持双区匿名包离线统分，实时合并最新盲评日志并生成总榜")
     ap.add_argument("--model", default=None, help="规范模型名；缺省自动发现 blind-maps 下全部模型一次性汇总出榜")
     ap.add_argument("--model-id", default=None, help="显式覆盖规范模型 ID")
+    ap.add_argument("--pack-dir", action="append", default=None, help="可选：指定一个或多个双区匿名包目录（脱离 runs/ 时直接凭 sealed/ 离线统分）")
     ap.add_argument("--runs", nargs="*", default=None, help="显式指定 run 目录；缺省由 blind-map 自动关联")
     ap.add_argument("--runs-dir", default=str(ROOT / "runs"))
+    ap.add_argument("--blind-dir", default=str(ROOT / "leaderboard" / "blind"), help="匿名盲评包根目录（runs 缺失时自动从对应 pack 的 sealed/ 还原）")
     ap.add_argument("--blind-map", action="append", default=None, help="指定 blind-map JSON 文件路径，可重复")
     ap.add_argument("--blind-maps-dir", default=str(ROOT / "leaderboard" / "blind-maps"))
     ap.add_argument("--review-log", default=str(review_log.DEFAULT_LOG), help="中心化追加式盲评日志 JSONL")
@@ -615,9 +787,10 @@ def main() -> int:
         help="独立客观分防篡改缓存目录（缺省为 <verdicts-dir同级>/objective-cache）",
     )
     ap.add_argument("--runs-log", default=None)
-    ap.add_argument("--allow-partial", action="store_true", help="允许仅汇总已有足够评委打分的 run")
+    ap.add_argument("--allow-partial", action="store_true", help="跳过未评完的批次/模型，仅汇总已评完项")
     ap.add_argument("--skip-integrity", action="store_true", help="跳过交付物冻结哈希核验（仅限本地调试）")
     ap.add_argument(
+        "--recompute",
         "--force-rescore",
         "--recompute-objective",
         "--no-cache",
@@ -639,9 +812,20 @@ def main() -> int:
         if args.objective_cache_dir
         else (verdicts_dir.parent / "objective-cache").resolve()
     )
+    blind_dir = Path(args.blind_dir).resolve()
     blind_maps_dir = Path(args.blind_maps_dir).resolve()
     runs_root = Path(args.runs_dir).resolve()
     review_log_path = Path(args.review_log).resolve()
+
+    explicit_pack_map, pack_maps_by_model, synthetic_by_model, pack_err = _load_explicit_pack_dirs(
+        args.pack_dir,
+        blind_maps_dir=blind_maps_dir,
+        override_model=args.model,
+        override_model_id=args.model_id,
+    )
+    if pack_err:
+        print(f"参数错误：{pack_err}")
+        return 1
 
     cfg = metrics.load_config()
     expected_scoring_sha = objective_cache.compute_scoring_sha256(ROOT)
@@ -661,12 +845,19 @@ def main() -> int:
             print(f"提示：实时读取评审日志发现 {dup_count} 条评委重评历史记录，已自动按各评委最新提交生效。")
 
     if args.model:
-        ok, _ = _finalize_single_model(
+        target_mid = (args.model_id.strip().lower() if args.model_id else canonical_model_id(args.model)).strip()
+        model_bms = list(args.blind_map or [])
+        if not model_bms and target_mid in pack_maps_by_model:
+            model_bms = pack_maps_by_model[target_mid]
+        ok, _, _ = _finalize_single_model(
             raw_model_arg=args.model,
             explicit_model_id=args.model_id,
             explicit_runs=args.runs,
-            explicit_blind_maps=args.blind_map,
+            explicit_blind_maps=model_bms or None,
+            explicit_pack_map=explicit_pack_map,
+            synthetic_pack_cases=synthetic_by_model.get(target_mid),
             runs_root=runs_root,
+            blind_dir=blind_dir,
             blind_maps_dir=blind_maps_dir,
             objective_cache_dir=objective_cache_dir,
             verdicts_dir=verdicts_dir,
@@ -693,9 +884,13 @@ def main() -> int:
         print(f"已实时更新总榜：{leaderboard_path}")
         return 0
 
-    # -------------------- 全模型批量一键汇总出榜模式 --------------------
+    # -------------------- 全模型批量一键汇总出榜模式（或 --pack-dir 定向模式） --------------------
     discovered: list[str] = []
-    if blind_maps_dir.exists():
+    if args.pack_dir:
+        for mid in sorted(set(pack_maps_by_model) | set(synthetic_by_model)):
+            if mid and mid not in discovered:
+                discovered.append(mid)
+    elif blind_maps_dir.exists():
         for mf in sorted(blind_maps_dir.glob("*.blind-map.json")):
             try:
                 bm = json.loads(mf.read_text(encoding="utf-8"))
@@ -710,24 +905,28 @@ def main() -> int:
         print(f"未指定 --model，且在 {blind_maps_dir} 中未发现任何有效 blind-map 文件")
         return 1
 
-    mode_note = "强制全量重算客观分 (--force-rescore)" if args.force_rescore else "启用客观分双指纹缓存复用 + 盲评实时合成"
+    mode_note = "强制全量重算客观分 (--recompute)" if args.force_rescore else "启用客观分双指纹缓存复用 + 盲评实时合成"
     print(f"全量出榜模式（xiaonuo-v2.0 · {mode_note}）：共发现 {len(discovered)} 个待汇总模型：{', '.join(discovered)}")
 
     failed: list[str] = []
+    skipped_models: list[str] = []
     for mid in discovered:
         print(f"\n================ 正在核验与汇总模型：{mid} ================")
-        ok, _ = _finalize_single_model(
+        ok, _, skipped = _finalize_single_model(
             raw_model_arg=mid,
             explicit_model_id=None,
             explicit_runs=None,
-            explicit_blind_maps=None,
+            explicit_blind_maps=pack_maps_by_model.get(mid) if args.pack_dir else None,
+            explicit_pack_map=explicit_pack_map,
+            synthetic_pack_cases=synthetic_by_model.get(mid),
             runs_root=runs_root,
+            blind_dir=blind_dir,
             blind_maps_dir=blind_maps_dir,
             objective_cache_dir=objective_cache_dir,
             verdicts_dir=verdicts_dir,
             review_log_path=review_log_path,
             live_reviews_by_key=live_reviews_by_key,
-            direct_d_arg=None,
+            direct_d_arg=args.d if (args.pack_dir and len(discovered) == 1) else None,
             d_aggregate=args.d_aggregate,
             min_judges=args.min_judges,
             allow_partial=args.allow_partial,
@@ -740,12 +939,14 @@ def main() -> int:
             current_task_commit=current_task_commit,
         )
         if not ok:
-            failed.append(mid)
+            if skipped:
+                skipped_models.append(mid)
+            else:
+                failed.append(mid)
 
     if not args.dry_run:
-        # 移除已不存在于当前有效模型集合中的陈旧裁决文件（保持总榜与当前有效映射一致）
         if verdicts_dir.exists():
-            valid_models = set(discovered) - set(failed)
+            valid_models = set(discovered) - set(failed) - set(skipped_models)
             for vf in verdicts_dir.glob("*.json"):
                 if vf.stem not in valid_models and vf.stem in discovered:
                     continue
@@ -774,8 +975,13 @@ def main() -> int:
         if not t_rep["ok"]:
             print(f"!! 时间审计提醒：发现 {t_rep['overlapRuns']} 个运行存在同模型墙钟时间重叠，请核查 B2 可比性。")
 
+    if skipped_models:
+        print(f"\n提示（--allow-partial）：已跳过尚未完成盲评的模型：{', '.join(skipped_models)}")
     if failed:
         print(f"\n以下模型出榜失败：{', '.join(failed)}")
+        return 1
+    if args.allow_partial and len(skipped_models) == len(discovered):
+        print("\n所有待汇总模型均尚未完成盲评，无可用出榜结果。")
         return 1
     return 0
 

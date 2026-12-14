@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
 import json
 import sys
 import tempfile
@@ -144,6 +145,146 @@ class TestTimingAndIsolationAudit(unittest.TestCase):
             rep1 = isolation_audit.audit_isolation(runs_dir, blind_dir, maps_dir, draft_dir)
             self.assertFalse(rep1["ok"])
             self.assertIn("尚未执行 judge_pack", "\n".join(rep1["issues"]))
+
+    def test_isolation_audit_v1_compat_v2_sealed_env_tamper_and_cache_guard(self):
+        env_c = start_run.compute_env_commit(ROOT)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            runs_dir = base / "runs"
+            blind_dir = base / "blind"
+            maps_dir = base / "blind-maps"
+            draft_dir = base / "draft"
+            cache_dir = base / "objective-cache"
+            maps_dir.mkdir(parents=True)
+
+            # 1) 老 v1 盲评包（不含 sealed/）应向后兼容通过
+            v1_pack = blind_dir / "aaaa11112222"
+            v1_pack.mkdir(parents=True)
+            (v1_pack / "README.md").write_text("# Legacy v1 pack\n", encoding="utf-8")
+            (v1_pack / "pack.json").write_text(json.dumps({"schema_version": 2, "pack_id": "aaaa11112222", "cases": [{"case_id": "case-01"}]}), encoding="utf-8")
+            (maps_dir / "legacyv1.aaaa11112222.blind-map.json").write_text(
+                json.dumps({"model": "LegacyV1", "model_id": "legacyv1", "pack_id": "aaaa11112222", "cases": {"case-01": {"run": "LegacyV1"}}}),
+                encoding="utf-8",
+            )
+
+            # 2) 新 v2 双区盲评包合法结构应通过审计
+            v2_pack = blind_dir / "bbbb33334444"
+            v2_case = v2_pack / "sealed" / "cases" / "case-01"
+            (v2_case / "deliverables" / "workspace").mkdir(parents=True)
+            (v2_case / "deliverables" / "workspace" / "app.py").write_text("# ok\n", encoding="utf-8")
+            (v2_case / "session").mkdir(parents=True)
+            ws_sha = start_run.compute_workspace_sha256(v2_case / "deliverables" / "workspace")
+            deliv_sha = start_run.compute_workspace_sha256(v2_case / "deliverables")
+            transcript_bytes = b'{"role":"assistant","text":"clean <MODEL_REDACTED>"}\n'
+            (v2_case / "session" / "transcript_redacted.jsonl").write_bytes(transcript_bytes)
+            (v2_case / "session" / "session_meta.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "status": "captured",
+                    "source_type": "explicit",
+                    "captured_at": "2026-12-13T00:00:00Z",
+                    "transcript_file": "transcript_redacted.jsonl",
+                    "original_size_bytes": len(transcript_bytes),
+                    "redacted_size_bytes": len(transcript_bytes),
+                    "redacted_sha256": hashlib.sha256(transcript_bytes).hexdigest(),
+                    "truncated": False,
+                    "redaction_applied": True,
+                    "warning": None,
+                }),
+                encoding="utf-8",
+            )
+            (v2_case / "protocol.json").write_text(
+                json.dumps({
+                    "schema_version": 2,
+                    "run_name": "case-01",
+                    "model_id": "<MODEL_REDACTED>",
+                    "status": "packed",
+                    "code_sha256": ws_sha,
+                    "timing": {"t0_iso": "2026-12-13T00:00:00Z", "end_iso": "2026-12-13T00:10:00Z"},
+                }),
+                encoding="utf-8",
+            )
+            (v2_case / "token_usage.json").write_text(json.dumps({"schema_version": 1, "total_tokens": 100}), encoding="utf-8")
+            (v2_pack / "sealed" / "DO_NOT_READ_DURING_BLIND_REVIEW.txt").write_text("DO NOT READ\n", encoding="utf-8")
+            (v2_pack / "sealed" / "manifest.json").write_text(
+                json.dumps({
+                    "schema_version": 2,
+                    "format_version": "xiaonuo-pack-v2",
+                    "benchmark": "global-settle-xiaonuo",
+                    "pack_id": "bbbb33334444",
+                    "created_at": "2026-12-13T00:10:00Z",
+                    "blind_judge_forbidden": True,
+                    "cases": [{
+                        "case_id": "case-01",
+                        "protocol_file": "cases/case-01/protocol.json",
+                        "token_usage_file": "cases/case-01/token_usage.json",
+                        "deliverables_dir": "cases/case-01/deliverables",
+                        "deliverables_sha256": deliv_sha,
+                        "session_meta_file": "cases/case-01/session/session_meta.json",
+                        "session_status": "captured",
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            (v2_pack / "README.md").write_text("严禁读取 sealed/ 目录！\n", encoding="utf-8")
+            (v2_pack / "SUBMIT.md").write_text("python src/scoring/judge_submit.py --check-missing\n", encoding="utf-8")
+            (v2_pack / "pack.json").write_text(
+                json.dumps({
+                    "schema_version": 2,
+                    "format_version": "xiaonuo-pack-v2",
+                    "pack_id": "bbbb33334444",
+                    "blind": True,
+                    "sealed_dir": "sealed",
+                    "sealed_manifest": "sealed/manifest.json",
+                    "cases": [{"case_id": "case-01"}],
+                }),
+                encoding="utf-8",
+            )
+            (maps_dir / "modelv2.bbbb33334444.blind-map.json").write_text(
+                json.dumps({"model": "ModelV2Secret", "model_id": "modelv2secret", "pack_id": "bbbb33334444", "cases": {"case-01": {"run": "ModelV2Secret"}}}),
+                encoding="utf-8",
+            )
+
+            rep_ok = isolation_audit.audit_isolation(runs_dir, blind_dir, maps_dir, draft_dir, cache_dir)
+            self.assertTrue(rep_ok["ok"], msg=str(rep_ok))
+            self.assertEqual(rep_ok["legacy_v1_packs"], 1)
+            self.assertEqual(rep_ok["v2_packs"], 1)
+
+            # 3) 注入四类破坏：sealed 协议泄露模型名、sealed 会话泄露模型名、deliverables 篡改、独立客观缓存混入盲评字段 + in_progress 篡改 env_commit
+            (v2_case / "protocol.json").write_text(
+                json.dumps({"run_name": "ModelV2Secret", "model_id": "modelv2secret", "code_sha256": ws_sha}),
+                encoding="utf-8",
+            )
+            (v2_case / "session" / "transcript_redacted.jsonl").write_text("leaked ModelV2Secret here\n", encoding="utf-8")
+            (v2_case / "deliverables" / "workspace" / "app.py").write_text("# tampered\n", encoding="utf-8")
+            cache_dir.mkdir(parents=True)
+            (cache_dir / "OrphanTampered.json").write_text(
+                json.dumps({"D": 25.0, "scores": {"D1": 9.0, "official_finalized": True}}),
+                encoding="utf-8",
+            )
+            bad_inprog = runs_dir / "TamperedEnv-s1"
+            (bad_inprog / "workspace").mkdir(parents=True)
+            (bad_inprog / "protocol.json").write_text(
+                json.dumps({
+                    "schema_version": 2,
+                    "run_name": "TamperedEnv-s1",
+                    "model_id": "tamperedenv",
+                    "status": "in_progress",
+                    "env_commit": "0" * 64 if env_c != "0" * 64 else "1" * 64,
+                    "env_commit_scope": "objective_and_task",
+                    "timing": {"t0_iso": "2026-12-13T00:00:00Z", "end_iso": None},
+                }),
+                encoding="utf-8",
+            )
+
+            rep_bad = isolation_audit.audit_isolation(runs_dir, blind_dir, maps_dir, draft_dir, cache_dir)
+            self.assertFalse(rep_bad["ok"])
+            joined = "\n".join(rep_bad["issues"])
+            self.assertIn("protocol.json", joined)
+            self.assertIn("transcript_redacted.jsonl", joined)
+            self.assertIn("交付物树哈希不匹配", joined)
+            self.assertIn("OrphanTampered.json", joined)
+            self.assertIn("TamperedEnv-s1", joined)
 
 
 if __name__ == "__main__":

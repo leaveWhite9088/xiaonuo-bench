@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""一键汇总出榜快捷入口：核验/复用防篡改客观分缓存，实时读取最新盲评日志并按多局算术平均合成总榜。
+"""一键汇总出榜快捷入口：核验/复用防篡改客观分缓存，支持双区匿名包离线统分，实时读取最新盲评日志并按多局算术平均合成总榜。
 
 用法：
-    python leaderboard/finalize.py                   # 复用未变动局的已定稿客观分，实时读取最新盲评刷新榜单
-    python leaderboard/finalize.py --force-rescore   # 忽略客观分缓存，强制全量重新跑三轮迁移压测
-    python leaderboard/finalize.py --dry-run         # 仅打印合成成绩，不改写榜单与缓存文件
-    python leaderboard/finalize.py --model Demo      # 仅针对指定模型汇总并刷新总榜
+    python leaderboard/finalize.py                              # 复用未变动局的已定稿客观分，实时读取最新盲评刷新榜单
+    python leaderboard/finalize.py --recompute                  # 忽略客观分缓存，强制全量重新跑三轮迁移压测（兼容 --force-rescore）
+    python leaderboard/finalize.py --dry-run                    # 仅打印合成成绩，不改写榜单与缓存文件
+    python leaderboard/finalize.py --model Demo                 # 仅针对指定模型汇总并刷新总榜
+    python leaderboard/finalize.py --pack-dir leaderboard/blind/<id>  # 脱离 runs/ 直接凭双区匿名包 sealed/ 封存区离线统分
 """
 from __future__ import annotations
 

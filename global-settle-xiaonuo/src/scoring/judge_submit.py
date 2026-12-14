@@ -4,8 +4,8 @@
 
 核心纪律：
 1. 默认一案一评防重：按 (pack_id, case_id, judge_id) 唯一键默认拒绝重复提交（返回退出码 2）；
-2. 显式纠错通道（仅限维护/汇总侧）：仅当同时传入 --allow-overwrite 与非空 --reason 时才追加更正记录，
-   并自动写入 revision、supersedes_review_id 与 overwrite_reason 审计链；
+2. 显式纠错通道（仅限维护/汇总侧）：仅当同时传入 --allow-overwrite 与非空 --overwrite-reason 时才追加更正记录，
+   并自动写入 revision、supersedes_review_id 与 overwrite_reason 审计链；缺原因或未开覆写填原因返回退出码 3；
 3. 无泄密只读查缺：--check-missing 仅输出该评委在当前盲评包下的已提交与待提交 case_id 清单，
    严禁输出任何分数、评语或其他评委的存在与结果。
 """
@@ -50,8 +50,6 @@ def main() -> int:
     # 无泄密只读查缺模式
     ap.add_argument(
         "--check-missing",
-        "--missing-cases",
-        "--status",
         dest="check_missing",
         action="store_true",
         help="只读查缺模式：仅输出该评委在当前盲评包下的已提交与待提交 case_id 清单（零分数、零他评泄露）",
@@ -73,22 +71,18 @@ def main() -> int:
     ap.add_argument("--note", default=None, help="必填：最强反证 / 最大工程短板说明")
     ap.add_argument("--claims-checked", default="", help="可选补充：5 条声明核对摘要")
 
-    # 人工纠错覆盖通道（仅限维护/汇总侧使用，不面向普通评委指引暴露）
+    # 人工纠错覆盖通道（仅限维护/汇总侧使用，隐藏参数不面向普通评委暴露）
     ap.add_argument(
         "--allow-overwrite",
-        "--update",
-        "--supersede",
-        "--rejudge",
         dest="allow_overwrite",
         action="store_true",
-        help="[仅限维护/汇总侧人工纠错] 显式允许追加更正记录覆盖同一评委旧分，必须同时提供非空 --reason",
+        help=argparse.SUPPRESS,
     )
     ap.add_argument(
-        "--reason",
         "--overwrite-reason",
-        dest="reason",
-        default="",
-        help="[仅限维护/汇总侧人工纠错] 配合 --allow-overwrite 使用，必填非空更正原因（如硬事实漏判、锚点修订）",
+        dest="overwrite_reason",
+        default=None,
+        help=argparse.SUPPRESS,
     )
     args = ap.parse_args()
 
@@ -154,16 +148,17 @@ def main() -> int:
         print("提交失败：--note 不能为空，请写明该作品的“最强反证 / 最大短板”。")
         return 1
 
-    clean_reason = (args.reason or "").strip()
+    raw_reason = args.overwrite_reason
+    clean_reason = (raw_reason or "").strip() if isinstance(raw_reason, str) else ""
     if args.allow_overwrite and not clean_reason:
         print(
-            "提交被拒绝：显式纠错覆盖（--allow-overwrite）必须同时提供非空的 --reason 更正原因"
+            "提交被拒绝：显式纠错覆盖（--allow-overwrite）必须同时提供非空的 --overwrite-reason 更正原因"
             "（如“硬事实漏判”或“锚点修订”）。"
         )
-        return 1
-    if clean_reason and not args.allow_overwrite:
-        print("提交失败：--reason 仅可配合 --allow-overwrite 人工纠错模式使用。")
-        return 1
+        return 3
+    if raw_reason is not None and not args.allow_overwrite:
+        print("提交被拒绝：--overwrite-reason 仅可配合 --allow-overwrite 人工纠错模式使用。")
+        return 3
 
     rec = {
         "schema_version": review_log.SCHEMA_VERSION,
@@ -188,6 +183,9 @@ def main() -> int:
     except review_log.DuplicateReviewError as e:
         print("提交被拒绝（重复评分拦截）：" + str(e))
         return 2
+    except review_log.OverwriteReasonError as e:
+        print("提交被拒绝（缺少覆写原因）：" + str(e))
+        return 3
     except review_log.ReviewLogError as e:
         print("提交失败：" + str(e))
         return 1

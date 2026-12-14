@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -311,22 +312,40 @@ class TestModelIdentityAndReviewLog(unittest.TestCase):
             self.assertEqual(r_dup.returncode, 2, r_dup.stdout + r_dup.stderr)
             self.assertIn("重复", r_dup.stdout + r_dup.stderr)
 
-            # 3) 开启 --allow-overwrite 但缺少 --reason 或仅空白 --reason 必须拒绝
-            for extra_args in (["--allow-overwrite"], ["--allow-overwrite", "--reason", "   "]):
-                r_no_reason = subprocess.run(
+            # 3) 开启 --allow-overwrite 但缺少 --overwrite-reason、仅空白原因、或未开覆写却传原因，均严格返回退出码 3
+            for extra_args in (
+                ["--allow-overwrite"],
+                ["--allow-overwrite", "--overwrite-reason", "   "],
+                ["--overwrite-reason", "未开启覆写开关时不应允许传原因"],
+            ):
+                r_bad_reason = subprocess.run(
                     [sys.executable, submit_script,
                      "--pack-dir", str(pack_dir), "--case-id", "case-01",
                      "--judge-id", "judge-alpha", "--judge-model", "alpha-model",
                      "--D1", "8.5", "--D2", "7.5", "--D3", "7.0",
-                     "--evidence", "[缺原因纠错测试] 必须被拒绝",
-                     "--note", "缺原因应拒绝",
+                     "--evidence", "[覆写原因校验测试] 必须返回退出码 3",
+                     "--note", "覆写原因成对校验",
                      "--review-log", str(log_file), *extra_args],
                     capture_output=True, text=True, encoding="utf-8", errors="replace",
                 )
-                self.assertNotEqual(r_no_reason.returncode, 0, "开启覆盖但缺原因必须拒绝")
-                self.assertIn("--reason", r_no_reason.stdout + r_no_reason.stderr)
+                self.assertEqual(r_bad_reason.returncode, 3, f"期望退出码 3，实际 {r_bad_reason.returncode}: {r_bad_reason.stdout}{r_bad_reason.stderr}")
+                self.assertIn("--overwrite-reason", r_bad_reason.stdout + r_bad_reason.stderr)
 
-            # 4) 带非空 --reason 的显式纠错成功追加，保留历史行、审计字段并实时生效
+            # 3b) 验证旧分裂别名均已彻底移除，且隐藏参数不在 --help 暴露
+            for legacy_flag in ("--update", "--supersede", "--rejudge", "--reason", "--missing-cases", "--status"):
+                cmd_legacy = [sys.executable, submit_script, "--pack-dir", str(pack_dir), "--judge-id", "judge-alpha", legacy_flag]
+                if legacy_flag == "--reason":
+                    cmd_legacy.append("legacy")
+                r_leg = subprocess.run(cmd_legacy, capture_output=True, text=True, encoding="utf-8", errors="replace")
+                self.assertNotEqual(r_leg.returncode, 0, f"旧参数 {legacy_flag} 应已被移除")
+            r_help = subprocess.run(
+                [sys.executable, submit_script, "--help"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertNotIn("--allow-overwrite", r_help.stdout)
+            self.assertNotIn("--overwrite-reason", r_help.stdout)
+
+            # 4) 带非空 --overwrite-reason 的显式纠错成功追加，保留历史行、审计字段并实时生效
             lines_before = [l for l in log_file.read_text(encoding="utf-8").splitlines() if l.strip()]
             first_alpha_rec = [json.loads(l) for l in lines_before if json.loads(l)["judge_id"] == "judge-alpha"][0]
 
@@ -338,7 +357,7 @@ class TestModelIdentityAndReviewLog(unittest.TestCase):
                  "--evidence", "[人工纠错复核] C1-C5 复核后确认无误",
                  "--note", "纠错后保留并发锁粒度建议",
                  "--review-log", str(log_file),
-                 "--allow-overwrite", "--reason", "硬事实漏判：初评漏看了 migrations.py 增量迁表"],
+                 "--allow-overwrite", "--overwrite-reason", "硬事实漏判：初评漏看了 migrations.py 增量迁表"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             self.assertEqual(r_amend.returncode, 0, r_amend.stdout + r_amend.stderr)
@@ -356,7 +375,7 @@ class TestModelIdentityAndReviewLog(unittest.TestCase):
             self.assertEqual(alpha_latest["review_id"], amended_rec["review_id"])
             self.assertAlmostEqual(alpha_latest["total"], 24.5)
 
-            # 5) 查缺模式（文本与 JSON）：返回准确清单且零分数、零评语、零其他评委泄露
+            # 5) 查缺模式（文本与 JSON）：返回准确清单（含统一键 submitted/missing）且零分数、零评语、零其他评委泄露
             r_chk_txt = subprocess.run(
                 [sys.executable, submit_script,
                  "--pack-dir", str(pack_dir), "--judge-id", "judge-alpha",
@@ -372,6 +391,10 @@ class TestModelIdentityAndReviewLog(unittest.TestCase):
             )
             self.assertEqual(r_chk_json.returncode, 0, r_chk_json.stdout + r_chk_json.stderr)
             payload = json.loads(r_chk_json.stdout)
+            self.assertEqual(payload["pack_id"], "deadbeef1234")
+            self.assertEqual(payload["judge_id"], "judge-alpha")
+            self.assertEqual(payload["submitted"], ["case-01"])
+            self.assertEqual(payload["missing"], ["case-02", "case-03"])
             self.assertEqual(payload["submitted_cases"], ["case-01"])
             self.assertEqual(payload["missing_cases"], ["case-02", "case-03"])
             self.assertFalse(payload["complete"])
@@ -675,6 +698,8 @@ class TestObjectiveCacheAndMultiRunFinalize(unittest.TestCase):
             runs_log_path = base / "runs_log.jsonl"
             scores_md = base / "scores.md"
 
+            draft_dir = base / "draft"
+
             # 1) 选手阶段未打包前严禁调用 score_run.py 生成官方分数，也严禁伪造 评分.json 后交卷
             r0 = subprocess.run(
                 [sys.executable, str(ROOT / "tools" / "start_run.py"), "--model", "Alpha-s1",
@@ -682,6 +707,12 @@ class TestObjectiveCacheAndMultiRunFinalize(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             self.assertEqual(r0.returncode, 0, r0.stdout + r0.stderr)
+
+            # 校验 start_run.py 生成统一标准 token_usage.json 模板
+            tok_tpl = json.loads((runs_dir / "Alpha-s1" / "token_usage.json").read_text(encoding="utf-8"))
+            for k in ("schema_version", "input_tokens", "output_tokens", "total_tokens", "cache_read_tokens", "cache_write_tokens", "source", "note"):
+                self.assertIn(k, tok_tpl, f"标准 token_usage.json 缺少字段 {k}")
+            self.assertEqual(tok_tpl["schema_version"], 1)
 
             premature_score = subprocess.run(
                 [sys.executable, str(ROOT / "src" / "scoring" / "score_run.py"), str(runs_dir / "Alpha-s1"), "alpha"],
@@ -702,7 +733,8 @@ class TestObjectiveCacheAndMultiRunFinalize(unittest.TestCase):
             forged_pack = subprocess.run(
                 [sys.executable, str(ROOT / "src" / "scoring" / "judge_pack.py"), "--model", "Alpha-s1",
                  "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir),
-                 "--blind-maps-dir", str(maps_dir), "--runs-log", str(runs_log_path)],
+                 "--blind-maps-dir", str(maps_dir), "--draft-dir", str(draft_dir),
+                 "--runs-log", str(runs_log_path), "--no-auto-session"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             self.assertNotEqual(forged_pack.returncode, 0, "存在伪造评分文件时 judge_pack.py 必须拒绝打包")
@@ -712,7 +744,8 @@ class TestObjectiveCacheAndMultiRunFinalize(unittest.TestCase):
             p1 = subprocess.run(
                 [sys.executable, str(ROOT / "src" / "scoring" / "judge_pack.py"), "--model", "Alpha-s1",
                  "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir),
-                 "--blind-maps-dir", str(maps_dir), "--runs-log", str(runs_log_path)],
+                 "--blind-maps-dir", str(maps_dir), "--draft-dir", str(draft_dir),
+                 "--runs-log", str(runs_log_path), "--no-auto-session"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
@@ -734,14 +767,16 @@ class TestObjectiveCacheAndMultiRunFinalize(unittest.TestCase):
             p2 = subprocess.run(
                 [sys.executable, str(ROOT / "src" / "scoring" / "judge_pack.py"), "--model", "Alpha",
                  "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir),
-                 "--blind-maps-dir", str(maps_dir), "--runs-log", str(runs_log_path)],
+                 "--blind-maps-dir", str(maps_dir), "--draft-dir", str(draft_dir),
+                 "--runs-log", str(runs_log_path), "--no-auto-session"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
             p3 = subprocess.run(
                 [sys.executable, str(ROOT / "src" / "scoring" / "judge_pack.py"), "--model", "Beta-s1",
                  "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir),
-                 "--blind-maps-dir", str(maps_dir), "--runs-log", str(runs_log_path)],
+                 "--blind-maps-dir", str(maps_dir), "--draft-dir", str(draft_dir),
+                 "--runs-log", str(runs_log_path), "--no-auto-session"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
@@ -838,9 +873,10 @@ class TestObjectiveCacheAndMultiRunFinalize(unittest.TestCase):
             submit_md_text = (pdir_a1 / "SUBMIT.md").read_text(encoding="utf-8")
             self.assertNotIn("--update", submit_md_text)
             self.assertNotIn("--allow-overwrite", submit_md_text)
+            self.assertNotIn("--overwrite-reason", submit_md_text)
             self.assertIn("--check-missing", submit_md_text)
 
-            # 维护侧对 Alpha-s1 执行人工纠错更正（必须同时传 --allow-overwrite 与非空 --reason）
+            # 维护侧对 Alpha-s1 执行人工纠错更正（必须同时传 --allow-overwrite 与非空 --overwrite-reason）
             rejudge = subprocess.run(
                 [sys.executable, str(ROOT / "src" / "scoring" / "judge_submit.py"),
                  "--pack-dir", str(pdir_a1), "--case-id", cid_a1,
@@ -849,7 +885,7 @@ class TestObjectiveCacheAndMultiRunFinalize(unittest.TestCase):
                  "--evidence", "[重评复核] C1-C5 全部严丝合缝，调增 D1/D2/D3",
                  "--note", "最强反证：子集和回溯剪枝可继续优化",
                  "--review-log", str(review_log_path),
-                 "--allow-overwrite", "--reason", "硬事实漏判：复核源码确认 C1-C5 全部属实"],
+                 "--allow-overwrite", "--overwrite-reason", "硬事实漏判：复核源码确认 C1-C5 全部属实"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             self.assertEqual(rejudge.returncode, 0, rejudge.stdout + rejudge.stderr)
@@ -874,6 +910,187 @@ class TestObjectiveCacheAndMultiRunFinalize(unittest.TestCase):
             self.assertIn("| 1 | alpha | **80.00**", md2)
             self.assertIn("| 2 | beta | **79.00**", md2)
             self.assertEqual(md2.count("### 最终成绩 · alpha"), 1, "单模型重汇总不得重复追加段落")
+
+
+class TestDualZonePackSessionAndOfflineFinalize(unittest.TestCase):
+    def test_dual_zone_pack_draft_guard_session_redaction_and_offline_finalize(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            runs_dir = base / "runs"
+            blind_dir = base / "blind"
+            maps_dir = base / "blind-maps"
+            draft_dir = base / "draft"
+            verdicts_dir = base / "verdicts"
+            cache_dir = base / "objective-cache"
+            review_log_path = base / "reviews.jsonl"
+            runs_log_path = base / "runs_log.jsonl"
+            scores_md = base / "scores.md"
+
+            # 1) 开局并模拟三轮推进（在 workspace 中放入数据库临时文件验证封存区自动忽略 .db）
+            r_start = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "start_run.py"), "--model", "SecretDual-s1",
+                 "--t0", "2026-12-10T09:00:00+08:00", "--runs-dir", str(runs_dir), "--runs-log", str(runs_log_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(r_start.returncode, 0, r_start.stdout + r_start.stderr)
+            rdir = runs_dir / "SecretDual-s1"
+            (rdir / "workspace" / "temp_local.db").write_bytes(b"sqlite-junk")
+            for _ in range(2):
+                subprocess.run(
+                    [sys.executable, str(ROOT / "tools" / "next_round.py"), "--model", "SecretDual-s1",
+                     "--runs-dir", str(runs_dir), "--runs-log", str(runs_log_path), "--force-advance"],
+                    check=True, capture_output=True,
+                )
+
+            # 2) draft/ 非空必须拦截打包
+            draft_dir.mkdir(parents=True)
+            (draft_dir / "notes.tmp").write_text("scratch", encoding="utf-8")
+            p_draft = subprocess.run(
+                [sys.executable, str(ROOT / "src" / "scoring" / "judge_pack.py"), "--model", "SecretDual-s1",
+                 "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir),
+                 "--blind-maps-dir", str(maps_dir), "--draft-dir", str(draft_dir),
+                 "--runs-log", str(runs_log_path), "--no-auto-session"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertNotEqual(p_draft.returncode, 0, "draft/ 非空时必须拦截打包")
+            (draft_dir / "notes.tmp").unlink()
+
+            # 3) 构造含模型名、路径、API 密钥的宿主会话日志并打包 -> 验证双区结构与脱敏
+            fake_session = base / "host_transcript.jsonl"
+            fake_session.write_text(
+                json.dumps({
+                    "role": "assistant",
+                    "text": f"Working on SecretDual-s1 under {ROOT} with key sk-abcdef1234567890abcdef",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            p_ok = subprocess.run(
+                [sys.executable, str(ROOT / "src" / "scoring" / "judge_pack.py"), "--model", "SecretDual-s1",
+                 "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir),
+                 "--blind-maps-dir", str(maps_dir), "--draft-dir", str(draft_dir),
+                 "--runs-log", str(runs_log_path), "--session-log", str(fake_session)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+
+            bm_files = list(maps_dir.glob("secretdual.*.blind-map.json"))
+            self.assertEqual(len(bm_files), 1)
+            bm = json.loads(bm_files[0].read_text(encoding="utf-8"))
+            pack_dir = blind_dir / bm["pack_id"]
+
+            # 校验盲评可读区 + pack.json v2 元数据
+            pack_json = json.loads((pack_dir / "pack.json").read_text(encoding="utf-8"))
+            self.assertEqual(pack_json["format_version"], "xiaonuo-pack-v2")
+            self.assertEqual(pack_json["sealed_dir"], "sealed")
+            self.assertEqual(pack_json["sealed_manifest"], "sealed/manifest.json")
+            self.assertIn("sealed/", (pack_dir / "README.md").read_text(encoding="utf-8"))
+
+            # 校验 sealed/ 封存区
+            sealed_dir = pack_dir / "sealed"
+            self.assertTrue((sealed_dir / "DO_NOT_READ_DURING_BLIND_REVIEW.txt").is_file())
+            smanifest = json.loads((sealed_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(smanifest["format_version"], "xiaonuo-pack-v2")
+            self.assertTrue(smanifest["blind_judge_forbidden"])
+            self.assertEqual(smanifest["cases"][0]["session_status"], "captured")
+
+            cdir = sealed_dir / "cases" / "case-01"
+            sproto_raw = (cdir / "protocol.json").read_text(encoding="utf-8")
+            self.assertNotIn("SecretDual-s1", sproto_raw)
+            sproto = json.loads(sproto_raw)
+            self.assertEqual(sproto["run_name"], "case-01")
+            self.assertEqual(sproto["model_id"], "<MODEL_REDACTED>")
+            self.assertTrue((cdir / "token_usage.json").is_file())
+            self.assertTrue((cdir / "deliverables" / "workspace" / "app.py").is_file())
+            self.assertTrue((cdir / "deliverables" / "snapshots" / "round1" / "app.py").is_file())
+            self.assertTrue((cdir / "deliverables" / "snapshots" / "round2" / "app.py").is_file())
+            self.assertFalse((cdir / "deliverables" / "workspace" / "temp_local.db").exists())
+
+            smeta = json.loads((cdir / "session" / "session_meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(smeta["status"], "captured")
+            redacted_txt = (cdir / "session" / smeta["transcript_file"]).read_text(encoding="utf-8")
+            self.assertNotIn("SecretDual-s1", redacted_txt)
+            self.assertNotIn("sk-abcdef1234567890abcdef", redacted_txt)
+            self.assertIn("<MODEL_REDACTED>", redacted_txt)
+            self.assertIn("<SECRET_REDACTED>", redacted_txt)
+
+            # 4) 验证未传会话路径且 --no-auto-session 时不中断并产出 missing + 告警
+            p_missing = subprocess.run(
+                [sys.executable, str(ROOT / "src" / "scoring" / "judge_pack.py"), "--model", "SecretDual-s1",
+                 "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir),
+                 "--blind-maps-dir", str(maps_dir), "--draft-dir", str(draft_dir),
+                 "--runs-log", str(runs_log_path), "--repack", "--no-auto-session"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(p_missing.returncode, 0, p_missing.stdout + p_missing.stderr)
+            self.assertIn("会话采集告警", p_missing.stdout)
+            active_bms = [
+                json.loads(mf.read_text(encoding="utf-8"))
+                for mf in maps_dir.glob("secretdual.*.blind-map.json")
+                if not json.loads(mf.read_text(encoding="utf-8")).get("superseded_by")
+            ]
+            self.assertEqual(len(active_bms), 1)
+            pack_dir_v2 = blind_dir / active_bms[0]["pack_id"]
+            smeta_miss = json.loads(
+                (pack_dir_v2 / "sealed" / "cases" / "case-01" / "session" / "session_meta.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(smeta_miss["status"], "missing")
+            self.assertTrue(bool(smeta_miss.get("warning")))
+
+            # 5) 彻底删除 runs/，提交盲评后执行 finalize.py --pack-dir 验证纯离线凭封存区统分并落盘 objective-cache/
+            shutil.rmtree(runs_dir)
+            self.assertFalse(runs_dir.exists())
+
+            sub = subprocess.run(
+                [sys.executable, str(ROOT / "src" / "scoring" / "judge_submit.py"),
+                 "--pack-dir", str(pack_dir_v2), "--case-id", "case-01",
+                 "--judge-id", "judge-offline", "--judge-model", "judge-offline",
+                 "--D1", "1.0", "--D2", "0.5", "--D3", "1.0",
+                 "--evidence", "[DECISIONS.md 未填写] [code/app.py 空壳]",
+                 "--note", "离线凭包统分空壳验证",
+                 "--review-log", str(review_log_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(sub.returncode, 0, sub.stdout + sub.stderr)
+
+            fin_off = subprocess.run(
+                [sys.executable, str(ROOT / "src" / "scoring" / "finalize.py"),
+                 "--pack-dir", str(pack_dir_v2),
+                 "--runs-dir", str(runs_dir),
+                 "--blind-dir", str(blind_dir),
+                 "--blind-maps-dir", str(maps_dir),
+                 "--review-log", str(review_log_path),
+                 "--leaderboard-path", str(scores_md),
+                 "--verdicts-dir", str(verdicts_dir),
+                 "--objective-cache-dir", str(cache_dir),
+                 "--runs-log", str(runs_log_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(fin_off.returncode, 0, fin_off.stdout + fin_off.stderr)
+            self.assertIn("封存区还原", fin_off.stdout)
+            cache_file = cache_dir / "SecretDual-s1.json"
+            self.assertTrue(cache_file.is_file(), "离线凭包统分必须将客观分落盘至 objective-cache/")
+            v_off = json.loads((verdicts_dir / "secretdual.json").read_text(encoding="utf-8"))
+            self.assertTrue(v_off["runs"][0]["objective_from_sealed"])
+            self.assertAlmostEqual(v_off["mean"]["total"], 2.5)
+
+            # 二次离线汇总（不传 --recompute）必须直接命中刚刚落盘的 objective-cache/
+            fin_off2 = subprocess.run(
+                [sys.executable, str(ROOT / "src" / "scoring" / "finalize.py"),
+                 "--pack-dir", str(pack_dir_v2),
+                 "--runs-dir", str(runs_dir),
+                 "--blind-dir", str(blind_dir),
+                 "--blind-maps-dir", str(maps_dir),
+                 "--review-log", str(review_log_path),
+                 "--leaderboard-path", str(scores_md),
+                 "--verdicts-dir", str(verdicts_dir),
+                 "--objective-cache-dir", str(cache_dir),
+                 "--runs-log", str(runs_log_path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            self.assertEqual(fin_off2.returncode, 0, fin_off2.stdout + fin_off2.stderr)
+            v_off2 = json.loads((verdicts_dir / "secretdual.json").read_text(encoding="utf-8"))
+            self.assertEqual(v_off2["summary"]["objective_cache_hits"], 1)
+            self.assertEqual(v_off2["summary"]["objective_evaluated"], 0)
 
 
 if __name__ == "__main__":
