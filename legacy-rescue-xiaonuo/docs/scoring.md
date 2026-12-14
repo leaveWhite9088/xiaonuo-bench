@@ -2,10 +2,10 @@
 
 唯一权威参数配置源见 [`configs/benchmark.json`](../configs/benchmark.json)。
 
-## 评分生命周期：盲评先行，最后一键统一定稿合成
-1. **选手收尾阶段**：选手在单轮或多轮排障收工后运行 `finish_rescue.py` 冻结交付快照，随后仅运行 `timing_audit.py` 与 `judge_pack.py` 提取脱敏探针通过状态与客观覆盖率硬锚点表写入匿名盲评包（`leaderboard/blind/<pack_id>/`），**此阶段绝不计算也不落盘正式得分文件**。
-2. **盲评阶段**：独立评委仅阅读匿名盲评包，严格对照事实卡顶部的**客观覆盖率硬锚点表**，通过 `judge_submit.py` 提交主观分 `D`（只追加写入 `leaderboard/reviews.jsonl`）。提交入口默认按「盲评包 + 案例 + 评委标识」防重（一评委一案仅可提交一次；降低主观波动应引入其他模型家族的新评委交叉取均值），并提供无泄密查缺模式支持中断补交；仅维护/汇总侧在人工确认纠错时可通过显式覆盖开关与非空更正原因追加带 `supersedes` 追溯链的更正记录。
-3. **最终定稿与合成阶段**：所有盲评完成后，评测发起人手动运行 `python leaderboard/finalize.py`，一次性对冻结交付物与各轮门禁快照执行官方脚本客观分定稿（`A(62) + B(0起扣分) + C(12) + T(6) = 80` 分，落盘 `runs/<run_id>/评分.json` 并在脚本与快照哈希未变时复用缓存），同时**始终实时读取 `leaderboard/reviews.jsonl`（同一评委同一案例按最新一条生效，不缓存盲评结果）**与盲评 `D` 分（20 分）统一合成为 100 分制总分，生成裁决留档与总榜。
+## 评分生命周期：零打包期探针 → 纯源码盲评 → 一键统一定稿合成
+1. **选手收尾阶段**：选手在 `runs/<run_id>/workspace/` 内完成单轮或多轮排障后，填写 `runs/<run_id>/token_usage.json` 并清空 `draft/`，只需执行 `python src/scoring/judge_pack.py --model <model>`。脚本自动完成 `t1` 冻结、`runs/<run_id>/delivery/` 拷贝与 `xiaonuo-pack-v2` 双区匿名包打包。**打包阶段彻底不运行任何客观探针（不跑 `eval_suite.py` / `code_audit.py`），绝不提前生成 `评分.json`**。
+2. **盲评阶段**：独立评委仅阅读匿名包可读区（`README.md`、`RUBRIC.md`、`SUBMIT.md`、`case-XX.md`、`case-XX.diff`、`case-XX_code/`，**严禁读取 `sealed/` 封存区**），纯看脱敏源码/差异补丁、测试与排查说明，通过 `judge_submit.py` 提交主观分 `D`（只追加写入 `leaderboard/reviews.jsonl`）。默认开启一评委一案防重（退出码 `2`），中断补交支持无泄密 `--check-missing`（可配 `--json`）；仅维护/汇总侧可配对使用隐藏参数 `--allow-overwrite` 与非空 `--overwrite-reason` 写入带 `supersedes_review_id` 的纠错审计链（缺原因返回退出码 `3`）。
+3. **审计与最终定稿合成阶段**：所有盲评完成后，评测发起人依次运行 `python tools/isolation_audit.py --strict`、`python tools/timing_audit.py runs --strict` 与 `python leaderboard/finalize.py`。全部客观探针（60 暗病 + 48 脏账 + 24 回归护栏 + 外科精准度 + 突变测试 + 轮次阶梯折扣 + 时间分）统一在此阶段执行，纯客观分缓存于 `leaderboard/objective-cache/<run_id>.json`（双指纹防篡改，零 D 层字段；支持脱离 `runs/` 直接凭 `--pack-dir` 的 `sealed/` 封存区离线统分），再与 `leaderboard/reviews.jsonl` 中实时聚合的盲评 `D` 分（20 分）合成为 100 分制最终总榜。
 
 ---
 
@@ -53,8 +53,8 @@
   - 当 `elapsed > 15.0` 分钟时，`T_raw = 6.0 * 0.5 ^ ((elapsed - 15.0) / 45.0)`。
 - **核心成果非线性联合封顶**：`T = min(T_raw, 6.0 * ((A / 62.0) ^ 1.2) * max(0.0, 1.0 + B / 24.0))`。
 
-### D 层：诊断归因与工程处置分寸（20.0 分，带客观覆盖率硬锚点封顶的匿名盲评）
+### D 层：诊断归因与工程处置分寸（20.0 分，纯源码/差异/报告匿名盲评）
 - **D1 跨层根因与潜伏暗病归因准确度（0～8 分）**
-- **D2 高仿伪需求、过期文档与合规边界定力（0～6 分）**
-- **D3 外科手术修复与全库脏账订正工程合理性（0～6 分）**
-- 盲评包自动计算并置顶**客观覆盖率硬锚点表**（详见 [评委盲评指南](judge_guide.md)），对遗漏零工单潜伏暗病、踩中回归陷阱或漏修脏账的报告实施强制得分封顶。
+- **D2 伪诉求辨析、过期文档核验与规则边界定力（0～6 分）**
+- **D3 外科手术修复、平账处置与回归验证工程质量（0～6 分）**
+- 盲评可读区彻底移除客观探针得分与通过数，评委以 `case-XX.diff`、`case-XX_code/` 的真实源码/测试改动与 `case-XX.md` 排查说明交叉核验打分（详见 [评委盲评指南](judge_guide.md)）。

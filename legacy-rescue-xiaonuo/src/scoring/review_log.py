@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """追加式中心评审日志 (leaderboard/reviews.jsonl) 读写、归一化身份防重校验与无泄密查缺。"""
+from __future__ import annotations
+
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -65,8 +67,12 @@ class DuplicateReviewError(ReviewLogError):
         self.existing_review_id = existing_review_id
 
 
-class CorrectionReasonRequiredError(ReviewLogError):
+class OverwriteReasonRequiredError(ReviewLogError):
     pass
+
+
+# 兼容别名
+CorrectionReasonRequiredError = OverwriteReasonRequiredError
 
 
 def _now_iso() -> str:
@@ -101,14 +107,7 @@ def _strip_role_affixes_and_dates(text: str) -> str:
 
 
 def normalize_judge_identity(name: str) -> str:
-    """宽容归一化评委标识或模型名，生成「字母骨架|排序后版本号/数字段」指纹。
-
-    示例：
-    - judge-gemini-4-argon / gemini-4-argon / gemini4-argon / geminiargon4 /
-      Gemini_4_Argon / gemini-4-argon-20261129 -> 'geminiargon|4'
-    - glm-5.3 -> 'glm|5.3', glm-3.5 -> 'glm|3.5'（版本顺序严格区分）
-    - gemini-4-argon -> 'geminiargon|4', gemini-4-carbon -> 'geminicarbon|4'（模型名严格区分）
-    """
+    """宽容归一化评委标识或模型名，生成「字母骨架|排序后版本号/数字段」指纹。"""
     cleaned = _strip_role_affixes_and_dates(name)
     if not cleaned:
         return ""
@@ -143,11 +142,7 @@ def is_human_judge_model(judge_model: str) -> bool:
 
 
 def judge_identity_keys(judge_id: str, judge_model: str = "") -> set[str]:
-    """提取用于防重、查缺与汇总去重的评委归一化身份指纹集合。
-
-    除归一化后的 judge_id 外，对非人工评委同步纳入归一化后的 judge_model，
-    命中任一指纹即视为同一评委，防止换马甲重复评分。
-    """
+    """提取用于防重、查缺与汇总去重的评委归一化身份指纹集合。"""
     keys: set[str] = set()
     id_fp = normalize_judge_identity(judge_id)
     if id_fp:
@@ -207,7 +202,7 @@ def inspect_judge_pack_progress(
     judge_id: str,
     judge_model: str = "",
 ) -> dict:
-    """无泄密查缺：仅返回指定评委（含归一化标识与非人工模型名匹配）在目标盲评包中的已提交与未提交 case_id 清单。"""
+    """无泄密查缺：仅返回指定评委在目标盲评包中的已提交与未提交 case_id 清单。"""
     norm_pack = str(pack_id).strip()
     norm_judge = str(judge_id).strip()
     target_keys = judge_identity_keys(norm_judge, judge_model)
@@ -230,9 +225,8 @@ def inspect_judge_pack_progress(
     return {
         "pack_id": norm_pack,
         "judge_id": norm_judge,
-        "total_cases": len(case_ids),
-        "submitted_cases": submitted,
-        "missing_cases": missing,
+        "submitted": submitted,
+        "missing": missing,
     }
 
 
@@ -241,7 +235,7 @@ def append_review(
     rec: dict,
     reject_duplicate: bool = True,
     allow_overwrite: bool = False,
-    correction_reason: str = "",
+    overwrite_reason: str = "",
 ) -> dict:
     p = Path(log_path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -260,11 +254,15 @@ def append_review(
         raise ReviewLogError("评分超界：要求 D1∈[0,8], D2∈[0,6], D3∈[0,6]")
 
     overwrite_enabled = bool(allow_overwrite) or (not reject_duplicate)
-    reason = str(correction_reason or rec.get("correction_reason") or "").strip()
+    reason = str(overwrite_reason or rec.get("overwrite_reason") or "").strip()
 
     if overwrite_enabled and not reason:
-        raise CorrectionReasonRequiredError(
-            "开启显式纠错覆盖开关时，必须提供非空的更正原因（correction_reason）"
+        raise OverwriteReasonRequiredError(
+            "开启显式纠错覆盖开关（--allow-overwrite）时，必须提供非空的覆盖原因（--overwrite-reason）"
+        )
+    if (not overwrite_enabled) and reason:
+        raise OverwriteReasonRequiredError(
+            "提供了覆盖原因（--overwrite-reason）但未同时开启 --allow-overwrite 开关"
         )
 
     latest_existing = find_latest_review(p, pack_id, case_id, judge_id, judge_model)
@@ -294,10 +292,10 @@ def append_review(
         "note": str(rec.get("note", "")).strip(),
     }
     if latest_existing is not None:
-        saved["correction_reason"] = reason
-        saved["supersedes"] = str(latest_existing.get("review_id", ""))
+        saved["overwrite_reason"] = reason
+        saved["supersedes_review_id"] = str(latest_existing.get("review_id", ""))
     elif overwrite_enabled:
-        saved["correction_reason"] = reason
+        saved["overwrite_reason"] = reason
 
     with p.open("a", encoding="utf-8") as f:
         f.write(json.dumps(saved, ensure_ascii=False) + "\n")

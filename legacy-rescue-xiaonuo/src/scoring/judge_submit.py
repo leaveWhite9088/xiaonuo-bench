@@ -1,22 +1,30 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""评委提交盲评分与无泄密查缺工具：
-- 默认按「盲评包 + 案例 + 评委标识」防重，一评委一案仅可提交一次（重复提交返回状态码 2）；
-- 仅在维护/汇总侧人工显式纠错时，同时传入 --allow-overwrite 与非空 --correction-reason 方可追加更正记录；
-- 支持 --list-missing 只读查缺模式，仅输出该评委已评与未评案例清单，零分数与零他评泄露。
+"""评委提交盲评分与无泄密查缺工具（xiaonuo-bench 统一契约）：
+- 统一退出码：
+  - 0: 成功
+  - 1: 参数/校验/IO 错误
+  - 2: 同评委同案例重复提交被拒绝（默认开启）
+  - 3: 覆写请求缺少非空 --overwrite-reason，或填写了原因但未传 --allow-overwrite
+- 支持 --check-missing（可配合 --json 输出紧凑无泄密 JSON：{"pack_id", "judge_id", "submitted", "missing"}）
+- 维护/汇总侧人工显式纠错参数（--allow-overwrite 与 --overwrite-reason）隐藏于帮助文本外，强制成对非空。
 """
+from __future__ import annotations
+
 import argparse
 import json
 from pathlib import Path
 import sys
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 import review_log  # noqa: E402
 
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_DUPLICATE = 2
+EXIT_OVERWRITE_REASON_REQUIRED = 3
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24,30 +32,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pack-dir", required=True, help="leaderboard/blind/<pack_id>/ 目录")
     ap.add_argument("--judge-id", required=True, help="评委唯一 ID")
     ap.add_argument(
-        "--list-missing",
+        "--check-missing",
         action="store_true",
         help="只读查缺模式：仅输出该评委已提交与尚未提交的案例编号清单（零分数、零他评泄露）",
     )
-    ap.add_argument("--json", action="store_true", help="在 --list-missing 模式下以纯 JSON 输出清单")
+    ap.add_argument("--json", action="store_true", help="以紧凑 JSON 格式输出结果")
     ap.add_argument("--case-id", default=None, help="例如 case-01")
     ap.add_argument("--judge-model", default=None, help="评委模型或姓名")
     ap.add_argument("--D1", type=float, default=None, help="根因归因准确度 (0-8)")
     ap.add_argument("--D2", type=float, default=None, help="伪反馈与规则边界定力 (0-6)")
     ap.add_argument("--D3", type=float, default=None, help="修复与数据订正方案工程合理性 (0-6)")
-    ap.add_argument("--evidence", default=None, help="引用的事实卡证据编号或要点")
+    ap.add_argument("--evidence", default=None, help="引用的盲评源码/报告证据要点")
     ap.add_argument("--note", default="", help="评语/反证")
-    ap.add_argument("--review-log", default=str(review_log.DEFAULT_LOG))
-    # 以下两项仅面向维护/汇总侧人工显式纠错，禁止暴露给普通评委的常规提交指引
-    ap.add_argument(
-        "--allow-overwrite",
-        action="store_true",
-        help="[维护/汇总侧专用] 人工显式纠错开关，必须同时提供非空 --correction-reason",
-    )
-    ap.add_argument(
-        "--correction-reason",
-        default="",
-        help="[维护/汇总侧专用] 与 --allow-overwrite 配套使用的非空更正原因",
-    )
+    ap.add_argument("--review-log", default=str(review_log.DEFAULT_LOG), help="中心评审日志路径")
+    # 维护/汇总侧专用隐藏参数，强制成对非空
+    ap.add_argument("--allow-overwrite", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--overwrite-reason", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
 
     pack_dir = Path(a.pack_dir).resolve()
@@ -56,15 +56,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"找不到盲评包清单：{manifest_path}", file=sys.stderr)
         return EXIT_ERROR
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    pack_id = str(manifest["pack_id"]).strip()
-    case_ids = [str(c["case_id"]).strip() for c in manifest.get("cases", [])]
-    judge_id = str(a.judge_id).strip()
-    if not judge_id:
-        print("--judge-id 不能为空", file=sys.stderr)
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"盲评包清单 JSON 解析失败：{exc}", file=sys.stderr)
         return EXIT_ERROR
 
-    if a.list_missing:
+    pack_id = str(manifest.get("pack_id", "")).strip()
+    case_ids = [str(c["case_id"]).strip() for c in manifest.get("cases", [])]
+    judge_id = str(a.judge_id).strip()
+    if not pack_id or not judge_id:
+        print("--judge-id 与 pack_id 均不能为空", file=sys.stderr)
+        return EXIT_ERROR
+
+    if a.check_missing:
         progress = review_log.inspect_judge_pack_progress(
             a.review_log,
             pack_id,
@@ -73,14 +78,31 @@ def main(argv: list[str] | None = None) -> int:
             judge_model=str(a.judge_model or "").strip(),
         )
         if a.json:
-            print(json.dumps(progress, ensure_ascii=False, indent=2))
+            print(json.dumps(progress, ensure_ascii=False, separators=(",", ":")))
         else:
-            sub_str = ", ".join(progress["submitted_cases"]) if progress["submitted_cases"] else "无"
-            miss_str = ", ".join(progress["missing_cases"]) if progress["missing_cases"] else "无"
+            total = len(case_ids)
+            sub_str = ", ".join(progress["submitted"]) if progress["submitted"] else "无"
+            miss_str = ", ".join(progress["missing"]) if progress["missing"] else "无"
             print(f"盲评包：{progress['pack_id']}  评委：{progress['judge_id']}")
-            print(f"已提交案例（{len(progress['submitted_cases'])}/{progress['total_cases']}）：{sub_str}")
-            print(f"待提交案例（{len(progress['missing_cases'])}/{progress['total_cases']}）：{miss_str}")
+            print(f"已提交案例（{len(progress['submitted'])}/{total}）：{sub_str}")
+            print(f"待提交案例（{len(progress['missing'])}/{total}）：{miss_str}")
         return EXIT_OK
+
+    # 校验覆写参数成对非空（缺失原因或未开开关均返回退出码 3）
+    overwrite_reason_passed = a.overwrite_reason is not None
+    overwrite_reason_clean = str(a.overwrite_reason or "").strip()
+    if a.allow_overwrite and not overwrite_reason_clean:
+        print(
+            "拒绝提交 [OVERWRITE_REASON_REQUIRED]：开启 --allow-overwrite 时必须同时填写非空的 --overwrite-reason 覆盖原因。",
+            file=sys.stderr,
+        )
+        return EXIT_OVERWRITE_REASON_REQUIRED
+    if (not a.allow_overwrite) and overwrite_reason_passed:
+        print(
+            "拒绝提交 [OVERWRITE_REASON_REQUIRED]：传入了 --overwrite-reason 但未同时开启 --allow-overwrite。",
+            file=sys.stderr,
+        )
+        return EXIT_OVERWRITE_REASON_REQUIRED
 
     missing_args = []
     if not a.case_id:
@@ -110,13 +132,6 @@ def main(argv: list[str] | None = None) -> int:
         print("--evidence 不能为空", file=sys.stderr)
         return EXIT_ERROR
 
-    if a.allow_overwrite and not str(a.correction_reason).strip():
-        print(
-            "拒绝提交 [CORRECTION_REASON_REQUIRED]：开启 --allow-overwrite 时必须同时填写非空的 --correction-reason 更正原因。",
-            file=sys.stderr,
-        )
-        return EXIT_ERROR
-
     try:
         saved = review_log.append_review(
             a.review_log,
@@ -133,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
             },
             reject_duplicate=not a.allow_overwrite,
             allow_overwrite=a.allow_overwrite,
-            correction_reason=str(a.correction_reason or "").strip(),
+            overwrite_reason=overwrite_reason_clean,
         )
     except review_log.DuplicateReviewError as exc:
         print(
@@ -142,17 +157,19 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return EXIT_DUPLICATE
-    except review_log.CorrectionReasonRequiredError as exc:
-        print(f"拒绝提交 [CORRECTION_REASON_REQUIRED]：{exc}", file=sys.stderr)
-        return EXIT_ERROR
+    except review_log.OverwriteReasonRequiredError as exc:
+        print(f"拒绝提交 [OVERWRITE_REASON_REQUIRED]：{exc}", file=sys.stderr)
+        return EXIT_OVERWRITE_REASON_REQUIRED
     except review_log.ReviewLogError as exc:
         print(f"提交失败：{exc}", file=sys.stderr)
         return EXIT_ERROR
 
-    if saved.get("supersedes"):
+    if a.json:
+        print(json.dumps(saved, ensure_ascii=False, separators=(",", ":")))
+    elif saved.get("supersedes_review_id"):
         print(
             f"显式纠错提交成功！review_id={saved['review_id']}  "
-            f"supersedes={saved['supersedes']}  pack_id={pack_id}  case_id={case_id}"
+            f"supersedes_review_id={saved['supersedes_review_id']}  pack_id={pack_id}  case_id={case_id}"
         )
     else:
         print(f"提交成功！review_id={saved['review_id']}  pack_id={pack_id}  case_id={case_id}")

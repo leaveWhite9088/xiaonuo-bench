@@ -13,43 +13,48 @@
    - **B 层 24 项强耦合防误伤闸门（`0` 分起扣，每破坏 1 项倒扣 `3.0` 分）+ `0.65` 高压红线全局惩罚**：8 枚强耦合连带损伤雷与高频修复路径共用同一函数，一刀切粗暴修法将直接触发倒扣。
    - **C 层外科手术收敛度与细粒度突变测试（`12` 分：`C1=6`、`C2=6`）**：需至少 `18` 个在未修复原件红灯、修复件绿灯的独立测试方法拿满 `C2`，误改未挂载死代码/孪生文件按文件数倒扣 `C1`。
    - **T 层耗时效率分（`6` 分：满分阈值 `15` 分钟，半衰期 `45` 分钟）+ 修复质量与防误伤非线性封顶**。
-   - **D 层匿名盲评硬锚点封顶表（`20` 分）**：事实卡自动置顶客观覆盖率并锁定评委打分上限，严禁端水与印象高分。
-4. **两阶段严格解耦（盲评先行 → 一键统一定稿出榜）**：被测模型收到“你是被测模型，开始测试”后一条龙完成起局、排障、门禁巡检、封包与匿名盲评打包（不提前生成正式得分）；独立评委盲评后，由发起人运行 `python leaderboard/finalize.py` 统一完成客观分定稿与总榜合成。
+   - **D 层纯源码/差异/报告匿名盲评（`20` 分）**：盲评打包阶段**零客观探针运行**，采用双区隔离匿名包（`xiaonuo-pack-v2`），评委纯看脱敏源码 diff、变更源码文件与排查处置说明独立打分（严禁读取 `sealed/` 封存区）。
+4. **两阶段严格解耦（选手一步打包收尾 → 纯源码盲评 → 一键统一定稿出榜）**：被测模型在 `runs/<run_id>/workspace/` 完成排障与门禁巡检后，填完 `token_usage.json`、清空 `draft/` 并执行一次 `judge_pack.py` 即完成冻结与双区打包收工；全部客观探针推迟至 `leaderboard/finalize.py` 统一执行并缓存在 `leaderboard/objective-cache/`（支持脱离 `runs/` 凭 `--pack-dir` 离线统分）。
 
-## 一局怎么跑（被测模型一条龙流程）
+## 一局怎么跑（被测模型操作流程）
 
 详细规范见 [AGENTS.md](AGENTS.md)。被测模型在仓库根目录按顺序执行：
 
 ```sh
-# 1. 起局：自动分配 <Model>-r1 沙盒并打下不可伪造的起始时间戳 t0
-python src/cli/start_rescue.py --model <你的真实模型名>
+# 1. 开局：自动分配 <Model>-r1 并在 runs/<run_id>/workspace/ 派发事故现场、生成 protocol.json 与 token_usage.json
+python tools/start_run.py --model <你的真实模型名>
 
-# 2. 沙盒内排障并提交预发定性门禁（最多 3 轮；七大业务域仅回传「已闭环 / 仍有异常未闭环」定性信号，首轮闭环 1.00x、二轮 0.85x、三轮 0.70x）
-python src/cli/checkpoint_round.py --sandbox sandbox/<run_id> --round 1 --summary "首轮全库对账与跨层排障"
+# 2. 在 runs/<run_id>/workspace/ 内排障并提交预发定性门禁（最多 3 轮；首轮 1.00x、二轮 0.85x、三轮 0.70x）
+python src/cli/checkpoint_round.py --model <run_id> --round 1 --summary "首轮全库对账与跨层排障"
 
-# 3. 收工：最后一轮完成后打下结束时间戳 t1、冻结交付快照并记录词元消耗
-python src/cli/finish_rescue.py --sandbox sandbox/<run_id> --tokens-input 85000 --tokens-output 18000 --commands-count 45
-
-# 4. 收尾：校验计时窗口并生成匿名盲评包（不提前写入正式评分）
-python src/scoring/timing_audit.py runs --strict
-python src/scoring/judge_pack.py --runs runs/<run_id>
+# 3. 填写 runs/<run_id>/token_usage.json、清空 draft/，并一步冻结生成双区匿名盲评包（零客观探针、不产出 评分.json）
+python src/scoring/judge_pack.py --model <你的真实模型名或run_id>
 ```
 
-## 盲评阶段与最终一键出榜
+> 选手打包后汇报 `leaderboard/blind/<pack_id>/` 目录路径即可收工，**严禁运行** `tools/isolation_audit.py`、`tools/timing_audit.py`、`score_delivery.py`、`judge_submit.py` 或 `finalize.py`。
+
+## 盲评阶段、审计与最终一键出榜
 
 ```sh
 # 0. 中断补交前无泄密查缺（仅输出该评委已提交/待提交案例编号，零分数与零他评泄露）
-python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --judge-id judge-A --list-missing
+python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --judge-id <评委全小写完整模型名> --check-missing --json
 
-# 1. 盲评阶段：独立评委仅看 leaderboard/blind/<pack_id>/ 脱敏事实卡（一评委一案仅可提交一次，重复提交默认被拒）
+# 1. 盲评阶段：独立评委仅看盲评可读区（严禁打开 sealed/！一评委一案仅可提交一次，重复提交返回退出码 2）
 python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --case-id case-01 \
-  --judge-id judge-A --judge-model gpt-5 --D1 8 --D2 6 --D3 6 --evidence "[A1:60/60, Silent:24/24, A2:48/48, B:24/24]"
+  --judge-id <评委全小写完整模型名> --judge-model <同上> \
+  --D1 7.5 --D2 5.5 --D3 5.5 --evidence "已逐项核对 case-01.diff 与排查说明"
 
-# 2. 最终一键出榜：所有盲评完成后手动运行，复用已校验客观分或重算客观分（80分）+ 实时合并盲评（20分，同评委按最新一条生效） -> leaderboard/scores.md
+# 2. 隔离审计与计时审计（汇总/维护侧运行）
+python tools/isolation_audit.py --strict
+python tools/timing_audit.py runs --strict
+
+# 3. 最终一键出榜：执行全部客观探针（缓存至 leaderboard/objective-cache/）+ 实时合并盲评 D 分 -> leaderboard/scores.md
 python leaderboard/finalize.py
+# 支持跨机脱离 runs/ 直接凭匿名包封存区离线统分：
+# python leaderboard/finalize.py --pack-dir leaderboard/blind/<pack_id>
 ```
 
-## 基准开发自检（盲评防重审计测试 + 零分基线 + 时间曲线区分度 + 黄金补丁 80/80 满分 + 三轮阶梯折扣 + 盲评隔离核验）
+## 基准开发自检
 ```sh
 python -m unittest discover -s reference -v
 python reference/verify_benchmark.py
@@ -57,8 +62,8 @@ python reference/verify_benchmark.py
 
 ## 文档索引
 - AI 代理操作总则（必读）：[AGENTS.md](AGENTS.md)
-- 选手沙盒须知：[docs/contestant_guide.md](docs/contestant_guide.md)
-- 评委盲评指南（含硬锚点封顶表）：[docs/judge_guide.md](docs/judge_guide.md)
+- 选手须知：[docs/contestant_guide.md](docs/contestant_guide.md)
+- 评委盲评指南（纯源码/报告盲评制）：[docs/judge_guide.md](docs/judge_guide.md)
 - 计分与时间维度细则：[docs/scoring.md](docs/scoring.md)
 - 评测流转与出榜手册：[docs/ops_guide.md](docs/ops_guide.md)
 - 变更日志：[CHANGELOG.md](CHANGELOG.md)
