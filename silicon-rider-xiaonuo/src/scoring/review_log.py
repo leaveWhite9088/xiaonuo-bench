@@ -26,6 +26,10 @@ class DuplicateReviewError(ReviewLogError):
     pass
 
 
+class OverwriteReasonError(ReviewLogError):
+    pass
+
+
 _DATE_TOKEN_RE = re.compile(r"(?<!\d)20\d{2}[-_.]?(?:0[1-9]|1[0-2])[-_.]?(?:0[1-9]|[12]\d|3[01])(?!\d)")
 _ROLE_WORD_RE = re.compile(r"(?:^|[-_.\s/()（）]+)(?:judge|reviewer|evaluator|eval|blind|评委|评审)(?=$|[-_.\s/()（）]+)", re.IGNORECASE)
 _ROLE_EDGE_RE = re.compile(r"^(?:judge|reviewer|evaluator|blind|评委|评审)+|(?:judge|reviewer|evaluator|blind|评委|评审)+$", re.IGNORECASE)
@@ -237,6 +241,8 @@ def missing_cases_for_judge(
         "judge_id": jid,
         "judge_key": canonical_judge_key(jid),
         "total_cases": len(case_ids),
+        "submitted": submitted,
+        "missing": missing,
         "submitted_cases": submitted,
         "missing_cases": missing,
     }
@@ -247,16 +253,23 @@ def append_review(
     record,
     reject_duplicate=True,
     return_prior_count=False,
-    override_reason=None,
+    overwrite_reason=None,
 ):
     """追加一条评审记录。
 
     默认 reject_duplicate=True：同一评委重复提交同一案例直接抛出 DuplicateReviewError。
-    仅当显式 reject_duplicate=False（纠错更正）且存在历史记录时，要求提供非空 override_reason，
-    并在新记录中留存 override_reason 与 supersedes_review_id 以供审计。
+    仅当显式 reject_duplicate=False（维护侧纠错更正）时，强制要求提供非空 overwrite_reason，
+    若存在历史记录则在新记录中留存 overwrite_reason 与 supersedes_review_id 以供审计。
     """
     path = Path(log_path or DEFAULT_LOG)
+    reason = (overwrite_reason if overwrite_reason is not None else record.get("overwrite_reason") or "").strip()
+    if reject_duplicate and reason:
+        raise OverwriteReasonError("提供 --overwrite-reason 时必须同时显式传入 --allow-overwrite。")
+    if not reject_duplicate and not reason:
+        raise OverwriteReasonError("使用 --allow-overwrite 覆盖已有评分时必须提供非空 --overwrite-reason。")
+
     rec = dict(record)
+    rec.pop("overwrite_reason", None)
     rec.setdefault("schema_version", SCHEMA_VERSION)
     rec.setdefault("review_id", str(uuid.uuid4()))
     rec.setdefault("created_at", datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
@@ -278,17 +291,14 @@ def append_review(
             if reject_duplicate:
                 raise DuplicateReviewError(
                     f"该评委（归一化标识 {canonical_judge_key(rec['judge_id'])}）已提交过 pack={rec['pack_id']} case={rec['case_id']}；"
-                    "正常流程默认拒绝重复提交，如确需纠错更正请显式传入 --allow-override --override-reason \"<原因>\"。"
-                )
-            reason = (override_reason if override_reason is not None else rec.get("override_reason") or "").strip()
-            if not reason:
-                raise ReviewLogError(
-                    f"更正已有评审记录（pack={rec['pack_id']} case={rec['case_id']}）必须提供非空 --override-reason。"
+                    "正常流程默认拒绝重复提交，如确需维护侧纠错更正请显式传入 --allow-overwrite --overwrite-reason \"<原因>\"。"
                 )
             latest_priors, _ = dedupe_latest(priors)
-            rec["override_reason"] = reason
+            rec["overwrite_reason"] = reason
             if latest_priors:
                 rec["supersedes_review_id"] = latest_priors[0].get("review_id")
+        elif not reject_duplicate:
+            rec["overwrite_reason"] = reason
         with path.open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
             f.flush()

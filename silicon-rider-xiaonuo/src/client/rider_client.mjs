@@ -257,5 +257,5 @@ const mins = endToEnd / 60;
 console.log(`\n==== 结算 ====\n终止: ${termination}  轮数: ${rounds}  驱动墙钟: ${wallSeconds.toFixed(0)}s  端到端: ${mins.toFixed(1)} 分钟`);
 console.log(`净利润: ${fin.profit.toFixed(2)}  完成单: ${fin.score.completedOrders}  准时率: ${fin.score.onTimeRate?.toFixed(3)}  换电: ${fin.score.batterySwaps}`);
 console.log(`结算明细: ${JSON.stringify(fin.score).slice(0, 400)}`);
-console.log(`\n下一步：python src/scoring/score_run.py "${OUT}" "${MODEL}" [--seed <种子>]`);
+console.log(`\n下一步：请填写 "${path.join(OUT, 'token_usage.json')}"（如宿主无法获取统计可保留 null 并在 note 说明）；全部 3 局结束并清空 draft/ 后运行：python src/scoring/judge_pack.py --model <基础模型名>`);
 process.exit(0);

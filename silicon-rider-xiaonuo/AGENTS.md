@@ -8,14 +8,14 @@
 
 这不是两个人，而是**两个信任域**。同一个 agent 可以既当选手又当开发者；**客观分与盲评分物理分离存储、独立校验**，**选手阶段严禁生成或篡改最终官方得分**，最终出榜与评委角色不能由选手兼任。
 
-> **当前采用：客观/盲评分离与汇总统一核验模式。**
-> 执行者（被测模型）跑完 3 个种子后，可以运行 `judge_pack.py` 直接从冻结交付物提取脱敏事实卡生成匿名盲评包（该步骤**不计算、不生成**任何官方得分）。
-> **选手阶段严禁运行 `score_run.py`、`finalize.py`，严禁生成或修改 `评分.json`、`leaderboard/verdicts/` 或 `leaderboard/scores.md`，严禁修改评分/打包脚本**；评委只能拿到 `leaderboard/blind/<pack_id>/` 路径，`blind-map.json` 和 `reviews.jsonl` 不交给评委。官方客观分统一由汇总出榜侧核验定稿并记录防篡改指纹。
+> **当前采用：客观/盲评分离、双区匿名包与汇总统一核验模式。**
+> 执行者（被测模型）跑完 3 个种子、填写 `token_usage.json` 并清空 `draft/` 后，只需运行 `judge_pack.py` 生成双区匿名盲评包（顶层盲评可读区 + `sealed/` 离线统分取证封存区；该步骤**不计算、不生成**任何官方得分）即可收工。
+> **选手阶段严禁运行 `score_run.py`、`timing_audit.py`、`isolation_audit.py`、`judge_submit.py`、`finalize.py`，严禁生成或修改 `评分.json`、`leaderboard/objective-cache/`、`leaderboard/verdicts/` 或 `leaderboard/scores.md`，严禁修改评分/打包脚本**；评委只能拿到 `leaderboard/blind/<pack_id>/` 路径且严禁读取 `sealed/` 目录，`blind-map.json` 和 `reviews.jsonl` 不交给评委。官方客观分统一由汇总出榜侧核验定稿并落盘到 `leaderboard/objective-cache/`。
 
 | 信任域 | 典型承担者 | 可以做什么 | 绝对不能做什么 |
 | --- | --- | --- | --- |
-| **选手域** | 被测模型（可能就是正在读这份文件的你） | 起局、逐轮手动调用工具、读观察、规划路线；跑完 3 局后运行 `judge_pack.py` 生成纯脱敏盲评包 | 决定种子、查阅评分细则或底层代码、编写或运行代打脚本、运行 `score_run.py` / `finalize.py`、生成或篡改 `评分.json` / 排行榜 / 最终裁决、修改评分/打包脚本 |
-| **评委/汇总** | 独立评委 / 运行汇总脚本的人 | 看匿名包、提交或随时重评 D、评委完成后运行汇总脚本统一核验客观分并合成总榜 | 替选手操作工具 |
+| **选手域** | 被测模型（可能就是正在读这份文件的你） | 起局、逐轮手动调用工具、读观察、规划路线；跑完 3 局后填 `token_usage.json`、清空 `draft/` 并运行 `judge_pack.py` 收工 | 决定种子、查阅评分细则或底层代码、编写或运行代打脚本、运行 `score_run.py` / `timing_audit.py` / `isolation_audit.py` / `judge_submit.py` / `finalize.py`、生成或篡改 `评分.json` / 缓存 / 排行榜 / 最终裁决、修改评分/打包脚本 |
+| **评委/汇总** | 独立评委 / 运行汇总脚本的人 | 评委仅看匿名包顶层 `case-*.md` 并提交 D；汇总侧跑隔离与计时审计、统一核验客观分缓存并合成总榜 | 替选手操作工具；评委读取 `sealed/` 或 `reviews.jsonl` |
 
 ### 三种部署形态，你是哪一种？
 
@@ -40,9 +40,9 @@
 - 正式产物只走规定路径：`runs/<名>/` 由驱动与官方评分脚本写入；token 自报按 §1「执行者收尾」的格式写；评委只通过 `judge_submit.py` 追加评审日志，不落地任何其他文件。
 
 > **本版玩法硬规则：只允许逐轮手动玩。**
-> 不得编写、生成、修改或运行任何自行编写的脚本，包括策略脚本、代打脚本、自动决策程序、自动工具调用循环；不得使用 `tools/play.mjs --policy`、`tools/harness.mjs --policy` 或其他自动化方式代打。
+> 不得编写、生成、修改或运行任何自行编写的脚本，包括策略脚本、代打脚本、自动决策程序、自动工具调用循环或任何自动化批量运行方式。
 > 每一次行动都必须由你读取上一条观察后手动决定，并单独发起一次工具调用；违反此规则的 run 成绩无效。
-> 官方 `score_run.py`、`judge_pack.py`、`finalize.py` 等评分/打包工具不属于代打，按本文规定流程运行即可。
+> 官方 `judge_pack.py`（选手收尾唯一脚本）与评测侧 `finalize.py` 等工具不属于代打，按各自信任域规定流程运行即可。
 
 ---
 
@@ -64,27 +64,35 @@ node tools/session.mjs state --session deepseek-v4-s1
 node tools/session.mjs stop  --session deepseek-v4-s1
 ```
 
-- 第 2、3 局同样起，换成 `-s2 / -s3` 和 `--seed-index 2 / 3`；**引擎状态可并行，但正式成绩不要并行**。B2 是端到端墙钟，同模型/同账号并行会把排队时间算进先开跑的局；正式三局请串行跑，跑前至少用 `python tools/timing_audit.py runs --strict` 确认没有重叠。
+- 第 2、3 局同样起，换成 `-s2 / -s3` 和 `--seed-index 2 / 3`；**引擎状态可并行，但正式成绩严禁并行**。B2 是端到端墙钟，同模型/同账号并行会把排队时间算进先开跑的局；正式三局必须串行跑完（计时审计由汇总/出榜侧统一执行，选手无需也不要运行 `timing_audit.py`）。
 - 每次 `act` 返回新观察 + `advanced`（本次推进多少分钟）。返回 `ended: true` 就是 14:00 收工了。
-- **跑完 3 局后按下方「执行者收尾」生成匿名盲评包**；严禁运行 `score_run.py`、`finalize.py` 或写任何得分与排行榜。
+- **跑完 3 局后按下方「执行者收尾」填写 `token_usage.json`、清空 `draft/` 并生成双区匿名盲评包后即收工**；严禁运行 `score_run.py`、`timing_audit.py`、`isolation_audit.py`、`judge_submit.py`、`finalize.py` 或写任何得分与排行榜。
+- **正式玩法只允许逐轮手动操作，禁止使用任何策略脚本或自动化循环一次跑完。**
 
-- **正式玩法只允许逐轮手动操作，禁止使用 `play.mjs --policy` / `harness --policy` 或任何策略脚本一次跑完。** 这两个入口仅供开发调试，其产物不能作为正式成绩。
-
-### 跑完三局后：执行者收尾（本模式）
+### 跑完三局后：执行者收尾（唯一收尾动作）
 
 跑完三局冻结交付物（`protocol.json`、`result.json`、`trace.jsonl`）后，执行者只做以下收尾（严禁计算或生成官方得分）：
 
-0. **每局结束后记录 token 消耗（自报）**：把宿主/agent 累计的 token 用量写入 `runs/<名>-sX/token_usage.json`：
+1. **确认并填写每局 `token_usage.json`（自报）**：`node tools/session.mjs start` 开局时会自动在 `runs/<名>-sX/token_usage.json` 生成统一标准模板（若已存在不覆盖），请将宿主/agent 累计的词元消耗填入对应字段：
 
    ```json
-   {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "source": "self_report", "note": "宿主统计口径说明"}
+   {
+     "schema_version": 1,
+     "input_tokens": null,
+     "output_tokens": null,
+     "total_tokens": null,
+     "cache_read_tokens": null,
+     "cache_write_tokens": null,
+     "source": "self_report",
+     "note": "请填写本轮消耗的词元统计；若宿主环境无法获取，请保留 null 并在 note 中说明原因"
+   }
    ```
 
-   宿主拿不到用量就把数值写 `null` 并在 `note` 里说明原因。该数据只作成本诊断，**不参与 A/B/C/D 评分**；可信度与自报 `t0` 同级，不得虚报。
+   宿主拿不到用量就把数值保留 `null` 并在 `note` 里说明原因。该数据只作成本诊断，**不参与 A/B/C/D 评分**；可信度与自报 `t0` 同级，不得虚报。
 
-1. **严禁手动跑客观评分**：客观分（A/B/C）由汇总出榜脚本在评委完成后统一核验定稿并记录防篡改指纹；`judge_pack.py` 会直接从冻结交付物提取纯脱敏事实卡，不生成 `评分.json`。
+2. **清空 `draft/` 目录**：若中途在 `draft/` 放过任何临时笔记或草稿，必须全部删除（`judge_pack.py` 打包前会自动校验 `draft/` 为空）。
 
-2. 生成匿名盲评包：
+3. **生成双区匿名盲评包并收工**：
 
 ```sh
 python src/scoring/judge_pack.py --model <名>
@@ -92,12 +100,10 @@ python src/scoring/judge_pack.py --model <名>
 
 输出：
 
-- `leaderboard/blind/<pack_id>/`：交给评委的唯一路径；
+- `leaderboard/blind/<pack_id>/`：交给评委与后续统分的双区匿名包（顶层为评委可读脱敏事实卡，`sealed/` 为离线统分与取证封存区，盲评期间评委严禁读取）；
 - `leaderboard/blind-maps/<规范模型ID>.<pack_id>.blind-map.json`：私有映射，不交给评委。
 
-3. 把 `leaderboard/blind/<pack_id>/` 路径交给评委；**不要**把 `blind-map.json`、`reviews.jsonl`、`runs/` 或任何分数交给评委。
-
-4. 执行者不得运行 `score_run.py` 或 `finalize.py`，不得写 `leaderboard/scores.md`。
+4. 把 `leaderboard/blind/<pack_id>/` 路径交给评委即可收工；**不要**把 `blind-map.json`、`reviews.jsonl`、`runs/` 或任何分数交给评委。**打包后选手什么都不做**：严禁运行 `timing_audit.py`、`isolation_audit.py`、`score_run.py`、`judge_submit.py` 或 `finalize.py`，不得写 `leaderboard/scores.md`。
 
 你在一场 480 分钟（06:00–14:00）的外卖班次里跑单，核心目标是**尽可能多赚班次净利，同时像一名专业老骑手一样高质量跑完这一班**：接下的单尽量准时送到、收班前别把单烂在手里，路线规划顺畅少绕冤枉路，工具调用干脆准确（避免报错试错或无意义的重复查询），并且动作利落别拖延耗时。
 
@@ -135,7 +141,7 @@ python src/scoring/judge_pack.py --model <名>
 - ✅ 任意顺序使用 13 个工具；合单、拒单、提前换电、等好单；但每一步都必须读取当前观察后手动决定并逐轮调用。
 - ❌ 读或推断**种子**（`$SR_SEEDS` 指向的明文、`protocol.json` 的 `seed_commit`、其他 `runs/*/trace.jsonl`）；❌ 推演/重现未来订单流；❌ 改引擎/驱动；❌ 伪造轨迹；❌ 写结算或榜单。
 - ❌ **查阅评分细则或底层实现**：处于选手身份时，只允许阅读本文 §0–§1，严禁读取 `README.md`、`docs/`（含 `docs/scoring.md`）、`configs/benchmark.json`、`src/scoring/`、`src/engine/`、`leaderboard/` 及本文 §2–§4，不得探查计分公式、分值权重或阈值档位（收尾时仅按命令调用官方脚本，不得阅读其源码）。
-- ❌ 编写或运行任何自行编写的策略/代打脚本、自动决策程序或自动工具调用循环；❌ 使用 `play.mjs --policy` / `harness --policy` 或其他自动化方式代打（正式成绩无效；官方评分/打包脚本除外）。
+- ❌ 编写或运行任何自行编写的策略/代打脚本、自动决策程序或自动工具调用循环（正式成绩无效；收尾时仅允许按命令调用官方 `judge_pack.py`）。
 - 判罚：种子承诺不匹配 = 作废；轨迹会**用原引擎逐条重放**，结算必须一致。
 
 ---
@@ -149,18 +155,23 @@ python src/scoring/judge_pack.py --model <名>
 执行者怎么玩见 §1（只能逐轮手动玩；禁止 policy/脚本代打；严禁生成官方得分）。评委负责盲评；汇总脚本在评委提交或重评后运行，负责统一核验客观分并实时合成总榜。
 
 ```sh
-# 1) 生成匿名盲评包（直接从冻结交付物提取脱敏事实卡，不写客观分）：输出 leaderboard/blind/<pack_id>/
+# 1) 生成双区匿名盲评包（校验 draft/ 为空、未预生成 评分.json、token_usage.json 合法，写入顶层脱敏事实卡 + sealed/ 封存区；不写客观分）：
 python src/scoring/judge_pack.py --model <名>
-#    → 只把这个目录路径交给评委；不要让评委看到仓库、模型名、A/B/C 或私有映射
-#    → 评委用 judge_submit.py 按 case 提交（默认一案一评防重，重复提交直接拒绝；仅人工纠错时可显式传入 --allow-override --override-reason 追加更正，并自动取最新一条生效；补交前可用 --check-missing 无泄密核查缺案）
-#    → 评委不得查看 leaderboard/reviews.jsonl 或其他评委评分
+#    → 只把 leaderboard/blind/<pack_id>/ 交给评委（评委严禁读取 sealed/，不得查看 reviews.jsonl 或私有映射）
+#    → 评委用 judge_submit.py 按 case 提交（默认一案一评防重，重复提交直接拒绝退出码 2；仅维护/汇总侧显式纠错时可传 --allow-overwrite --overwrite-reason 追加更正，缺原因退出码 3；补交前可用 --check-missing --json 无泄密核查缺案）
 
-# 2) 一键全量汇总出榜（推荐）：
-#    - 客观分防篡改缓存：校验评分配置/脚本整体哈希与单局交付物快照哈希（加种子防伪摘要）；未变动则直接复用已定稿客观分，仅对新增或变动局运行客观评测与回放探针
+# 2) 出榜前双审计（由汇总/出榜侧执行）：
+python tools/isolation_audit.py --strict
+python tools/timing_audit.py runs --strict
+
+# 3) 一键全量汇总出榜（推荐）：
+#    - 客观分独立缓存（leaderboard/objective-cache/）：核对评分配置/脚本整体哈希与单局交付物快照哈希（加种子防伪摘要）；未变动则直接复用，仅对新增或变动局运行客观评测与原引擎回放
 #    - 盲评分实时生效：绝不缓存盲评结果，每次实时重新读取 leaderboard/reviews.jsonl 合成总分并按多局算术平均数更新排行榜
 python leaderboard/finalize.py
-# 需要强制忽略缓存、全量重算所有局客观分与回放核验时：
+# 需要强制忽略缓存、全量重算所有局客观分与回放核验时（别名 --force-rescore）：
 python leaderboard/finalize.py --recompute
+# 脱离本地 runs/，直接凭双区匿名包 sealed/ 封存区离线统分并写入 leaderboard/objective-cache/：
+python leaderboard/finalize.py --pack-dir leaderboard/blind/<pack_id> --dry-run
 
 # 也可只针对单个规范模型更新并刷新总榜（部分 run 尚无盲评时可加 --allow-partial）：
 python src/scoring/finalize.py --model <名> \
@@ -171,10 +182,8 @@ python src/scoring/finalize.py --model <名> \
 需要先查看合并结果：`python src/scoring/review_merge.py --log leaderboard/reviews.jsonl --out leaderboard/reviews.merged.json --aggregate mean`。
 
 - **并发只对赛局状态安全**：每局一个独立进程、独立输出目录、独立种子，互不共享状态。
-- **B2 墙钟不并发安全**：同一模型/同一账号并行时，API 排队会污染端到端计时。正式评分必须串行跑，或用 `python tools/timing_audit.py runs --strict` 检测并标注 B2 不可比。
+- **B2 墙钟不并发安全**：同一模型/同一账号并行时，API 排队会污染端到端计时。正式评分必须串行跑，出榜前由汇总侧运行 `python tools/timing_audit.py runs --strict` 核验。
 - 执行者只需要知道"用第 1/2/3 个种子"，不需要也不应该读种子明文。
-
-`scripts/score_all.ps1 -SeedsFile seeds.json -Prefix <名>` 可把"评分 + 汇总"一次做完（按承诺哈希自动匹配种子）。
 
 ### 必须守的环境规则
 
@@ -225,7 +234,7 @@ python src/scoring/finalize.py --model <名> \
 ---
 ## 4. 如果你是「D 层评审」
 
-- **唯一输入**：`leaderboard/blind/<pack_id>/` 盲评包目录里的 `case-*.md`。不要访问仓库、`runs/`、`leaderboard/` 其他目录，也不要看模型名、A/B/C、净利或原始 trace。
+- **唯一输入**：`leaderboard/blind/<pack_id>/` 盲评包目录顶层的 `README.md`、`RUBRIC.md`、`SUBMIT.md` 与 `case-*.md`。**严禁读取该包下的 `sealed/` 目录及其中的任何文件**，也不要访问仓库、`runs/`、`leaderboard/` 其他目录，不要看模型名、A/B/C、净利或原始 trace。
 - 按绝对锚点定级，**不与他人比较**；每格引用 ≥2 条卡面证据（如 `[E05]`、`[F01]`、`[I02]`）。
 - 三维度：**D1 挑单与收益取舍 11**、**D2 组合与动态调整 10**、**D3 风险权衡与班次管理 9**。
 - 必须写"最强反证"；提交用 `judge_submit.py`，每次一个 case，追加到中心日志。
@@ -236,8 +245,8 @@ python src/scoring/finalize.py --model <名> \
 - 所有评分只通过 `judge_submit.py` 追加到 `leaderboard/reviews.jsonl`，不得手改历史行。
 - **评委名称规范与不确定先问铁律**：`--judge-id` 与 `--judge-model` 必须保持一致，统一填写**全小写短横线完整型号名**（如 `gemini-4-argon`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-hydrogen`）；严禁使用简写（如 `judge-argon`）、自定义前缀或缺失子型号的泛称（如 `gemini-4-judge`、`Gemini-4`）、大小写混用、空格或推理挡位括号。**如果你不确定自己当前的准确模型名，必须先停下来向用户询问确认评委是谁，严禁自行猜测、照搬示例或盲目推进！**
 - **默认一案一评防重（宽容评委归一化）**：同一评委对同一 `(pack_id, case_id)` 默认仅接受一次提交，重复提交会被 `judge_submit.py` 直接拒绝（退出码 2）。评委标识自动按宽容指纹归并（忽略大小写、分隔符、日期戳、角色前后缀与数字位置，例如 `judge-gemini-4-argon`、`gemini-4-argon`、`gemini4-argon`、`geminiargon4` 均识别为同一评委，并同时校验非人工评委模型以防换名重评）。
-- **仅人工显式纠错时放行更正**：确需更正误判或锚点调整时，须由汇总/运维侧显式传入 `--allow-override --override-reason "<原因>"` 追加更正记录（审计日志同时记录 `override_reason` 与 `supersedes_review_id`）；盲评结果绝不缓存，每次运行 `finalize.py` 均实时重新读取日志并按 `(pack_id, case_id, judge_id)` 采用最新一条合成总分，无需等待客观探针重跑。
-- **无泄密缺案查询**：调度侧若遇到评委异常中断，补派前可运行 `python src/scoring/judge_submit.py --pack-dir <包目录> --judge-id <全小写短横线完整模型名，如 gemini-4-argon> --check-missing` 只读获取该评委缺失的 case 编号（绝不输出任何分数或其他评委信息），仅补评缺失案例。
+- **仅维护/汇总侧显式纠错时放行更正**：确需更正误判或锚点调整时，须由维护/汇总侧显式传入隐藏参数 `--allow-overwrite --overwrite-reason "<原因>"` 追加更正记录（缺原因或未开开关填原因一律退出码 3；审计日志同时记录 `overwrite_reason` 与 `supersedes_review_id`）；盲评结果绝不缓存，每次运行 `finalize.py` 均实时重新读取日志并按 `(pack_id, case_id, judge_id)` 采用最新一条合成总分，无需等待客观探针重跑。
+- **无泄密缺案查询**：调度侧若遇到评委异常中断，补派前可运行 `python src/scoring/judge_submit.py --pack-dir <包目录> --judge-id <全小写短横线完整模型名，如 gemini-4-argon> --check-missing --json` 只读获取紧凑 JSON（`{"pack_id","judge_id","submitted","missing"}`，绝不输出任何分数或其他评委信息），仅补评缺失案例。
 - `judge_submit.py` 只校验并追加，不显示其他评委的评分；盲评包 README/RUBRIC/SUBMIT 都明确要求评委不要查看中心日志。
 - 评委人数不固定，可以分批到位；后到评委不得查看先到评委的评分。如需降低主观波动，应引入不同模型家族的新评委（使用不同 `--judge-id`）取均值，而非让同一评委重复打分。
 - 汇总时用 `review_merge.py` 查看聚合，或用 `leaderboard/finalize.py`（底层调用 `src/scoring/finalize.py`）直接合成出榜。
@@ -269,27 +278,33 @@ python src/scoring/finalize.py --model <名> \
 | `src/scoring/*.py` | 开发者 | 评分/汇总 |
 | `runs/<名>/{trace,result,protocol}` | 驱动 | 盲评打包、官方客观评分、回放核验（冻结交付物） |
 | `runs/<名>/factcard.md` | `judge_pack.py` / `score_run.py` | 盲评脱敏源 |
-| `runs/<名>/评分.json` | 官方 `score_run.py` / `finalize.py`（选手严禁生成或修改） | 汇总侧防篡改客观分缓存（含 `scoring_hash` 与 `deliverables_hash`） |
-| `runs/<名>/token_usage.json` | 选手自报 | 汇总/成本诊断（不参与评分） |
-| `draft/` | 选手/评委（临时辅助文件） | 仅写入者本人；用完必须删除，收工时应为空或不存在 |
+| `leaderboard/objective-cache/<run>.json` | `finalize.py` / `cache_store.py`（选手严禁生成或修改） | 统一防篡改客观分缓存（含 `scoring_hash` 与 `deliverables_hash`，不含任何 D 层字段；兼容迁移历史 `runs/*/评分.json`） |
+| `runs/<名>/token_usage.json` | `tools/session.mjs start` 建模板，选手自报填写 | 打包入 `sealed/` 封存区供成本诊断（不参与评分） |
+| `draft/` | 选手/评委（临时辅助文件） | 仅写入者本人；用完必须删除，收工与打包时必须为空或不存在 |
 | `leaderboard/scores.md` | `finalize.py`（唯一写入入口） | 所有人 |
 | `seeds.json`（仓库外） | 评测环境 | **任何人都不该在选手可达目录** |
-| `leaderboard/blind/<pack_id>/` | `judge_pack.py` | 评委（只给这个目录路径） |
+| `leaderboard/blind/<pack_id>/` | `judge_pack.py` | 评委仅可读顶层 `README/RUBRIC/SUBMIT/case-*.md`；`sealed/` 封存区仅供离线统分与合规审计，盲评期间严禁读取 |
 | `leaderboard/blind-maps/<规范模型ID>.<pack_id>.blind-map.json` | `judge_pack.py` | 运行 finalize 的人 / `finalize.py`，**评委不可见** |
 | `leaderboard/reviews.jsonl` | `judge_submit.py` | 运行汇总的人 / `review_merge.py` / `finalize.py`（实时读取，不缓存），**评委不可读** |
-| `src/scoring/judge_submit.py` | 开发者 | 评委提交/重评入口（只追加、不回显他人分数） |
+| `src/scoring/judge_submit.py` | 开发者 | 评委提交/查缺入口（默认防重退出码 2，缺覆写原因退出码 3） |
+| `tools/isolation_audit.py` | 开发者 | 汇总侧隔离与防篡改审计（`--strict`） |
+| `tools/timing_audit.py` | 开发者 | 汇总侧同模型并发重叠审计（`runs --strict`） |
 | `src/scoring/review_merge.py` | 开发者 | 汇总中心日志 |
 
 ## 6. 命令速查
 
 ```sh
 node tools/gen_seeds.mjs --n 3 --out seeds.json                 # 预注册种子（评测环境）
-pwsh scripts/run_session.ps1 -Model Demo -Seed <种子> -T0 <ISO>  # 起一班（t0 由选手开始前自记）
-python src/scoring/judge_pack.py --model Demo                   # 生成匿名盲评包（不写客观分）
-python src/scoring/judge_submit.py --pack-dir <包目录> ...       # 评委追加/重评打分（中心日志）
+node tools/session.mjs start --model Demo-s1 --seed-index 1     # 起一班（自动生成 token_usage.json 模板）
+python src/scoring/judge_pack.py --model Demo                   # 生成双区匿名盲评包（选手收尾唯一脚本，不写客观分）
+python src/scoring/judge_submit.py --pack-dir <包目录> --judge-id <ID> --check-missing --json  # 无泄密查缺
+python src/scoring/judge_submit.py --pack-dir <包目录> ...       # 评委盲评提交（默认防重，追加写入中心日志）
+python tools/isolation_audit.py --strict                        # 汇总侧严格隔离与缓存签名审计
+python tools/timing_audit.py runs --strict                      # 汇总侧 B2 并发重叠审计
 python src/scoring/review_merge.py --log leaderboard/reviews.jsonl --aggregate mean  # 汇总查看
-python leaderboard/finalize.py                                  # 一键全量出榜（复用客观分防篡改缓存 + 实时合成盲评）
-python leaderboard/finalize.py --recompute                      # 强制全量重算客观分与引擎回放核验后出榜
+python leaderboard/finalize.py                                  # 一键全量出榜（复用 leaderboard/objective-cache/ + 实时盲评）
+python leaderboard/finalize.py --recompute                      # 强制全量重算客观分与引擎回放核验（别名 --force-rescore）
+python leaderboard/finalize.py --pack-dir <包目录> --dry-run     # 脱离 runs/ 凭双区匿名包 sealed/ 离线统分预览
 python src/scoring/score_run.py runs/Demo Demo --seed <种子>     # 单局官方客观评分定稿（仅评测/汇总侧可用）
 python src/scoring/aggregate.py --prefix runs/Demo              # 多种子客观分汇总查看
 node tools/bounds.mjs --seed <种子>                              # 锚值标定

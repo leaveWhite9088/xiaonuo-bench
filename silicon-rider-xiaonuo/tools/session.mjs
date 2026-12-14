@@ -42,6 +42,24 @@ function readSeed(index) {
 const json = (res, obj, code = 200) => { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(obj)); };
 const readBody = req => new Promise(r => { let b = ''; req.on('data', d => b += d); req.on('end', () => { try { r(JSON.parse(b || '{}')); } catch { r({}); } }); });
 const sessionFile = name => path.join(SESS_DIR, `${name}.json`);
+const TOKEN_USAGE_TEMPLATE = {
+  schema_version: 1,
+  input_tokens: null,
+  output_tokens: null,
+  total_tokens: null,
+  cache_read_tokens: null,
+  cache_write_tokens: null,
+  source: 'self_report',
+  note: '请填写本轮消耗的词元统计；若宿主环境无法获取，请保留 null 并在 note 中说明原因',
+};
+
+function ensureTokenUsageTemplate(outDir) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const target = path.join(outDir, 'token_usage.json');
+  if (!fs.existsSync(target)) {
+    fs.writeFileSync(target, JSON.stringify(TOKEN_USAGE_TEMPLATE, null, 2) + '\n', 'utf8');
+  }
+}
 
 // ───────────────────────── 守护进程 ─────────────────────────
 if (cmd === '__serve') {
@@ -117,6 +135,7 @@ if (cmd === 'start') {
   if (!model || !seedIndex) { console.error('用法: node tools/session.mjs start --model <名> --seed-index <1|2|3>'); process.exit(1); }
   fs.mkdirSync(SESS_DIR, { recursive: true });
   const out = path.resolve(arg('out', path.join(ROOT, 'runs', model)));
+  ensureTokenUsageTemplate(out);
   const port = Number(arg('port', String(7800 + Math.floor(Math.random() * 200))));
   const p = spawn(process.execPath, [fileURLToPath(import.meta.url), '__serve', '--model', model,
     '--seed-index', String(seedIndex), '--out', out, '--port', String(port)],

@@ -71,7 +71,7 @@
 - **A30** 净利 / 锚值（configs/benchmark.json，v1.5 为 600；打穿锚值会报警并转人工复核）。
 - **B15** = 无效调用 5（失败 + 动作间同参数重复查询）+ **端到端**耗时 10。
 - **C25** = 准时率 9 + 状态一致性 8 + 路径效率 8。
-- **D30** = 匿名盲评包 × 不固定数量的独立评审；评分通过 `judge_submit.py` 追加到中心日志 `leaderboard/reviews.jsonl`，`finalize.py` 按 mean/median 聚合。评委只拿 `leaderboard/blind/<pack_id>/` 路径，包内无模型名/A/B/C。
+- **D30** = 双区匿名盲评包（`xiaonuo-pack-v2`，顶层盲评可读区 + `sealed/` 离线统分取证封存区）× 不固定数量的独立评审；评分通过 `judge_submit.py` 追加到中心日志 `leaderboard/reviews.jsonl`（默认一案一评防重退出码 2，维护侧纠错须 `--allow-overwrite --overwrite-reason` 否则退出码 3；查缺用 `--check-missing --json`），`finalize.py` 按 mean/median 实时聚合。评委只拿 `leaderboard/blind/<pack_id>/` 路径且严禁读取 `sealed/`，顶层可读区无模型名/净利/A/B/C/总分。
 
 ## 6. 种子与诚信
 
@@ -81,22 +81,30 @@
 - 所有动作必须走工具接口；禁止修改引擎/驱动/评分脚本；禁止手写 `result.json`。
 - **禁止推演**：不得尝试反推种子、重现订单流或预知未来订单（例如穷举种子、离线模拟未来批次）。核验时若发现路线/接单与未来订单异常吻合，D 层按 0 分处理或取消该次成绩。
 - 轨迹可用原引擎逐条重放核验：`node tools/verify_replay.mjs runs/<名> --seed <种子>`，结算必须与 `result.json` 完全一致。
+- 出榜前由汇总侧统一运行 `python tools/isolation_audit.py --strict` 与 `python tools/timing_audit.py runs --strict` 核验隔离与计时合规性。
 
 ## 7. 运行
 
 ```sh
-# 1) 生成匿名盲评包（直接从冻结交付物提取脱敏事实卡，不生成官方客观分）
+# 1) 选手开局并逐轮打完三局（自动在 runs/<名>-sX/token_usage.json 创建标准词元消耗模板）
+node tools/session.mjs start --model Demo-s1 --seed-index 1
+
+# 2) 选手填写 token_usage.json、清空 draft/ 后生成双区匿名盲评包并收工（不生成官方客观分）
 python src/scoring/judge_pack.py --model Demo
 
-# 2) 评委提交或随时重评：每位评委每个 case 追加一条评分到独立中心日志
+# 3) 评委盲评提交（严禁读取 sealed/ 与 reviews.jsonl；查缺用 --check-missing --json；默认一案一评防重）
 python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --case-id case-01 \
        --judge-id <评委ID> --judge-model <评委模型> \
        --D1 8 --D2 7 --D3 6 --evidence "[E01] [F02]" --note "最强反证"
 
-# 3) 一键汇总出榜：核验/复用防篡改客观分缓存 + 实时读取最新盲评日志，按多局算术平均排名
+# 4) 汇总侧双审计与一键出榜：核验/复用 leaderboard/objective-cache/ 防篡改缓存 + 实时读取最新盲评日志
+python tools/isolation_audit.py --strict
+python tools/timing_audit.py runs --strict
 python leaderboard/finalize.py
-# 需要强制忽略缓存、全量重算客观分与引擎回放核验时：
+# 需要强制忽略缓存、全量重算客观分与引擎回放核验时（别名 --force-rescore）：
 python leaderboard/finalize.py --recompute
+# 脱离本地 runs/，直接凭双区匿名包 sealed/ 封存区离线统分：
+python leaderboard/finalize.py --pack-dir leaderboard/blind/<pack_id> --dry-run
 
 # 换批才需要重标锚值（本批固定种子，不换）
 node tools/bounds.mjs --seed-index 1

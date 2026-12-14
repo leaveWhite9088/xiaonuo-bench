@@ -52,21 +52,23 @@
 ## 标准跑法与出榜流程
 
 ```sh
-# 1) 选手逐轮打比赛（禁止任何策略脚本代打，严禁生成官方得分；正式成绩三局须串行跑）
+# 1) 选手逐轮打比赛（禁止任何策略脚本代打，严禁生成官方得分；正式成绩三局须串行跑，开局自动生成 token_usage.json 模板）
 node tools/session.mjs start --model Demo-s1 --seed-index 1
 node tools/session.mjs act --session Demo-s1 '{"toolName":"move_to","parameters":{"targetLocationId":"node_22"}}'
 node tools/session.mjs state --session Demo-s1
 node tools/session.mjs stop  --session Demo-s1
 
-# 2) 三局跑完后生成匿名盲评包（仅从冻结交付物提取脱敏事实卡，不生成客观分）
+# 2) 三局跑完、填好 token_usage.json 并清空 draft/ 后，选手生成双区匿名盲评包并收工（顶层为脱敏事实卡，sealed/ 为离线统分取证封存区；不生成客观分）
 python src/scoring/judge_pack.py --model Demo
 
-# 3) 评委盲评提交（默认一案一评防重，只看 leaderboard/blind/<pack_id>/，追加写入独立中心日志；仅人工纠错时用 --allow-override --override-reason 更正）
+# 3) 评委盲评提交（默认一案一评防重，严禁读取 sealed/ 与 reviews.jsonl；查缺用 --check-missing --json；仅维护侧纠错时用 --allow-overwrite --overwrite-reason）
 python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --case-id case-01 \
   --judge-id <评委ID> --judge-model <评委模型> \
   --D1 8 --D2 7 --D3 6 --evidence "[E01] [F02]" --note "最强反证"
 
-# 4) 一键汇总出榜（自动校验/复用客观分防篡改双指纹缓存 + 实时读取最新盲评合成总榜；加 --recompute 可强制全量重算）
+# 4) 汇总侧审计与一键出榜（自动校验/复用 leaderboard/objective-cache/ 双指纹缓存 + 实时读取最新盲评合成总榜；支持 --pack-dir 离线凭包统分与 --recompute/--force-rescore 重算）
+python tools/isolation_audit.py --strict
+python tools/timing_audit.py runs --strict
 python leaderboard/finalize.py
 ```
 
@@ -78,10 +80,10 @@ python leaderboard/finalize.py
 configs/        全局唯一配置（benchmark.json）与种子哈希承诺（seeds.commit.json）
 src/engine/     第三方 MIT 模拟引擎（只读）
 src/client/     比赛驱动与车速/订单分布调节
-src/scoring/    客观分计算、事实卡生成、盲评打包与汇总出榜
-tools/          会话桥、逐帧回放核验、时间重叠审计、种子生成与上限测算
-tests/          一键冒烟测试与计分/计时/车速/分布单元测试
+src/scoring/    客观分计算、缓存存取、底层会话采集、双区匿名打包、盲评提交与汇总出榜
+tools/          会话桥、逐帧回放核验、严格隔离审计、时间重叠审计、种子生成与上限测算
+tests/          一键冒烟测试与计分/计时/隔离/车速/分布单元测试
 docs/           详细规则（protocol.md）、计分公式（scoring.md）与设计说明（design.md）
-runs/           各模型每局的轨迹、结算与事实卡（过程数据，不进版本库）
-leaderboard/    总榜（scores.md）、裁决留档（verdicts/）与盲评文件
+runs/           各模型每局的轨迹、结算、token_usage.json 与事实卡（过程数据，不进版本库）
+leaderboard/    总榜（scores.md）、裁决留档（verdicts/）、客观分独立缓存（objective-cache/）与盲评文件
 ```
