@@ -16,13 +16,16 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src" / "scoring"))
 sys.path.insert(0, str(ROOT / "tools"))
 
+import cache_store  # noqa: E402
 import finalize as finalize_mod  # noqa: E402
 import isolation_audit  # noqa: E402
+import judge_pack  # noqa: E402
 import judge_submit  # noqa: E402
 import metrics  # noqa: E402
 from model_identity import canonical_model_id, matches_batch_run, sanitize_run_name  # noqa: E402
 import objective_cache  # noqa: E402
 import review_log  # noqa: E402
+import start_run  # noqa: E402
 
 
 class TestScoringAndIsolationUnits(unittest.TestCase):
@@ -208,6 +211,33 @@ class TestScoringAndIsolationUnits(unittest.TestCase):
                     },
                     allow_overwrite=True,
                 )
+
+            # 3b) 传入 --overwrite-reason 但未开启 --allow-overwrite 也必须退出码 3
+            rc_reason_only, out_reason_only = self._run_submit_cli(
+                [
+                    "--pack-dir", str(pack_dir),
+                    "--case-id", "case-01",
+                    "--judge-id", "j1",
+                    "--judge-model", "judge-alpha",
+                    "--D1", "9.2", "--D2", "8.8", "--D3", "7.2",
+                    "--evidence", "updated verified evidence without allow flag",
+                    "--note", "missing allow flag",
+                    "--overwrite-reason", "只填原因未开开关",
+                    "--review-log", str(log_file),
+                ]
+            )
+            self.assertEqual(rc_reason_only, judge_submit.EXIT_OVERWRITE_REASON_REQUIRED, out_reason_only)
+            self.assertEqual(len(review_log.read_reviews(log_file)), 1)
+
+            # 3c) --help 输出不得向普通评委暴露隐藏覆写参数
+            help_buf = io.StringIO()
+            with contextlib.redirect_stdout(help_buf):
+                with self.assertRaises(SystemExit) as cm_help:
+                    judge_submit.main(["--help"])
+            self.assertEqual(cm_help.exception.code, 0)
+            help_txt = help_buf.getvalue()
+            self.assertNotIn("--allow-overwrite", help_txt)
+            self.assertNotIn("--overwrite-reason", help_txt)
 
             # 4) 带非空原因的显式纠错成功落盘、保留原行、附带审计追溯字段，并在 finalize 汇总时实时生效
             reason_text = "硬事实漏判：复核确认已实现分片锁与双指针短路"
@@ -572,11 +602,309 @@ class TestScoringAndIsolationUnits(unittest.TestCase):
                 blind_dir=blind_d,
                 blind_maps_dir=maps_d,
                 draft_dir=draft_d,
+                objective_cache_dir=tmp / "obj-cache",
             )
             self.assertFalse(rep["ok"])
             joined = "\n".join(rep["issues"])
             self.assertIn("draft/", joined)
             self.assertIn("secret-gpt-x", joined)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def _run_pack_cli(self, argv: list[str]) -> tuple[int, str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = judge_pack.main(argv)
+        return rc, buf.getvalue()
+
+    def test_dual_zone_pack_session_redaction_missing_warning_and_audit(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="st_ut_pack_v2_"))
+        try:
+            runs_d = tmp / "runs"
+            blind_d = tmp / "blind"
+            maps_d = tmp / "blind-maps"
+            draft_d = tmp / "draft"
+            cache_d = tmp / "objective-cache"
+
+            # 1) 使用 start_run 初始化沙盒，校验标准 8 字段 token_usage.json 模板
+            orig_argv = sys.argv
+            try:
+                sys.argv = ["start_run.py", "--model", "secret-model-zeta", "--runs-dir", str(runs_d)]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_start = start_run.main()
+            finally:
+                sys.argv = orig_argv
+            self.assertEqual(rc_start, 0)
+
+            rdir = runs_d / "secret-model-zeta"
+            tu_obj = json.loads((rdir / "token_usage.json").read_text(encoding="utf-8"))
+            for key in (
+                "schema_version",
+                "input_tokens",
+                "output_tokens",
+                "total_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens",
+                "source",
+                "note",
+            ):
+                self.assertIn(key, tu_obj)
+            self.assertEqual(tu_obj["schema_version"], 1)
+
+            # 2) 非空 draft/ 必须拦截打包
+            draft_d.mkdir(parents=True, exist_ok=True)
+            (draft_d / "scratch.py").write_text("print(1)\n", encoding="utf-8")
+            rc_draft, out_draft = self._run_pack_cli(
+                [
+                    "--model", "secret-model-zeta",
+                    "--runs-dir", str(runs_d),
+                    "--blind-dir", str(blind_d),
+                    "--blind-maps-dir", str(maps_d),
+                    "--draft-dir", str(draft_d),
+                    "--no-auto-session",
+                ]
+            )
+            self.assertEqual(rc_draft, 1, out_draft)
+            self.assertIn("draft/", out_draft)
+            (draft_d / "scratch.py").unlink()
+
+            # 2b) 缺失或损坏的 token_usage.json 必须拦截新局打包
+            tu_backup = (rdir / "token_usage.json").read_text(encoding="utf-8")
+            (rdir / "token_usage.json").unlink()
+            rc_no_tu, out_no_tu = self._run_pack_cli(
+                [
+                    "--runs", str(rdir),
+                    "--blind-dir", str(blind_d),
+                    "--blind-maps-dir", str(maps_d),
+                    "--draft-dir", str(draft_d),
+                    "--no-auto-session",
+                ]
+            )
+            self.assertEqual(rc_no_tu, 1, out_no_tu)
+            self.assertIn("token_usage.json", out_no_tu)
+            (rdir / "token_usage.json").write_text("{invalid json", encoding="utf-8")
+            rc_bad_tu, out_bad_tu = self._run_pack_cli(
+                [
+                    "--runs", str(rdir),
+                    "--blind-dir", str(blind_d),
+                    "--blind-maps-dir", str(maps_d),
+                    "--draft-dir", str(draft_d),
+                    "--no-auto-session",
+                ]
+            )
+            self.assertEqual(rc_bad_tu, 1, out_bad_tu)
+            self.assertIn("token_usage.json", out_bad_tu)
+            (rdir / "token_usage.json").write_text(tu_backup, encoding="utf-8")
+
+            # 3) 仅传 --runs（不传 --model）+ --no-auto-session 缺失会话时不中断打包，产出 status=missing 且打印告警
+            rc_missing, out_missing = self._run_pack_cli(
+                [
+                    "--runs", str(rdir),
+                    "--blind-dir", str(blind_d),
+                    "--blind-maps-dir", str(maps_d),
+                    "--draft-dir", str(draft_d),
+                    "--no-auto-session",
+                ]
+            )
+            self.assertEqual(rc_missing, 0, out_missing)
+            self.assertIn("会话采集告警", out_missing)
+
+            map_files = list(maps_d.glob("secret-model-zeta.*.blind-map.json"))
+            self.assertEqual(len(map_files), 1)
+            bm1 = json.loads(map_files[0].read_text(encoding="utf-8"))
+            pack1 = blind_d / bm1["pack_id"]
+            self.assertEqual(json.loads((pack1 / "pack.json").read_text(encoding="utf-8"))["format_version"], "xiaonuo-pack-v2")
+            self.assertIn("sealed/", (pack1 / "README.md").read_text(encoding="utf-8"))
+            self.assertIn("--check-missing", (pack1 / "SUBMIT.md").read_text(encoding="utf-8"))
+            self.assertNotIn("--allow-overwrite", (pack1 / "SUBMIT.md").read_text(encoding="utf-8"))
+            smeta1 = json.loads((pack1 / "sealed" / "cases" / "case-01" / "session" / "session_meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(smeta1["status"], "missing")
+
+            # 4) --repack + --session-log 采集并脱敏模型名/路径/密钥，审计全绿
+            raw_session = tmp / "raw_host_session.jsonl"
+            raw_session.write_text(
+                json.dumps(
+                    {
+                        "role": "assistant",
+                        "content": f"Running secret-model-zeta in {ROOT} with key sk-abcdef1234567890secret and Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rc_cap, out_cap = self._run_pack_cli(
+                [
+                    "--model", "secret-model-zeta",
+                    "--runs-dir", str(runs_d),
+                    "--blind-dir", str(blind_d),
+                    "--blind-maps-dir", str(maps_d),
+                    "--draft-dir", str(draft_d),
+                    "--session-log", str(raw_session),
+                    "--repack",
+                ]
+            )
+            self.assertEqual(rc_cap, 0, out_cap)
+
+            active_maps = [
+                json.loads(p.read_text(encoding="utf-8"))
+                for p in maps_d.glob("secret-model-zeta.*.blind-map.json")
+                if not json.loads(p.read_text(encoding="utf-8")).get("superseded_by")
+            ]
+            self.assertEqual(len(active_maps), 1)
+            pack2 = blind_d / active_maps[0]["pack_id"]
+            smeta2 = json.loads((pack2 / "sealed" / "cases" / "case-01" / "session" / "session_meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(smeta2["status"], "captured")
+            redacted_txt = (pack2 / "sealed" / "cases" / "case-01" / "session" / smeta2["transcript_file"]).read_text(encoding="utf-8")
+            self.assertNotIn("secret-model-zeta", redacted_txt)
+            self.assertNotIn("sk-abcdef1234567890secret", redacted_txt)
+            self.assertIn("<MODEL_REDACTED>", redacted_txt)
+            self.assertIn("<SECRET_REDACTED>", redacted_txt)
+
+            # 封存 protocol.json 脱敏且保留 timing 与 code_sha256
+            sealed_proto_txt = (pack2 / "sealed" / "cases" / "case-01" / "protocol.json").read_text(encoding="utf-8")
+            self.assertNotIn("secret-model-zeta", sealed_proto_txt)
+
+            # 还原临时目录与原运行目录的 deliverables_hash 必须分毫不差！
+            orig_deliv, orig_ws = objective_cache.compute_deliverables_hash(rdir)
+            tmp_base, restored_run = finalize_mod._restore_temp_run_from_sealed_case(
+                pack2 / "sealed" / "cases" / "case-01",
+                run_name="secret-model-zeta",
+                model_id="secret-model-zeta",
+            )
+            try:
+                restored_deliv, restored_ws = objective_cache.compute_deliverables_hash(restored_run)
+                self.assertEqual(orig_ws, restored_ws)
+                self.assertEqual(orig_deliv, restored_deliv)
+            finally:
+                shutil.rmtree(tmp_base, ignore_errors=True)
+
+            # 双区包隔离审计必须 100% 通过
+            rep_ok = isolation_audit.audit_isolation(
+                runs_dir=runs_d,
+                blind_dir=blind_d,
+                blind_maps_dir=maps_d,
+                draft_dir=draft_d,
+                objective_cache_dir=cache_d,
+            )
+            self.assertTrue(rep_ok["ok"], rep_ok["issues"])
+            self.assertEqual(rep_ok["v2_packs"], 2)
+
+            # 5) 破坏封存区 protocol.json 泄露模型名，以及破坏 objective-cache 注入 D 字段，均必须被隔离审计抓出
+            (pack2 / "sealed" / "cases" / "case-01" / "protocol.json").write_text(
+                sealed_proto_txt.replace("<MODEL_REDACTED>", "secret-model-zeta"),
+                encoding="utf-8",
+            )
+            cache_d.mkdir(parents=True, exist_ok=True)
+            bad_cache = objective_cache.build_objective_record(
+                {
+                    "A_performance": 10.0,
+                    "A_detail": {},
+                    "B_conservation_efficiency": 5.0,
+                    "B_detail": {},
+                    "C_redteam_security": 10.0,
+                    "C_detail": {},
+                    "total_objective_70": 25.0,
+                },
+                run_summary={"run_name": "secret-model-zeta"},
+                code_sha256=orig_ws,
+                t0_source="process",
+                b2_reliable=True,
+                scoring_hash=objective_cache.compute_scoring_hash(ROOT),
+                deliverables_hash=orig_deliv,
+            )
+            bad_cache["D"] = 25.0
+            (cache_d / "secret-model-zeta.json").write_text(json.dumps(bad_cache, ensure_ascii=False), encoding="utf-8")
+
+            rep_bad = isolation_audit.audit_isolation(
+                runs_dir=runs_d,
+                blind_dir=blind_d,
+                blind_maps_dir=maps_d,
+                draft_dir=draft_d,
+                objective_cache_dir=cache_d,
+            )
+            self.assertFalse(rep_bad["ok"])
+            joined_bad = "\n".join(rep_bad["issues"])
+            self.assertIn("secret-model-zeta", joined_bad)
+            self.assertIn("contains_blind_fields", joined_bad)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_cache_store_save_load_and_legacy_migration(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="st_ut_cstore_"))
+        try:
+            runs_d = tmp / "runs"
+            cache_d = tmp / "objective-cache"
+            orig_argv = sys.argv
+            try:
+                sys.argv = ["start_run.py", "--model", "cache-demo", "--runs-dir", str(runs_d)]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(start_run.main(), 0)
+            finally:
+                sys.argv = orig_argv
+
+            rdir = runs_d / "cache-demo"
+            proto = json.loads((rdir / "protocol.json").read_text(encoding="utf-8"))
+            ws_sha = objective_cache.compute_workspace_sha256(rdir / "workspace")
+            proto["status"] = "packed"
+            proto["code_sha256"] = ws_sha
+            proto["timing"]["end_iso"] = proto["timing"]["t0_iso"]
+            proto["timing"]["endToEndSeconds"] = 12.0
+            (rdir / "protocol.json").write_text(json.dumps(proto, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            shash = objective_cache.compute_scoring_hash(ROOT)
+            dhash, _ = objective_cache.compute_deliverables_hash(rdir)
+            sealed = objective_cache.build_objective_record(
+                {
+                    "A_performance": 20.0,
+                    "A_detail": {},
+                    "B_conservation_efficiency": 8.0,
+                    "B_detail": {},
+                    "C_redteam_security": 20.0,
+                    "C_detail": {},
+                    "total_objective_70": 48.0,
+                },
+                run_summary={"run_name": "cache-demo", "model_id": "cache-demo"},
+                code_sha256=ws_sha,
+                t0_source="process",
+                b2_reliable=True,
+                scoring_hash=shash,
+                deliverables_hash=dhash,
+            )
+            (rdir / "评分.json").write_text(json.dumps(sealed, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # 首次加载从旧 runs/*/评分.json 自动迁移至 objective-cache/
+            rec1, reason1, src1 = cache_store.load_verified_objective_cache(
+                "cache-demo",
+                run_dir=rdir,
+                cache_dir=cache_d,
+                scoring_hash=shash,
+                deliverables_hash=dhash,
+                expected_code_sha256=ws_sha,
+            )
+            self.assertIsNotNone(rec1)
+            self.assertEqual(reason1, "hit")
+            self.assertEqual(src1, "legacy-migrated")
+            self.assertTrue((cache_d / "cache-demo.json").is_file())
+
+            # 删除旧 评分.json 后，再次加载应直接命中 leaderboard/objective-cache/
+            (rdir / "评分.json").unlink()
+            rec2, reason2, src2 = cache_store.load_verified_objective_cache(
+                "cache-demo",
+                run_dir=rdir,
+                cache_dir=cache_d,
+                scoring_hash=shash,
+                deliverables_hash=dhash,
+                expected_code_sha256=ws_sha,
+            )
+            self.assertIsNotNone(rec2)
+            self.assertEqual(reason2, "hit")
+            self.assertEqual(src2, "objective-cache")
+            self.assertEqual(rec2["total_objective_70"], 48.0)
+
+            checked, audit_issues = cache_store.audit_objective_cache_dir(cache_d, runs_dir=runs_d, scoring_hash=shash)
+            self.assertEqual(checked, 1)
+            self.assertEqual(audit_issues, [])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

@@ -344,7 +344,7 @@ def append_review(
             "显式覆盖历史评审记录时必须填写非空更正原因（--overwrite-reason）。"
         )
     if not effective_allow_overwrite and reason:
-        raise ReviewLogError("填写了更正原因但未显式开启允许覆盖开关（--allow-overwrite）。")
+        raise OverwriteReasonRequiredError("填写了更正原因但未显式开启允许覆盖开关（--allow-overwrite）。")
 
     with _file_lock(path):
         existing = read_reviews(path)

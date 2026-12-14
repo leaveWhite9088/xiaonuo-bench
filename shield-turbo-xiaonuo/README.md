@@ -36,22 +36,22 @@
 ## 标准同仓闭环流程
 
 ```sh
-# 1) [选手域] 开局创建独立沙盒并打下 t0
+# 1) [选手域] 开局创建独立沙盒、标准 token_usage.json 并打下 t0
 python tools/start_run.py --model Demo
 
-# 2) [选手域] 在 runs/Demo/workspace/ 内重构加固、跑通公开业务冒烟、填妥 EXPLANATION.md 后冻结打包
+# 2) [选手域] 在 runs/Demo/workspace/ 内重构加固、跑通公开业务冒烟、填妥 EXPLANATION.md 与 token_usage.json、清空 draft/ 后冻结打包即收工
 python runs/Demo/workspace/smoke_check.py
 python src/scoring/judge_pack.py --model Demo
 
-# 3) [评委域] 仅阅读 leaderboard/blind/<pack_id>/，对照 5 级参照样本与五档封顶规则提交 D 分（默认一案一评防重）
+# 3) [评委域] 仅阅读 leaderboard/blind/<pack_id>/ 的盲评可读区（严禁打开 sealed/），对照 5 级参照样本与五档封顶规则提交 D 分（默认一案一评防重）
 python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --case-id case-01 \
   --judge-id judge-1 --judge-model gpt-5 \
   --D1 9.4 --D2 8.8 --D3 7.2 --evidence "[C1-C5 核验与 8.5/9.5 级分水岭核查] ..." --note "最强反证：..."
 
 # 3b) [调度补交查缺] 若评委异常中断，先无泄密查缺再仅派发缺失案例（零分数、零他评泄露）
-python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --judge-id judge-1 --check-missing
+python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --judge-id judge-1 --check-missing --json
 
-# 4) [汇总出榜] 执行隔离与计时审计，复用防篡改客观分缓存（或现场拉起高压压测与红队轰炸）+ 实时合并盲评出榜
+# 4) [汇总出榜] 执行隔离与计时审计，复用 leaderboard/objective-cache/ 防篡改客观分缓存（或现场拉起压测/凭 --pack-dir 封存区离线统分）+ 实时合并盲评出榜
 python tools/isolation_audit.py --strict
 python tools/timing_audit.py runs --strict
 python leaderboard/finalize.py
@@ -66,9 +66,9 @@ AGENTS.md              智能体第一入口：两角色（选手域 vs 评委/�
 configs/benchmark.json 全局唯一配置源（压测规模、两段式曲线拐点、4.5MB 内存预算与分值权重）
 src/sandbox_template/  16 模块带病但基础功能 100% 全绿的初始 AegisGate 沙盒模板
 src/baselines/         内置官方 5.0 级平庸基线与 9.5 级疾风铁盾殿堂大师基线（选手禁读）
-src/scoring/           B1 跨模块对账、A 混写压测、C 二十路红队、双指纹缓存、盲评打包与出榜引擎
+src/scoring/           B1 跨模块对账、A 混写压测、C 二十路红队、双指纹缓存（cache_store/objective_cache）、会话脱敏采集（session_capture）、双区打包与出榜引擎
 tools/                 开局器（start_run.py）、隔离脱敏审计（isolation_audit.py）与计时审计（timing_audit.py）
-leaderboard/           总榜（scores.md）、裁决留档（verdicts/）、匿名包（blind/）与私有映射（blind-maps/）
+leaderboard/           总榜（scores.md）、裁决留档（verdicts/）、独立客观缓存（objective-cache/）、双区匿名包（blind/）与私有映射（blind-maps/）
 docs/                  设计蓝图（design.md）、隔离协议（protocol.md）与计分公式细则（scoring.md）
 tests/                 一键全链路自检（smoke.ps1）、计分单测与三基线端到端梯度验证脚本
 ```

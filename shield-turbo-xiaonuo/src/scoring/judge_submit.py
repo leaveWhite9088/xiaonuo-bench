@@ -53,12 +53,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--allow-overwrite",
         action="store_true",
-        help="[仅限维护/汇总侧人工纠错] 显式允许为已评案例追加更正记录，必须同时提供非空 --overwrite-reason",
+        help=argparse.SUPPRESS,
     )
     ap.add_argument(
         "--overwrite-reason",
         default=None,
-        help="[仅限维护/汇总侧人工纠错] 人工纠错的必填原因（如硬事实漏判、锚点修订），将连同被替代记录编号落盘",
+        help=argparse.SUPPRESS,
     )
     args = ap.parse_args(argv)
 
@@ -143,9 +143,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.allow_overwrite and not overwrite_reason:
         print("提交被拒：显式开启 --allow-overwrite 时必须同时填写非空的 --overwrite-reason 更正原因。")
         return EXIT_OVERWRITE_REASON_REQUIRED
-    if overwrite_reason and not args.allow_overwrite:
+    if args.overwrite_reason is not None and not args.allow_overwrite:
         print("提交被拒：填写了 --overwrite-reason 但未显式开启 --allow-overwrite 开关。")
-        return EXIT_ERROR
+        return EXIT_OVERWRITE_REASON_REQUIRED
 
     rec = {
         "schema_version": review_log.SCHEMA_VERSION,
@@ -177,6 +177,22 @@ def main(argv: list[str] | None = None) -> int:
     except review_log.ReviewLogError as e:
         print("提交失败：" + str(e))
         return EXIT_ERROR
+
+    if args.json:
+        summary_out = {
+            "ok": True,
+            "review_id": saved["review_id"],
+            "pack_id": saved["pack_id"],
+            "case_id": saved["case_id"],
+            "judge_id": saved["judge_id"],
+            "D_total": saved["total"],
+            "overwrote": prior_count > 0,
+        }
+        if prior_count > 0:
+            summary_out["supersedes_review_id"] = saved.get("supersedes_review_id")
+            summary_out["overwrite_reason"] = saved.get("overwrite_reason")
+        print(json.dumps(summary_out, ensure_ascii=False))
+        return EXIT_OK
 
     if prior_count > 0:
         print(

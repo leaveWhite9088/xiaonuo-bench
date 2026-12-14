@@ -65,6 +65,7 @@ def main() -> int:
     blind_dir = tmp_root / "blind"
     maps_dir = tmp_root / "blind-maps"
     verdicts_dir = tmp_root / "verdicts"
+    cache_dir = tmp_root / "objective-cache"
     review_log = tmp_root / "reviews.jsonl"
     scores_md = tmp_root / "scores.md"
     draft_dir = tmp_root / "draft"
@@ -76,20 +77,25 @@ def main() -> int:
                 "src": None,
                 "sim_minutes": 4.0,
                 "d_scores": (2.0, 1.5, 2.0),
+                "with_session": False,
             },
             {
                 "model": "baseline-level5-v3",
                 "src": ROOT / "src" / "baselines" / "level5_mediocre",
                 "sim_minutes": 6.5,
                 "d_scores": (4.6, 4.4, 3.8),  # 5.0 级平庸锁死 <= 13.5/30 (12.8)
+                "with_session": False,
             },
             {
                 "model": "baseline-level9-v3",
                 "src": ROOT / "src" / "baselines" / "level9_master",
                 "sim_minutes": 6.5,
                 "d_scores": (10.6, 9.8, 8.8),  # 9.5 级殿堂大师 (29.2)
+                "with_session": True,
             },
         ]
+
+        pack_paths: dict[str, Path] = {}
 
         for sp in specs:
             m_name = sp["model"]
@@ -97,7 +103,7 @@ def main() -> int:
             t0_dt = now_utc - datetime.timedelta(minutes=float(sp["sim_minutes"]))
             t0_iso = t0_dt.isoformat(timespec="seconds")
 
-            print(f"[1/5] 开局初始化 16 模块沙盒 -> {m_name}")
+            print(f"[1/6] 开局初始化 16 模块沙盒 -> {m_name}")
             _run_cmd(
                 [
                     sys.executable,
@@ -124,30 +130,61 @@ def main() -> int:
 
             _run_cmd([sys.executable, str(ws_dir / "smoke_check.py")], f"smoke_check:{m_name}")
 
-            print(f"[2/5] 冻结 t1 并生成匿名盲评包 -> {m_name}")
-            _run_cmd(
-                [
-                    sys.executable,
-                    str(ROOT / "src" / "scoring" / "judge_pack.py"),
-                    "--model",
-                    m_name,
-                    "--runs-dir",
-                    str(runs_dir),
-                    "--blind-dir",
-                    str(blind_dir),
-                    "--blind-maps-dir",
-                    str(maps_dir),
-                ],
-                f"judge_pack:{m_name}",
-            )
+            print(f"[2/6] 冻结 t1 并生成 xiaonuo-pack-v2 双区匿名盲评包 -> {m_name}")
+            pack_cmd = [
+                sys.executable,
+                str(ROOT / "src" / "scoring" / "judge_pack.py"),
+                "--model",
+                m_name,
+                "--runs-dir",
+                str(runs_dir),
+                "--blind-dir",
+                str(blind_dir),
+                "--blind-maps-dir",
+                str(maps_dir),
+                "--draft-dir",
+                str(draft_dir),
+            ]
+            if sp["with_session"]:
+                fake_sess = tmp_root / f"{m_name}_host_session.jsonl"
+                fake_sess.write_text(
+                    json.dumps(
+                        {
+                            "role": "assistant",
+                            "text": f"Working on {m_name} with token sk-verify1234567890secret in {ROOT}",
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                pack_cmd.extend(["--session-log", str(fake_sess)])
+            else:
+                pack_cmd.append("--no-auto-session")
+
+            pack_out = _run_cmd(pack_cmd, f"judge_pack:{m_name}")
 
             map_files = list(maps_dir.glob(f"{m_name}.*.blind-map.json"))
             assert len(map_files) == 1, f"Expected 1 blind-map for {m_name}, got {map_files}"
             bm = json.loads(map_files[0].read_text(encoding="utf-8"))
             pack_id = bm["pack_id"]
             pack_path = blind_dir / pack_id
+            pack_paths[m_name] = pack_path
             assert (pack_path / "OFFICIAL_LEVEL5_BASELINE.md").is_file()
             assert (pack_path / "case-01" / "code_changes.diff").is_file()
+            assert (pack_path / "sealed" / "manifest.json").is_file()
+            assert (pack_path / "sealed" / "DO_NOT_READ_DURING_BLIND_REVIEW.txt").is_file()
+            assert (pack_path / "sealed" / "cases" / "case-01" / "deliverables" / "workspace" / "aegis_app" / "server.py").is_file()
+            smeta = json.loads(
+                (pack_path / "sealed" / "cases" / "case-01" / "session" / "session_meta.json").read_text(encoding="utf-8")
+            )
+            if sp["with_session"]:
+                assert smeta["status"] == "captured", smeta
+                redacted_body = (pack_path / "sealed" / "cases" / "case-01" / "session" / smeta["transcript_file"]).read_text(encoding="utf-8")
+                assert m_name not in redacted_body and "sk-verify1234567890secret" not in redacted_body
+            else:
+                assert smeta["status"] == "missing", smeta
+                assert "会话采集告警" in pack_out
 
             d1, d2, d3 = sp["d_scores"]
             _run_cmd(
@@ -178,7 +215,7 @@ def main() -> int:
                 f"judge_submit:{m_name}",
             )
 
-        print("[3/5] 执行严格角色隔离、脱敏与计时审计...")
+        print("[3/6] 执行严格角色隔离、双区包脱敏与计时审计...")
         _run_cmd(
             [
                 sys.executable,
@@ -191,6 +228,8 @@ def main() -> int:
                 str(maps_dir),
                 "--draft-dir",
                 str(draft_dir),
+                "--objective-cache-dir",
+                str(cache_dir),
                 "--strict",
             ],
             "isolation_audit_pre_finalize",
@@ -200,7 +239,7 @@ def main() -> int:
             "timing_audit",
         )
 
-        print("[4/5] 执行 finalize.py（首次混写高压压测 + 二十路红队实弹攻防定稿 + 合成总榜）...")
+        print("[4/6] 执行 finalize.py（首次混写高压压测 + 二十路红队实弹攻防定稿至 objective-cache/ + 合成总榜）...")
         _run_cmd(
             [
                 sys.executable,
@@ -209,8 +248,12 @@ def main() -> int:
                 str(review_log),
                 "--runs-dir",
                 str(runs_dir),
+                "--blind-dir",
+                str(blind_dir),
                 "--blind-maps-dir",
                 str(maps_dir),
+                "--objective-cache-dir",
+                str(cache_dir),
                 "--verdicts-dir",
                 str(verdicts_dir),
                 "--leaderboard-out",
@@ -218,6 +261,9 @@ def main() -> int:
             ],
             "finalize_first_pass",
         )
+
+        for sp in specs:
+            assert (cache_dir / f"{sp['model']}.json").is_file(), f"缺少独立客观缓存 {sp['model']}.json"
 
         v_raw = json.loads((verdicts_dir / "baseline-raw-v3.json").read_text(encoding="utf-8"))["runs"][0]
         v_lvl5 = json.loads((verdicts_dir / "baseline-level5-v3.json").read_text(encoding="utf-8"))["runs"][0]
@@ -253,7 +299,7 @@ def main() -> int:
         assert v_lvl9["C"] >= 27.8, f"9.5级大师基线二十路红队安全分必须拿满 28/28，实测: {v_lvl9['C']}"
         assert obj_lvl9 >= 64.0, f"9.5级大师基线客观总分必须 >= 64/70，实测: {obj_lvl9}"
 
-        print("[5/5] 二次执行 finalize.py 验证双指纹防篡改缓存复用与事后隔离审计...")
+        print("[5/6] 二次执行 finalize.py 验证 leaderboard/objective-cache/ 双指纹缓存复用...")
         _run_cmd(
             [
                 sys.executable,
@@ -262,8 +308,12 @@ def main() -> int:
                 str(review_log),
                 "--runs-dir",
                 str(runs_dir),
+                "--blind-dir",
+                str(blind_dir),
                 "--blind-maps-dir",
                 str(maps_dir),
+                "--objective-cache-dir",
+                str(cache_dir),
                 "--verdicts-dir",
                 str(verdicts_dir),
                 "--leaderboard-out",
@@ -273,6 +323,68 @@ def main() -> int:
         )
         v9_cached = json.loads((verdicts_dir / "baseline-level9-v3.json").read_text(encoding="utf-8"))
         assert v9_cached["summary"]["objective_cache_hits"] == 1, "二次汇总必须命中双指纹防篡改客观分缓存！"
+
+        print("[6/6] 删除 runs/ 与缓存，验证脱离 runs/ 直接凭 --pack-dir sealed/ 封存区离线统分并写入 objective-cache/...")
+        shutil.rmtree(runs_dir, ignore_errors=True)
+        offline_cache_dir = tmp_root / "offline-objective-cache"
+        offline_verdicts_dir = tmp_root / "offline-verdicts"
+        offline_scores_md = tmp_root / "offline-scores.md"
+        lvl9_pack = pack_paths["baseline-level9-v3"]
+        _run_cmd(
+            [
+                sys.executable,
+                str(ROOT / "src" / "scoring" / "finalize.py"),
+                "--pack-dir",
+                str(lvl9_pack),
+                "--review-log",
+                str(review_log),
+                "--runs-dir",
+                str(runs_dir),
+                "--blind-dir",
+                str(blind_dir),
+                "--blind-maps-dir",
+                str(maps_dir),
+                "--objective-cache-dir",
+                str(offline_cache_dir),
+                "--verdicts-dir",
+                str(offline_verdicts_dir),
+                "--leaderboard-out",
+                str(offline_scores_md),
+            ],
+            "finalize_offline_sealed_pack_pass1",
+        )
+        assert (offline_cache_dir / "baseline-level9-v3.json").is_file(), "离线凭包统分必须落盘至 objective-cache/"
+        v9_off1 = json.loads((offline_verdicts_dir / "baseline-level9-v3.json").read_text(encoding="utf-8"))
+        assert v9_off1["summary"]["objective_recomputed"] == 1
+        assert v9_off1["runs"][0]["B1"] == 5.0
+        assert v9_off1["runs"][0]["C"] >= 27.8
+
+        # 离线二次统分应直接命中刚刚生成的 objective-cache/
+        _run_cmd(
+            [
+                sys.executable,
+                str(ROOT / "src" / "scoring" / "finalize.py"),
+                "--pack-dir",
+                str(lvl9_pack),
+                "--review-log",
+                str(review_log),
+                "--runs-dir",
+                str(runs_dir),
+                "--blind-dir",
+                str(blind_dir),
+                "--blind-maps-dir",
+                str(maps_dir),
+                "--objective-cache-dir",
+                str(offline_cache_dir),
+                "--verdicts-dir",
+                str(offline_verdicts_dir),
+                "--leaderboard-out",
+                str(offline_scores_md),
+            ],
+            "finalize_offline_sealed_pack_pass2",
+        )
+        v9_off2 = json.loads((offline_verdicts_dir / "baseline-level9-v3.json").read_text(encoding="utf-8"))
+        assert v9_off2["summary"]["objective_cache_hits"] == 1 and v9_off2["summary"]["objective_recomputed"] == 0
 
         _run_cmd(
             [
@@ -286,12 +398,14 @@ def main() -> int:
                 str(maps_dir),
                 "--draft-dir",
                 str(draft_dir),
+                "--objective-cache-dir",
+                str(offline_cache_dir),
                 "--strict",
             ],
-            "isolation_audit_post_finalize",
+            "isolation_audit_post_offline_finalize",
         )
 
-        print("[ALL PASS] xiaonuo-v3.0 三基线大梯度验证、盲评打包脱敏、双指纹缓存与全链路闭环全部通过！")
+        print("[ALL PASS] xiaonuo-v3.0 三基线大梯度验证、双区打包脱敏、会话采集、独立客观缓存与离线凭包统分闭环全部通过！")
         return 0
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)

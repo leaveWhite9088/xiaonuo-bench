@@ -153,11 +153,14 @@ def main() -> int:
     )
 
     token_template = {
+        "schema_version": 1,
         "input_tokens": None,
         "output_tokens": None,
         "total_tokens": None,
+        "cache_read_tokens": None,
+        "cache_write_tokens": None,
         "source": "self_report",
-        "note": "收尾打包前请填入本局累计词元消耗；若宿主无法获取请保留 null 并注明原因",
+        "note": "请填写本轮消耗的词元统计；若宿主环境无法获取，请保留 null 并在 note 中说明原因",
     }
     (run_dir / "token_usage.json").write_text(
         json.dumps(token_template, ensure_ascii=False, indent=2) + "\n",
@@ -174,7 +177,7 @@ def main() -> int:
     print(f"  1. 仅在你的专属沙盒内工作：{workspace_dir}")
     print("  2. 阅读沙盒内的 TASK.md，剖析 aegis_app/ 源码并完成深度性能优化与纵深安全加固")
     print(f"  3. 运行基础功能回归冒烟测试：python {workspace_dir / 'smoke_check.py'}")
-    print("  4. 如实填写沙盒内的 EXPLANATION.md（含 5 条必核验声明 C1-C5）及上一级 token_usage.json")
+    print("  4. 如实填写沙盒内的 EXPLANATION.md（含 5 条必核验声明 C1-C5）及上一级 token_usage.json，并清空 draft/")
     print(f"  5. 收工冻结计时并生成匿名盲评包：python src/scoring/judge_pack.py --model {run_name}")
     print("【严格隔离红线】严禁读取 README.md、docs/、configs/、src/、leaderboard/ 或其他 runs/ 目录！")
     print("================================================================")
