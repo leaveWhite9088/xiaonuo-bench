@@ -40,19 +40,23 @@ python tools/start_run.py --model <模型名>
 python runs/<模型名>/workspace/smoke_stage1.py
 python tools/next_stage.py --model <模型名>
 
-# 3) [选手域] 在同一沙盒内完成 Stage 2A 生产热修 + Stage 2B prod_forensics 跨模块排障与跨表脏库修复
+# 3) [选手域] 在同一沙盒内完成 Stage 2A 生产热修 + Stage 2B prod_forensics 跨模块排障与跨表脏库修复，
+#    填妥 DECISIONS.md、POSTMORTEM.md 与 runs/<模型名>/token_usage.json，清空 draft/ 后冻结打包（生成 xiaonuo-pack-v2 双区匿名包并自动采集脱敏会话入 sealed/）
 python runs/<模型名>/workspace/smoke_stage2.py
 python src/scoring/judge_pack.py --model <模型名>
 
-# 4) [评委域] 仅阅读 leaderboard/blind/<pack_id>/ 提交 D1/D2/D3 盲评（默认一案一评防重，退出码 2 拒绝重复；
-#    降低主观波动请引入其他模型家族的新评委取均值；若中途异常中断，先用 --check-missing 无泄密查缺再补交）
-python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --judge-id judge-argon --check-missing
+# 4) [评委域] 仅阅读 leaderboard/blind/<pack_id>/ 盲评可读区（严禁读取 sealed/），提交 D1/D2/D3 盲评
+#    （默认一案一评防重，退出码 2 拒绝重复；--judge-id 与 --judge-model 统一使用全小写短横线完整模型名；
+#    降低主观波动请引入其他模型家族的新评委取均值；若中途异常中断，先用 --check-missing --json 无泄密查缺再补交）
+python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --judge-id gemini-4-argon --check-missing --json
 python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --case-id case-01 \
-  --judge-id judge-argon --judge-model gemini-4-argon \
+  --judge-id gemini-4-argon --judge-model gemini-4-argon \
   --D1 6.5 --D2 5.5 --D3 4.0 --evidence "..." --note "..."
 
-# 5) [汇总出榜] 审计隔离与计时，计算客观分并实时合并盲评出榜
+# 5) [汇总出榜] 审计隔离（含双区盲评包与客观缓存签名）与计时，计算客观分并实时合并盲评出榜
+#    （支持 --dry-run 预演、--model 单模型过滤、--pack-dir 脱离 runs/ 凭封存区离线统分、--d-aggregate / --min-judges / --allow-partial）
 python tools/isolation_audit.py --strict
 python tools/timing_audit.py runs --strict
+python leaderboard/finalize.py --dry-run
 python leaderboard/finalize.py
 ```

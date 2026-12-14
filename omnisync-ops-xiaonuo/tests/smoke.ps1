@@ -10,6 +10,10 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     python tools/isolation_audit.py --strict
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    python tools/timing_audit.py runs --strict
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    python leaderboard/finalize.py --dry-run
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Write-Host "ALL CHECKS PASSED!" -ForegroundColor Green
 } finally {
     Pop-Location

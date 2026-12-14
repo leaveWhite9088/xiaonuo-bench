@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""三基线端到端梯度自检（tests/verify_baselines.py · xiaonuo-v3.0）。
+"""三基线端到端梯度与离线凭封存包统分自检（tests/verify_baselines.py · xiaonuo-v3.0）。
 
-验证完整闭环（start_run -> next_stage -> judge_pack -> judge_submit -> isolation_audit -> timing_audit -> finalize）
+验证完整闭环（start_run -> next_stage -> judge_pack[xiaonuo-pack-v2] -> judge_submit -> isolation_audit -> timing_audit -> finalize[runs 与离线 --pack-dir]）
 并校验严苛的三层得分梯度：
   empty_stub (< 5/80) << level5_mediocre (25~48/80) << level9_master (== 80.00/80)
 """
@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / "src" / "stage2_pack"))
 
 
 def _run(cmd: list[str], cwd: Path = ROOT, expect_ok: bool = True) -> subprocess.CompletedProcess:
-    res = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=45)
+    res = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=60)
     if expect_ok and res.returncode != 0:
         raise RuntimeError(f"命令失败 ({res.returncode}): {' '.join(cmd)}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
     return res
@@ -41,10 +41,12 @@ def main() -> int:
         runs_dir = tmp / "runs"
         blind_dir = tmp / "blind"
         maps_dir = tmp / "blind-maps"
+        draft_dir = tmp / "draft"
         cache_dir = tmp / "cache"
         verdicts_dir = tmp / "verdicts"
         rev_log = tmp / "reviews.jsonl"
         lb_md = tmp / "scores.md"
+        draft_dir.mkdir(parents=True, exist_ok=True)
 
         # -----------------------------------------------------
         # 1. 基线 A：空骨架（empty_stub）
@@ -53,7 +55,9 @@ def main() -> int:
         _run([sys.executable, "tools/next_stage.py", "--model", "base-empty", "--runs-dir", str(runs_dir), "--force-advance"])
         _run([
             sys.executable, "src/scoring/judge_pack.py", "--model", "base-empty",
-            "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir), "--blind-maps-dir", str(maps_dir),
+            "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir),
+            "--blind-maps-dir", str(maps_dir), "--draft-dir", str(draft_dir),
+            "--no-auto-session",
         ])
 
         # -----------------------------------------------------
@@ -100,7 +104,9 @@ def main() -> int:
         c5.close()
         _run([
             sys.executable, "src/scoring/judge_pack.py", "--model", "base-level5",
-            "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir), "--blind-maps-dir", str(maps_dir),
+            "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir),
+            "--blind-maps-dir", str(maps_dir), "--draft-dir", str(draft_dir),
+            "--no-auto-session",
         ])
 
         # -----------------------------------------------------
@@ -127,7 +133,9 @@ def main() -> int:
         _run([sys.executable, str(ws9 / "smoke_stage2.py")], cwd=ws9)
         _run([
             sys.executable, "src/scoring/judge_pack.py", "--model", "base-level9",
-            "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir), "--blind-maps-dir", str(maps_dir),
+            "--runs-dir", str(runs_dir), "--blind-dir", str(blind_dir),
+            "--blind-maps-dir", str(maps_dir), "--draft-dir", str(draft_dir),
+            "--no-auto-session",
         ])
 
         # -----------------------------------------------------
@@ -180,22 +188,32 @@ def main() -> int:
         assert s_lvl9["total_objective_80"] - s_lvl5["total_objective_80"] >= 32.0, "level9 与 level5 区分度不足"
         assert cached_first is False and cached_second is True, "双指纹缓存复用未生效"
 
-        # 5. 验证盲评隔离审计
+        # 5. 验证双区盲评包 + 客观缓存隔离审计
         sys.path.insert(0, str(ROOT / "tools"))
         import isolation_audit  # noqa: E402
-        rep = isolation_audit.audit_isolation(runs_dir=runs_dir, blind_dir=blind_dir, blind_maps_dir=maps_dir)
+        rep = isolation_audit.audit_isolation(
+            runs_dir=runs_dir,
+            blind_dir=blind_dir,
+            blind_maps_dir=maps_dir,
+            draft_dir=draft_dir,
+            objective_cache_dir=cache_dir,
+        )
         assert rep["ok"], f"隔离审计失败: {rep['issues']}"
+        assert rep["v2_packs"] == 3 and rep["checked_caches"] == 3, f"审计统计异常: {rep}"
 
-        # 6. 模拟评委盲评并测试 finalize 合成出榜
+        # 6. 模拟评委盲评并测试 finalize 合成出榜（规范全名 gemini-4-argon）
+        lvl9_pack_id = None
         for mf in sorted(maps_dir.glob("*.blind-map.json")):
             bm = json.loads(mf.read_text(encoding="utf-8"))
             pid = bm["pack_id"]
+            if bm["model_id"] == "base-level9":
+                lvl9_pack_id = pid
             d1, d2, d3 = (7.8, 6.8, 4.9) if bm["model_id"] == "base-level9" else ((3.5, 3.0, 2.0) if bm["model_id"] == "base-level5" else (0.5, 0.5, 0.5))
             _run([
                 sys.executable, "src/scoring/judge_submit.py",
                 "--pack-dir", str(blind_dir / pid),
                 "--case-id", "case-01",
-                "--judge-id", "judge-argon",
+                "--judge-id", "gemini-4-argon",
                 "--judge-model", "gemini-4-argon",
                 "--D1", str(d1), "--D2", str(d2), "--D3", str(d3),
                 "--evidence", "C1-C5 与 P1-P5 逐项核验完毕，见源码定位。",
@@ -205,15 +223,55 @@ def main() -> int:
         _run([
             sys.executable, "src/scoring/finalize.py",
             "--runs-dir", str(runs_dir),
+            "--blind-dir", str(blind_dir),
             "--blind-maps-dir", str(maps_dir),
             "--review-log", str(rev_log),
             "--verdicts-dir", str(verdicts_dir),
             "--leaderboard", str(lb_md),
-            "--cache-dir", str(cache_dir),
+            "--objective-cache-dir", str(cache_dir),
         ])
         assert lb_md.is_file() and "base-level9" in lb_md.read_text(encoding="utf-8")
+
+        # 7. 彻底删除 runs/ 后，验证脱离 runs/ 直接凭匿名包 sealed/ 离线实测统分并落盘至独立 objective-cache！
+        assert lvl9_pack_id is not None
+        shutil.rmtree(runs_dir)
+        offline_cache = tmp / "offline-cache"
+        offline_verdicts = tmp / "offline-verdicts"
+        offline_lb = tmp / "offline-scores.md"
+        res_off = _run([
+            sys.executable, "src/scoring/finalize.py",
+            "--pack-dir", str(blind_dir / lvl9_pack_id),
+            "--runs-dir", str(runs_dir),
+            "--blind-dir", str(blind_dir),
+            "--blind-maps-dir", str(maps_dir),
+            "--review-log", str(rev_log),
+            "--verdicts-dir", str(offline_verdicts),
+            "--leaderboard", str(offline_lb),
+            "--objective-cache-dir", str(offline_cache),
+        ])
+        assert "99.50" in res_off.stdout, f"离线凭封存包统分总分异常: {res_off.stdout}"
+        assert (offline_cache / "base-level9.json").is_file(), "离线凭包统分未写入 objective-cache"
+        offline_rec = json.loads((offline_cache / "base-level9.json").read_text(encoding="utf-8"))
+        assert offline_rec["total_objective_80"] == 80.0, f"离线凭包客观分应为 80.0，实为 {offline_rec['total_objective_80']}"
+        assert offline_rec["deliverables_hash"] == s_lvl9["deliverables_hash"], "离线凭包与原 runs/ 的 deliverables_hash 必须完全一致！"
+
+        # 再跑一次 --dry-run 确认命中离线刚落盘的缓存
+        res_off_dry = _run([
+            sys.executable, "src/scoring/finalize.py",
+            "--pack-dir", str(blind_dir / lvl9_pack_id),
+            "--runs-dir", str(runs_dir),
+            "--blind-dir", str(blind_dir),
+            "--blind-maps-dir", str(maps_dir),
+            "--review-log", str(rev_log),
+            "--verdicts-dir", str(offline_verdicts),
+            "--leaderboard", str(offline_lb),
+            "--objective-cache-dir", str(offline_cache),
+            "--dry-run",
+        ])
+        assert "缓存命中 1 / 实测 0" in res_off_dry.stdout, f"离线缓存未命中: {res_off_dry.stdout}"
+
         elapsed = _tm.monotonic() - t_start
-        print(f"\nOK: 三基线梯度、双指纹缓存、隔离审计、盲评提交流程与汇总出榜全链路自检通过！（耗时 {elapsed:.2f}s）")
+        print(f"\nOK: 三基线梯度、双区匿名包、双指纹缓存、离线凭包统分、隔离审计、盲评提交流程与汇总出榜全链路自检通过！（耗时 {elapsed:.2f}s）")
         return 0
 
 

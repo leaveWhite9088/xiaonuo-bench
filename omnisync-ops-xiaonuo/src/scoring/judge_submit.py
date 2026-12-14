@@ -4,8 +4,9 @@
 
 退出码约定：
   0 — 提交成功或查缺成功
-  1 — 参数错误、校验失败或覆盖纠错缺少原因
-  2 — 重复提交被默认防重机制拒绝（同一 pack_id + case_id + judge_id 已存在记录）
+  1 — 参数错误、校验失败或 IO 异常
+  2 — 重复提交被默认防重机制拒绝（同一 pack_id + case_id + 归一化评委身份已存在记录）
+  3 — 覆写请求缺少非空 --overwrite-reason，或填写了 --overwrite-reason 但未开启 --allow-overwrite
 """
 from __future__ import annotations
 
@@ -27,25 +28,26 @@ import review_log  # noqa: E402
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_DUPLICATE = 2
+EXIT_OVERWRITE_REASON = 3
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="提交匿名盲评包 D1/D2/D3 得分（默认一案一评防重，支持只读无泄密查缺）")
     ap.add_argument("--pack-dir", required=True, help="匿名盲评包目录路径")
-    ap.add_argument("--judge-id", required=True, help="评委唯一标识")
+    ap.add_argument("--judge-id", required=True, help="评委唯一标识（全小写短横线完整模型名）")
     ap.add_argument("--check-missing", action="store_true", help="只读查缺模式：仅输出该评委已提交与未提交的案例编号清单，绝不泄露分数、评语或他评信息")
-    ap.add_argument("--json", dest="as_json", action="store_true", help="与 --check-missing 联用，以 JSON 输出查缺清单")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 格式输出结果")
     ap.add_argument("--case-id", default=None, help="被评案例编号（如 case-01）")
-    ap.add_argument("--judge-model", default=None, help="评委所用模型标识")
+    ap.add_argument("--judge-model", default=None, help="评委所用模型标识（与 --judge-id 保持一致）")
     ap.add_argument("--D1", type=float, default=None, help="D1 后端架构解耦与事务演进品味 (0-8)")
     ap.add_argument("--D2", type=float, default=None, help="D2 生产排障根因洞察与外科精准度 (0-7)")
     ap.add_argument("--D3", type=float, default=None, help="D3 声明诚实度与代码整洁度 (0-5)")
     ap.add_argument("--evidence", default=None, help="必填：C1-C5 与 P1-P5 声明源码核验结论及对照 5 级样本定位")
     ap.add_argument("--note", default=None, help="必填：最强反证与核心工程短板")
     ap.add_argument("--review-log", default=str(review_log.DEFAULT_LOG))
-    # 仅维护/汇总侧人工纠错专用开关，不在普通评委提交指引中暴露
-    ap.add_argument("--allow-override", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--override-reason", default=None, help=argparse.SUPPRESS)
+    # 仅维护/汇总侧人工纠错专用开关，不在普通评委提交指引与 --help 中暴露
+    ap.add_argument("--allow-overwrite", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--overwrite-reason", default=None, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
     pack_dir = Path(args.pack_dir).resolve()
@@ -80,11 +82,12 @@ def main(argv: list[str] | None = None) -> int:
             print("查缺失败：" + str(e))
             return EXIT_ERROR
         if args.as_json:
-            print(json.dumps(report, ensure_ascii=False, indent=2))
+            print(json.dumps(report, ensure_ascii=False))
         else:
-            submitted_str = ", ".join(report["submitted_cases"]) if report["submitted_cases"] else "(无)"
-            missing_str = ", ".join(report["missing_cases"]) if report["missing_cases"] else "(无)"
-            print(f"盲评包: {report['pack_id']}  评委: {report['judge_id']}  总案例数: {report['total_cases']}")
+            submitted_str = ", ".join(report["submitted"]) if report["submitted"] else "(无)"
+            missing_str = ", ".join(report["missing"]) if report["missing"] else "(无)"
+            total = len(report["submitted"]) + len(report["missing"])
+            print(f"盲评包: {report['pack_id']}  评委: {report['judge_id']}  总案例数: {total}")
             print(f"  已提交: {submitted_str}")
             print(f"  未提交: {missing_str}")
         return EXIT_OK
@@ -120,13 +123,13 @@ def main(argv: list[str] | None = None) -> int:
         print("--note 不能为空；请写出最强反证或工程短板。")
         return EXIT_ERROR
 
-    reason_text = (args.override_reason or "").strip()
-    if args.allow_override and not reason_text:
-        print("提交失败：显式开启 --allow-override 纠错通道时必须同时填写非空 --override-reason。")
-        return EXIT_ERROR
-    if not args.allow_override and reason_text:
-        print("提交失败：传入了 --override-reason 但未显式开启 --allow-override。")
-        return EXIT_ERROR
+    reason_text = (args.overwrite_reason or "").strip()
+    if args.allow_overwrite and not reason_text:
+        print("提交失败（exit=3）：显式开启 --allow-overwrite 纠错通道时必须同时填写非空 --overwrite-reason。")
+        return EXIT_OVERWRITE_REASON
+    if not args.allow_overwrite and args.overwrite_reason is not None:
+        print("提交失败（exit=3）：传入了 --overwrite-reason 但未显式开启 --allow-overwrite。")
+        return EXIT_OVERWRITE_REASON
 
     rec = {
         "schema_version": review_log.SCHEMA_VERSION,
@@ -145,21 +148,34 @@ def main(argv: list[str] | None = None) -> int:
         saved, prior = review_log.append_review(
             args.review_log,
             rec,
-            allow_override=bool(args.allow_override),
-            override_reason=reason_text if args.allow_override else None,
+            allow_overwrite=bool(args.allow_overwrite),
+            overwrite_reason=reason_text if args.allow_overwrite else None,
             return_prior_count=True,
         )
     except review_log.DuplicateReviewError as e:
         print("重复提交已拒绝（exit=2）：" + str(e))
         return EXIT_DUPLICATE
-    except review_log.OverrideReasonRequiredError as e:
-        print("提交失败：" + str(e))
-        return EXIT_ERROR
+    except review_log.OverwriteReasonRequiredError as e:
+        print("覆写参数不合法（exit=3）：" + str(e))
+        return EXIT_OVERWRITE_REASON
     except Exception as e:
         print("提交失败：" + str(e))
         return EXIT_ERROR
 
-    if prior > 0:
+    if args.as_json:
+        out = {
+            "ok": True,
+            "review_id": saved["review_id"],
+            "pack_id": pack_id,
+            "case_id": args.case_id,
+            "judge_id": judge_id,
+            "total": saved["total"],
+        }
+        if prior > 0:
+            out["supersedes_review_id"] = saved.get("supersedes_review_id")
+            out["overwrite_reason"] = saved.get("overwrite_reason")
+        print(json.dumps(out, ensure_ascii=False))
+    elif prior > 0:
         sup_id = saved.get("supersedes_review_id", "")
         print(
             f"人工纠错提交成功（替代 review_id={sup_id}，历史记录已保留）："

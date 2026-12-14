@@ -24,5 +24,5 @@
 
 ## 3. 盲评提交防重与完整审计链设计
 - **默认一案一评防重**：按 `(pack_id, case_id, judge_id)` 唯一键在日志写入层与 CLI 入口默认拒绝重复评分（退出码 `2`），杜绝同一评委反复自评覆盖；如需平滑主观波动，引导引入异构模型家族的新评委独立评分取均值。
-- **受控显式纠错**：保留 `reviews.jsonl` 只追加不可变特性与 `finalize.py` 实时读取最新一条生效机制，将覆盖能力收紧为维护侧专用的 `--allow-override` + 非空 `--override-reason` 组合，落盘自动记录 `override_reason` 与 `supersedes_review_id` 形成可追溯纠错链，且不在普通评委指引中暴露。
+- **受控显式纠错**：保留 `reviews.jsonl` 只追加不可变特性与 `finalize.py` 实时读取最新一条生效机制，将覆盖能力收紧为维护侧专用的 `--allow-overwrite` + 非空 `--overwrite-reason` 组合（缺原因或未成对传入返回退出码 `3`），落盘自动记录 `overwrite_reason` 与 `supersedes_review_id` 形成可追溯纠错链，且不在普通评委指引中暴露。
 - **无泄密查缺补交**：提供只读 `--check-missing` 查缺接口，仅输出目标评委本人的已交/缺交案例号清单，零分数、零评语、零他评信息泄露，支持调度侧幂等恢复中断评委。

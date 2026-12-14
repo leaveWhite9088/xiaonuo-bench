@@ -126,11 +126,14 @@ def main() -> int:
     (run_dir / "protocol.json").write_text(json.dumps(protocol, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     token_tpl = {
+        "schema_version": 1,
         "input_tokens": None,
         "output_tokens": None,
         "total_tokens": None,
+        "cache_read_tokens": None,
+        "cache_write_tokens": None,
         "source": "self_report",
-        "note": "收尾前如实填写累计词元用量；若无法获取请保持 null 并注明原因",
+        "note": "请填写本轮消耗的词元统计；若宿主环境无法获取，请保留 null 并在 note 中说明原因",
     }
     (run_dir / "token_usage.json").write_text(json.dumps(token_tpl, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 

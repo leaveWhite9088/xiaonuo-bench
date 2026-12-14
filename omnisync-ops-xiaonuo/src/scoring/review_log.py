@@ -114,7 +114,7 @@ class DuplicateReviewError(ReviewLogError):
         self.existing_review_id = existing_review_id
 
 
-class OverrideReasonRequiredError(ReviewLogError):
+class OverwriteReasonRequiredError(ReviewLogError):
     pass
 
 
@@ -133,7 +133,7 @@ def validate_review(rec: dict) -> bool:
         v = rec.get(k)
         if not isinstance(v, (int, float)) or isinstance(v, bool) or not (lo <= float(v) <= hi):
             raise ReviewLogError(f"{k} 必须在 [{lo}, {hi}] 范围内")
-    for opt_key in ("override_reason", "supersedes_review_id"):
+    for opt_key in ("overwrite_reason", "override_reason", "supersedes_review_id"):
         if opt_key in rec and rec[opt_key] is not None:
             if not isinstance(rec[opt_key], str) or not rec[opt_key].strip():
                 raise ReviewLogError(f"{opt_key} 如存在必须是非空字符串")
@@ -301,9 +301,8 @@ def check_missing_cases(
     return {
         "pack_id": pack_id,
         "judge_id": jid,
-        "total_cases": len(case_ids),
-        "submitted_cases": submitted,
-        "missing_cases": missing,
+        "submitted": submitted,
+        "missing": missing,
     }
 
 
@@ -311,8 +310,8 @@ def append_review(
     log_path: str | Path | None,
     record: dict,
     *,
-    allow_override: bool = False,
-    override_reason: str | None = None,
+    allow_overwrite: bool = False,
+    overwrite_reason: str | None = None,
     return_prior_count: bool = False,
 ):
     path = Path(log_path or DEFAULT_LOG)
@@ -325,14 +324,15 @@ def append_review(
     rec["D3"] = round(float(rec["D3"]), 2)
     rec["total"] = round(rec["D1"] + rec["D2"] + rec["D3"], 2)
 
-    raw_reason = override_reason if override_reason is not None else rec.get("override_reason")
+    raw_reason = overwrite_reason if overwrite_reason is not None else rec.get("overwrite_reason")
     reason = raw_reason.strip() if isinstance(raw_reason, str) else ""
-    if allow_override and not reason:
-        raise OverrideReasonRequiredError("显式开启覆盖纠错时必须填写非空更正原因（--override-reason）。")
-    if not allow_override and reason:
-        raise ReviewLogError("填写了更正原因但未显式开启覆盖开关（--allow-override）；正常流程请勿传入更正原因。")
+    if allow_overwrite and not reason:
+        raise OverwriteReasonRequiredError("显式开启覆写纠错时必须填写非空更正原因（--overwrite-reason）。")
+    if not allow_overwrite and (overwrite_reason is not None or reason):
+        raise OverwriteReasonRequiredError("填写了更正原因但未显式开启覆写开关（--allow-overwrite）；正常流程请勿传入更正原因。")
 
     # 清理非纠错场景的审计字段，防误写空值
+    rec.pop("overwrite_reason", None)
     rec.pop("override_reason", None)
     rec.pop("supersedes_review_id", None)
     validate_review(rec)
@@ -352,7 +352,7 @@ def append_review(
             latest_list, _ = dedupe_latest(prior_matches)
             latest_prior = latest_list[0]
             prior_id = latest_prior["review_id"]
-            if not allow_override:
+            if not allow_overwrite:
                 raise DuplicateReviewError(
                     f"重复提交已拒绝：评委 {rec['judge_id']} (model={rec['judge_model']}) 与已有评委记录"
                     f" {latest_prior['judge_id']} (model={latest_prior['judge_model']}, review_id={prior_id})"
@@ -360,7 +360,7 @@ def append_review(
                     f"正常流程遵循一案一评原则，如需降低主观波动请引入其他模型家族的新评委取均值，而非同评委换名重复评分。",
                     existing_review_id=prior_id,
                 )
-            rec["override_reason"] = reason
+            rec["overwrite_reason"] = reason
             rec["supersedes_review_id"] = prior_id
             validate_review(rec)
 
