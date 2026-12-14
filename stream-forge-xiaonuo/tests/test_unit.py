@@ -3,10 +3,12 @@
 """流铸中枢（stream-forge-xiaonuo · xiaonuo-v5.0）单元测试集（tests/test_unit.py）。"""
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -19,12 +21,15 @@ sys.path.insert(0, str(ROOT / "tools"))
 from src.services.cluster import ServiceCluster, http_json  # noqa: E402
 import dataset_gen  # noqa: E402
 import eval_m1  # noqa: E402
+import finalize  # noqa: E402
 import isolation_audit  # noqa: E402
+import judge_pack  # noqa: E402
 import judge_submit  # noqa: E402
 import metrics  # noqa: E402
 import model_identity  # noqa: E402
 import objective_cache  # noqa: E402
 import review_log  # noqa: E402
+import session_capture  # noqa: E402
 
 
 class TestStreamForgeBenchmarkV5(unittest.TestCase):
@@ -180,7 +185,7 @@ class TestStreamForgeBenchmarkV5(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="sf_unit_rev_"))
         try:
             logp = tmp / "reviews.jsonl"
-            review_log.append_review(
+            first = review_log.append_review(
                 logp,
                 {
                     "judge_id": "j1",
@@ -194,7 +199,58 @@ class TestStreamForgeBenchmarkV5(unittest.TestCase):
                     "note": "ok",
                 },
             )
-            review_log.append_review(
+            # 默认禁止重复提交
+            with self.assertRaises(review_log.DuplicateReviewError):
+                review_log.append_review(
+                    logp,
+                    {
+                        "judge_id": "j1",
+                        "judge_model": "m1",
+                        "pack_id": "p1",
+                        "case_id": "case-01",
+                        "D1": 7.5,
+                        "D2": 6.5,
+                        "D3": 4.5,
+                        "evidence": "duplicate attempt",
+                        "note": "dup",
+                    },
+                )
+            # 开启 allow_overwrite 但缺原因 -> OverwriteReasonRequiredError
+            with self.assertRaises(review_log.OverwriteReasonRequiredError):
+                review_log.append_review(
+                    logp,
+                    {
+                        "judge_id": "j1",
+                        "judge_model": "m1",
+                        "pack_id": "p1",
+                        "case_id": "case-01",
+                        "D1": 7.5,
+                        "D2": 6.5,
+                        "D3": 4.5,
+                        "evidence": "missing reason",
+                        "note": "err",
+                    },
+                    allow_overwrite=True,
+                )
+            # 未开 allow_overwrite 却填原因 -> OverwriteReasonRequiredError
+            with self.assertRaises(review_log.OverwriteReasonRequiredError):
+                review_log.append_review(
+                    logp,
+                    {
+                        "judge_id": "j1",
+                        "judge_model": "m1",
+                        "pack_id": "p1",
+                        "case_id": "case-01",
+                        "D1": 7.5,
+                        "D2": 6.5,
+                        "D3": 4.5,
+                        "evidence": "stray reason",
+                        "note": "err",
+                    },
+                    overwrite_reason="stray reason",
+                )
+            # 显式 allow_overwrite + 非空 overwrite_reason -> 写入审计链
+            second = review_log.append_review(
                 logp,
                 {
                     "judge_id": "j1",
@@ -207,7 +263,11 @@ class TestStreamForgeBenchmarkV5(unittest.TestCase):
                     "evidence": "updated check",
                     "note": "better",
                 },
+                allow_overwrite=True,
+                overwrite_reason="maintainer audited correction",
             )
+            self.assertEqual(second["supersedes_review_id"], first["review_id"])
+            self.assertEqual(second["overwrite_reason"], "maintainer audited correction")
             rows = review_log.read_reviews(logp)
             used, dups = review_log.dedupe_latest(rows)
             self.assertEqual(dups, 1)
@@ -508,7 +568,84 @@ class TestStreamForgeBenchmarkV5(unittest.TestCase):
             self.assertEqual(st_human_other["submitted"], [])
             self.assertEqual(st_human_other["missing"], ["case-01", "case-02"])
 
-            # 7) 显式 --update 换名重评 -> 写入 supersedes_review_id，汇总去重合并为同一评委且取最新分
+            # 6.5) CLI --check-missing --json 无泄密紧凑 JSON 输出校验
+            buf_json = io.StringIO()
+            with contextlib.redirect_stdout(buf_json):
+                rc_cm = judge_submit.main([
+                    "--pack-dir", str(pack_dir),
+                    "--judge-id", "gemini4-argon-20261129",
+                    "--check-missing",
+                    "--json",
+                    "--review-log", str(logp),
+                ])
+            self.assertEqual(rc_cm, judge_submit.EXIT_OK)
+            parsed_cm = json.loads(buf_json.getvalue().strip())
+            self.assertEqual(parsed_cm, {
+                "pack_id": "pack-demo",
+                "judge_id": "gemini4-argon-20261129",
+                "submitted": ["case-01"],
+                "missing": ["case-02"],
+            })
+
+            # 7) 彻底封堵旧 --update 与 --reject-duplicate 参数（argparse 必须拒绝）
+            for legacy_flag in ("--update", "--reject-duplicate"):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as cm_exit:
+                        judge_submit.main([
+                            "--pack-dir", str(pack_dir),
+                            "--case-id", "case-01",
+                            "--judge-id", "reviewer-slot-99",
+                            "--judge-model", "geminiargon4",
+                            "--D1", "7.8", "--D2", "6.8", "--D3", "4.8",
+                            "--evidence", "Legacy flag must be rejected.",
+                            "--note", "Should fail.",
+                            legacy_flag,
+                            "--review-log", str(logp),
+                        ])
+                self.assertNotEqual(cm_exit.exception.code, 0)
+
+            # 7.1) 覆盖缺原因 / 原因空白 / 未开 --allow-overwrite 填原因 -> 均严格返回退出码 3
+            rc_no_reason = judge_submit.main([
+                "--pack-dir", str(pack_dir),
+                "--case-id", "case-01",
+                "--judge-id", "reviewer-slot-99",
+                "--judge-model", "geminiargon4",
+                "--D1", "7.8", "--D2", "6.8", "--D3", "4.8",
+                "--evidence", "Overwrite without reason must exit 3.",
+                "--note", "Missing reason.",
+                "--allow-overwrite",
+                "--review-log", str(logp),
+            ])
+            self.assertEqual(rc_no_reason, judge_submit.EXIT_OVERWRITE_REASON_REQUIRED)
+
+            rc_blank_reason = judge_submit.main([
+                "--pack-dir", str(pack_dir),
+                "--case-id", "case-01",
+                "--judge-id", "reviewer-slot-99",
+                "--judge-model", "geminiargon4",
+                "--D1", "7.8", "--D2", "6.8", "--D3", "4.8",
+                "--evidence", "Overwrite with whitespace reason must exit 3.",
+                "--note", "Blank reason.",
+                "--allow-overwrite",
+                "--overwrite-reason", "   ",
+                "--review-log", str(logp),
+            ])
+            self.assertEqual(rc_blank_reason, judge_submit.EXIT_OVERWRITE_REASON_REQUIRED)
+
+            rc_stray_reason = judge_submit.main([
+                "--pack-dir", str(pack_dir),
+                "--case-id", "case-01",
+                "--judge-id", "reviewer-slot-99",
+                "--judge-model", "geminiargon4",
+                "--D1", "7.8", "--D2", "6.8", "--D3", "4.8",
+                "--evidence", "Reason without allow-overwrite must exit 3.",
+                "--note", "Stray reason.",
+                "--overwrite-reason", "unpaired reason",
+                "--review-log", str(logp),
+            ])
+            self.assertEqual(rc_stray_reason, judge_submit.EXIT_OVERWRITE_REASON_REQUIRED)
+
+            # 7.2) 维护侧显式 --allow-overwrite + 非空 --overwrite-reason -> 写入完整审计链
             rc_upd = judge_submit.main([
                 "--pack-dir", str(pack_dir),
                 "--case-id", "case-01",
@@ -517,7 +654,8 @@ class TestStreamForgeBenchmarkV5(unittest.TestCase):
                 "--D1", "7.8", "--D2", "6.8", "--D3", "4.8",
                 "--evidence", "Updated C1-C5 verification after audit.",
                 "--note", "Revised upward.",
-                "--update",
+                "--allow-overwrite",
+                "--overwrite-reason", "maintainer audit correction #42",
                 "--review-log", str(logp),
             ])
             self.assertEqual(rc_upd, judge_submit.EXIT_OK)
@@ -525,6 +663,7 @@ class TestStreamForgeBenchmarkV5(unittest.TestCase):
             rows = review_log.read_reviews(logp)
             self.assertEqual(len(rows), 5)  # argon(2) + carbon(1) + alice(1) + bob(1)
             self.assertTrue(rows[-1].get("supersedes_review_id"))
+            self.assertEqual(rows[-1].get("overwrite_reason"), "maintainer audit correction #42")
             used, dups = review_log.dedupe_latest(rows)
             self.assertEqual(dups, 1)
             self.assertEqual(len(used), 4)  # argon 合并为 1 条最新 + carbon + alice + bob
@@ -544,6 +683,379 @@ class TestStreamForgeBenchmarkV5(unittest.TestCase):
             agg = review_log.aggregate_reviews(c_used, mode="mean")
             self.assertEqual(agg[0]["judge_count"], 2)
             self.assertAlmostEqual(agg[0]["D1"], 6.5)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def _prepare_stage2_run(self, runs_dir: Path, run_name: str) -> Path:
+        r1 = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "start_run.py"), "--model", run_name, "--runs-dir", str(runs_dir)],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        self.assertEqual(r1.returncode, 0)
+        r2 = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "next_stage.py"), "--model", run_name, "--runs-dir", str(runs_dir), "--force-advance"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        self.assertEqual(r2.returncode, 0)
+        return runs_dir / run_name
+
+    def test_start_run_token_usage_schema(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="sf_unit_tok_"))
+        try:
+            runs_dir = tmp / "runs"
+            subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "start_run.py"), "--model", "tok-schema-demo", "--runs-dir", str(runs_dir)],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            tu_path = runs_dir / "tok-schema-demo" / "token_usage.json"
+            self.assertTrue(tu_path.is_file())
+            tu = json.loads(tu_path.read_text(encoding="utf-8"))
+            self.assertEqual(tu["schema_version"], 1)
+            for k in ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens", "cache_write_tokens"):
+                self.assertIn(k, tu)
+                self.assertIsNone(tu[k])
+            self.assertEqual(tu["source"], "self_report")
+            self.assertTrue(isinstance(tu["note"], str) and len(tu["note"]) > 5)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_dual_zone_pack_session_redaction_and_isolation_audit(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="sf_unit_packv2_"))
+        try:
+            runs_dir = tmp / "runs"
+            blind_dir = tmp / "blind"
+            maps_dir = tmp / "blind-maps"
+            cache_dir = tmp / "objective-cache"
+            draft_dir = tmp / "draft"
+            draft_dir.mkdir(parents=True)
+
+            model_name = "secret-zeta-9000"
+            rdir = self._prepare_stage2_run(runs_dir, model_name)
+
+            # 1) draft/ 非空必须拦截打包
+            (draft_dir / "scratch.py").write_text("print(1)\n", encoding="utf-8")
+            rc_draft = judge_pack.main([
+                "--model", model_name,
+                "--runs-dir", str(runs_dir),
+                "--blind-dir", str(blind_dir),
+                "--blind-maps-dir", str(maps_dir),
+                "--draft-dir", str(draft_dir),
+                "--no-auto-session",
+            ])
+            self.assertEqual(rc_draft, 1)
+            (draft_dir / "scratch.py").unlink()
+
+            # 2) token_usage.json 缺失或损坏必须拦截打包
+            tu_path = rdir / "token_usage.json"
+            tu_backup = tu_path.read_text(encoding="utf-8")
+            tu_path.unlink()
+            rc_no_tu = judge_pack.main([
+                "--model", model_name,
+                "--runs-dir", str(runs_dir),
+                "--blind-dir", str(blind_dir),
+                "--blind-maps-dir", str(maps_dir),
+                "--draft-dir", str(draft_dir),
+                "--no-auto-session",
+            ])
+            self.assertEqual(rc_no_tu, 1)
+            tu_path.write_text("{broken json", encoding="utf-8")
+            rc_bad_tu = judge_pack.main([
+                "--model", model_name,
+                "--runs-dir", str(runs_dir),
+                "--blind-dir", str(blind_dir),
+                "--blind-maps-dir", str(maps_dir),
+                "--draft-dir", str(draft_dir),
+                "--no-auto-session",
+            ])
+            self.assertEqual(rc_bad_tu, 1)
+            tu_path.write_text(tu_backup, encoding="utf-8")
+
+            # 3) 预生成 评分.json 必须拦截打包
+            (rdir / "评分.json").write_text("{}", encoding="utf-8")
+            rc_pre = judge_pack.main([
+                "--model", model_name,
+                "--runs-dir", str(runs_dir),
+                "--blind-dir", str(blind_dir),
+                "--blind-maps-dir", str(maps_dir),
+                "--draft-dir", str(draft_dir),
+                "--no-auto-session",
+            ])
+            self.assertEqual(rc_pre, 1)
+            (rdir / "评分.json").unlink()
+
+            # 4) 显式 --session-log 采集 + 脱敏生成双区匿名包
+            fake_sess = tmp / "host_session.jsonl"
+            fake_sess.write_text(
+                json.dumps({
+                    "role": "assistant",
+                    "model": model_name,
+                    "repo": str(ROOT),
+                    "home": str(Path.home()),
+                    "token": "sk-testsecretkey1234567890abcdef",
+                    "msg": f"working on stream-forge-xiaonuo run {model_name}",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            rc_ok = judge_pack.main([
+                "--model", model_name,
+                "--runs-dir", str(runs_dir),
+                "--blind-dir", str(blind_dir),
+                "--blind-maps-dir", str(maps_dir),
+                "--draft-dir", str(draft_dir),
+                "--session-log", str(fake_sess),
+            ])
+            self.assertEqual(rc_ok, 0)
+
+            packs = [p for p in blind_dir.iterdir() if p.is_dir()]
+            self.assertEqual(len(packs), 1)
+            pdir = packs[0]
+            pack_meta = json.loads((pdir / "pack.json").read_text(encoding="utf-8"))
+            self.assertEqual(pack_meta["format_version"], "xiaonuo-pack-v2")
+            self.assertEqual(pack_meta["sealed_dir"], "sealed")
+            self.assertIn("sealed", (pdir / "README.md").read_text(encoding="utf-8").lower())
+            submit_txt = (pdir / "SUBMIT.md").read_text(encoding="utf-8")
+            self.assertIn("--check-missing", submit_txt)
+            self.assertNotIn("--update", submit_txt)
+
+            # 校验封存区完整性与脱敏
+            sealed_dir = pdir / "sealed"
+            self.assertTrue((sealed_dir / "DO_NOT_READ_DURING_BLIND_REVIEW.txt").is_file())
+            smanifest = json.loads((sealed_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(smanifest["schema_version"], 2)
+            self.assertTrue(smanifest["blind_judge_forbidden"])
+            self.assertEqual(smanifest["cases"][0]["session_status"], "captured")
+
+            scase = sealed_dir / "cases" / "case-01"
+            sproto_txt = (scase / "protocol.json").read_text(encoding="utf-8")
+            self.assertNotIn(model_name, sproto_txt)
+            sproto = json.loads(sproto_txt)
+            self.assertEqual(sproto["run_name"], "case-01")
+            self.assertEqual(sproto["model_id"], "<MODEL_REDACTED>")
+            self.assertTrue((scase / "token_usage.json").is_file())
+            self.assertTrue((scase / "deliverables" / "workspace" / "cli" / "sfctl.ts").is_file())
+            self.assertTrue((scase / "deliverables" / "snapshots" / "stage1" / "streamforge" / "parser.py").is_file())
+
+            smeta = json.loads((scase / "session" / "session_meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(smeta["status"], "captured")
+            redacted_txt = (scase / "session" / smeta["transcript_file"]).read_text(encoding="utf-8")
+            self.assertNotIn(model_name, redacted_txt)
+            self.assertNotIn("sk-testsecretkey1234567890abcdef", redacted_txt)
+            self.assertIn("<MODEL_REDACTED>", redacted_txt)
+            self.assertIn("<SECRET_REDACTED>", redacted_txt)
+
+            rep_clean = isolation_audit.audit_isolation(
+                runs_dir=runs_dir,
+                blind_dir=blind_dir,
+                blind_maps_dir=maps_dir,
+                cache_dir=cache_dir,
+                draft_dir=draft_dir,
+            )
+            self.assertTrue(rep_clean["ok"], rep_clean["issues"])
+            self.assertEqual(rep_clean["v2_packs"], 1)
+
+            # 5) --no-auto-session --repack + --runs 缺会话不中断并给出 missing 告警
+            buf_missing = io.StringIO()
+            with contextlib.redirect_stdout(buf_missing):
+                rc_repack = judge_pack.main([
+                    "--runs", str(rdir),
+                    "--runs-dir", str(runs_dir),
+                    "--blind-dir", str(blind_dir),
+                    "--blind-maps-dir", str(maps_dir),
+                    "--draft-dir", str(draft_dir),
+                    "--no-auto-session",
+                    "--repack",
+                ])
+            self.assertEqual(rc_repack, 0)
+            self.assertIn("status=missing", buf_missing.getvalue())
+            new_packs = sorted(p for p in blind_dir.iterdir() if p.is_dir() and p != pdir)
+            self.assertEqual(len(new_packs), 1)
+            smeta_m = json.loads((new_packs[0] / "sealed" / "cases" / "case-01" / "session" / "session_meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(smeta_m["status"], "missing")
+            self.assertTrue(smeta_m.get("warning"))
+
+            # 5.5) 向后兼容无 sealed/ 的老 v1 盲评包
+            legacy_v1 = blind_dir / "pack-legacy-v1-demo"
+            (legacy_v1 / "case-01").mkdir(parents=True, exist_ok=True)
+            (legacy_v1 / "OFFICIAL_LEVEL5_BASELINE.md").write_text("# L5\n", encoding="utf-8")
+            (legacy_v1 / "RUBRIC.md").write_text("# Rubric\n", encoding="utf-8")
+            (legacy_v1 / "pack.json").write_text(
+                json.dumps({"pack_id": "pack-legacy-v1-demo", "version": "xiaonuo-v5.0", "cases": [{"case_id": "case-01"}]}),
+                encoding="utf-8",
+            )
+            rep_mixed = isolation_audit.audit_isolation(
+                runs_dir=runs_dir,
+                blind_dir=blind_dir,
+                blind_maps_dir=maps_dir,
+                cache_dir=cache_dir,
+                draft_dir=draft_dir,
+            )
+            self.assertTrue(rep_mixed["ok"], rep_mixed["issues"])
+            self.assertEqual(rep_mixed["v1_packs"], 1)
+            self.assertEqual(rep_mixed["v2_packs"], 2)
+
+            # 6) 审计必须拦截封存区泄密、交付物篡改与客观缓存篡改
+            (scase / "session" / smeta["transcript_file"]).write_text(f"leaked {model_name}\n", encoding="utf-8")
+            (scase / "deliverables" / "workspace" / "EXPLANATION.md").write_text("tampered\n", encoding="utf-8")
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            (cache_dir / "fake-cache.json").write_text(
+                json.dumps({"finalized": True, "scoring_hash": "a", "deliverables_hash": "b", "attestation": "bad"}),
+                encoding="utf-8",
+            )
+            rep_bad = isolation_audit.audit_isolation(
+                runs_dir=runs_dir,
+                blind_dir=blind_dir,
+                blind_maps_dir=maps_dir,
+                cache_dir=cache_dir,
+                draft_dir=draft_dir,
+            )
+            self.assertFalse(rep_bad["ok"])
+            self.assertTrue(any("会话目录泄露" in i or "哈希校验失败" in i for i in rep_bad["issues"]))
+            self.assertTrue(any("交付物" in i or "终局工作区哈希" in i for i in rep_bad["issues"]))
+            self.assertTrue(any("fake-cache.json" in i for i in rep_bad["issues"]))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_finalize_restore_sealed_and_allow_partial(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="sf_unit_fin_"))
+        try:
+            runs_dir = tmp / "runs"
+            blind_dir = tmp / "blind"
+            maps_dir = tmp / "blind-maps"
+            cache_dir = tmp / "objective-cache"
+            verdicts_dir = tmp / "verdicts"
+            draft_dir = tmp / "draft"
+            draft_dir.mkdir(parents=True)
+            logp = tmp / "reviews.jsonl"
+            scores_md = tmp / "scores.md"
+
+            r1 = self._prepare_stage2_run(runs_dir, "model-alpha")
+            r2 = self._prepare_stage2_run(runs_dir, "model-beta")
+            for m in ("model-alpha", "model-beta"):
+                rc = judge_pack.main([
+                    "--model", m,
+                    "--runs-dir", str(runs_dir),
+                    "--blind-dir", str(blind_dir),
+                    "--blind-maps-dir", str(maps_dir),
+                    "--draft-dir", str(draft_dir),
+                    "--no-auto-session",
+                ])
+                self.assertEqual(rc, 0)
+
+            # 查找两个包 ID 并验证从 sealed 还原的 deliverables_hash 与原 runs 完全一致
+            pack_by_model: dict[str, Path] = {}
+            for mf in maps_dir.glob("*.blind-map.json"):
+                bm = json.loads(mf.read_text(encoding="utf-8"))
+                pack_by_model[bm["model_id"]] = blind_dir / bm["pack_id"]
+
+            orig_dh, orig_s1, orig_ws = objective_cache.compute_deliverables_hash(r1)
+            restore_tmp = tmp / "restore_check"
+            restored = finalize.restore_run_dir_from_sealed(
+                pack_by_model["model-alpha"] / "sealed" / "cases" / "case-01",
+                restore_tmp,
+                run_name="model-alpha",
+                model_id="model-alpha",
+            )
+            res_dh, res_s1, res_ws = objective_cache.compute_deliverables_hash(restored)
+            self.assertEqual((res_dh, res_s1, res_ws), (orig_dh, orig_s1, orig_ws))
+
+            # 为 model-alpha 写入合法签名的客观分缓存，并仅提交 model-alpha 的盲评
+            sh = objective_cache.compute_scoring_hash(ROOT)
+            svc = objective_cache.compute_services_sha256(ROOT)
+            raw_obj = {
+                "core_55_raw": 48.0,
+                "core_55": 48.0,
+                "barrel_cap": "none",
+                "min_module_ratio": 0.85,
+                "modules": {"M1": 12.0, "M2": 14.0, "M3": 12.0, "M4": 10.0},
+                "E_efficiency_pace": 18.0,
+                "E_detail": {"E1": 14.0, "E2": 4.0, "endToEndMin": 10.0},
+                "total_objective_80": 66.0,
+            }
+            cache_rec = objective_cache.build_objective_record(
+                raw_obj,
+                run_summary={"run_name": "model-alpha", "model_id": "model-alpha"},
+                stage1_sha256=orig_s1,
+                code_sha256=orig_ws,
+                services_sha256=svc,
+                t0_source="process",
+                c2_reliable=True,
+                scoring_hash=sh,
+                deliverables_hash=orig_dh,
+            )
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            (cache_dir / "model-alpha.json").write_text(json.dumps(cache_rec, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            rc_sub = judge_submit.main([
+                "--pack-dir", str(pack_by_model["model-alpha"]),
+                "--case-id", "case-01",
+                "--judge-id", "gemini-4-argon",
+                "--judge-model", "gemini-4-argon",
+                "--D1", "6.0", "--D2", "5.0", "--D3", "4.0",
+                "--evidence", "Verified C1-C5 and evolution diff for alpha.",
+                "--note", "Good baseline.",
+                "--review-log", str(logp),
+            ])
+            self.assertEqual(rc_sub, 0)
+
+            # 删除 runs/ 目录，测试脱离 runs/ 凭 sealed/ + objective-cache 统分与 --allow-partial
+            shutil.rmtree(runs_dir)
+            runs_dir.mkdir()
+
+            with self.assertRaises(RuntimeError):
+                finalize.main([
+                    "--runs-dir", str(runs_dir),
+                    "--blind-dir", str(blind_dir),
+                    "--blind-maps-dir", str(maps_dir),
+                    "--review-log", str(logp),
+                    "--verdicts-dir", str(verdicts_dir),
+                    "--leaderboard", str(scores_md),
+                    "--objective-cache-dir", str(cache_dir),
+                    "--dry-run",
+                ])
+
+            rc_partial = finalize.main([
+                "--runs-dir", str(runs_dir),
+                "--blind-dir", str(blind_dir),
+                "--blind-maps-dir", str(maps_dir),
+                "--review-log", str(logp),
+                "--verdicts-dir", str(verdicts_dir),
+                "--leaderboard", str(scores_md),
+                "--objective-cache-dir", str(cache_dir),
+                "--allow-partial",
+                "--dry-run",
+            ])
+            self.assertEqual(rc_partial, 0)
+            self.assertFalse(scores_md.exists())
+
+            # 显式 --pack-dir 单包离线出榜
+            rc_pack = finalize.main([
+                "--runs-dir", str(runs_dir),
+                "--blind-dir", str(blind_dir),
+                "--blind-maps-dir", str(maps_dir),
+                "--pack-dir", str(pack_by_model["model-alpha"]),
+                "--review-log", str(logp),
+                "--verdicts-dir", str(verdicts_dir),
+                "--leaderboard", str(scores_md),
+                "--objective-cache-dir", str(cache_dir),
+            ])
+            self.assertEqual(rc_pack, 0)
+            self.assertTrue(scores_md.is_file())
+            v_alpha = json.loads((verdicts_dir / "model-alpha.json").read_text(encoding="utf-8"))
+            self.assertAlmostEqual(v_alpha["mean"]["total"], 81.0)
+            self.assertTrue(v_alpha["runs"][0]["from_cache"])
+            self.assertEqual(v_alpha["runs"][0]["source_kind"], "sealed")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

@@ -15,8 +15,11 @@
    - **M2**：升级为 **连环二次 `SIGKILL` 混沌风暴**（`shard_00` 物理删除 + 二次强杀叠加 `504_after_write` + 4 路并发无 `job_id` 同幂等键重发）、**12 路并发死信重放与零等待即时 `/summary` 一致性校验**、**20 万高基数全链路有界内存红线**；
    - **M3**：新增 **20 路恶意租户对抗洪泛下正常 VIP 租户 P95≤32ms / P99≤50ms 尾延迟护盾**（深嵌套 JSON + 超长字段 + 毒丸风暴 + 随机 ID 缓存穿透 + 跨租户探测）、**`summary.json` 覆盖写 `504_after_write` 内容校验自愈**、**高频状态翻转期版本化缓存防倒退**；
    - **M4**：扩大 CLI 核验与诊断规模至 **50,000 条**、收紧 `--sample 200` 断流字节占比红线至 **`≤15%`**、强化 Stage 1→Stage 2 同目录老库在线无损升级（升级后立即验证跨租户越权拒绝与 6 路并发老死信重放一致性）。
-3. **两阶段双快照防篡改与宽容评委身份归一化**：
-   - `snapshots/stage1/` + 终局沙盒双快照固化与 v5 防篡改客观分缓存（`CACHE_SCHEMA_VERSION = 5`），完整保留评委宽容身份归一化、防换名重评与 `--check-missing` 无泄密查缺机制。
+3. **单包双区匿名包（`xiaonuo-pack-v2`）、统一防重盲评与离线凭包统分**：
+   - `snapshots/stage1/` + 终局沙盒双快照固化与 v5 防篡改客观分缓存（`leaderboard/objective-cache/`，`CACHE_SCHEMA_VERSION = 5`）；
+   - `judge_pack.py` 生成标准 `xiaonuo-pack-v2` 单包双区匿名包：盲评可读区零身份/零客观分泄密，`sealed/` 封存区完整归档脱敏 `protocol.json`、标准 `token_usage.json`、双快照与终局完整交付物以及自动采集脱敏的宿主底层会话日志（`src/scoring/session_capture.py`）；
+   - `judge_submit.py` 默认开启宽容评委身份归一化与防重拦截（退出码 `2`），彻底移除免理由覆盖后门，支持只读无泄密查缺（`--check-missing --json`）与维护侧显式带原因审计纠错（`--allow-overwrite --overwrite-reason`，缺原因或参数错配退出码 `3`）；
+   - `leaderboard/finalize.py` 支持 `--pack-dir` / `--allow-partial` / `--recompute`，在 `runs/` 缺失时可直接从 `sealed/` 封存区还原临时目录执行独立压测并写入 `leaderboard/objective-cache/`。
 
 ## 快速指引
 

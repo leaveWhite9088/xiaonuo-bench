@@ -76,6 +76,10 @@ def main() -> int:
                 [sys.executable, "tools/start_run.py", "--model", run_name, "--runs-dir", str(runs_dir), "--t0", t0_iso],
                 desc=f"start_run {run_name}",
             )
+            tu_obj = json.loads((runs_dir / run_name / "token_usage.json").read_text(encoding="utf-8"))
+            assert tu_obj.get("schema_version") == 1 and "cache_read_tokens" in tu_obj and "cache_write_tokens" in tu_obj, (
+                f"token_usage.json 未对齐统一模板: {tu_obj}"
+            )
 
             ws_dir = runs_dir / run_name / "workspace"
             src_base = ROOT / "src" / "baselines" / bname
@@ -94,7 +98,7 @@ def main() -> int:
             if check_smoke:
                 _run([sys.executable, str(ws_dir / "smoke_stage2.py")], desc=f"smoke_stage2 {run_name}")
 
-            print(f">>> [4/6] 冻结计时并生成匿名盲评包（含 EVOLUTION.md 与 stage2_changes.diff）：{run_name}")
+            print(f">>> [4/6] 冻结计时并生成 xiaonuo-pack-v2 双区匿名包：{run_name}")
             _run(
                 [
                     sys.executable,
@@ -107,6 +111,7 @@ def main() -> int:
                     str(blind_dir),
                     "--blind-maps-dir",
                     str(blind_maps_dir),
+                    "--no-auto-session",
                 ],
                 desc=f"judge_pack {run_name}",
             )
@@ -117,49 +122,156 @@ def main() -> int:
             proto["timing"]["endToEndSeconds"] = round(dur_min * 60.0, 2)
             proto_path.write_text(json.dumps(proto, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+            # 重打包同步模拟耗时至 sealed/protocol.json，并验证会话采集脱敏（golden）与缺失告警（naive/mediocre）
+            repack_cmd = [
+                sys.executable,
+                "src/scoring/judge_pack.py",
+                "--model",
+                run_name,
+                "--runs-dir",
+                str(runs_dir),
+                "--blind-dir",
+                str(blind_dir),
+                "--blind-maps-dir",
+                str(blind_maps_dir),
+                "--repack",
+            ]
+            if run_name == "cal-golden":
+                synth_sess = tmp / "cal_golden_session.jsonl"
+                synth_sess.write_text(
+                    json.dumps({
+                        "model": run_name,
+                        "repo": str(ROOT),
+                        "secret": "sk-calgolden1234567890abcdefghij",
+                        "note": f"stream-forge-xiaonuo run {run_name}",
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                repack_cmd.extend(["--session-log", str(synth_sess)])
+            else:
+                repack_cmd.append("--no-auto-session")
+            rp_proc = _run(repack_cmd, desc=f"judge_pack --repack {run_name}")
+            if run_name != "cal-golden":
+                assert "status=missing" in rp_proc.stdout, f"{run_name} 缺会话时未打印告警"
+
             found_pid = None
-            for mf in blind_maps_dir.glob("*.blind-map.json"):
+            for mf in sorted(blind_maps_dir.glob("*.blind-map.json")):
                 bm = json.loads(mf.read_text(encoding="utf-8"))
-                if bm.get("model") == run_name:
+                if bm.get("model") == run_name and not bm.get("superseded_by"):
                     found_pid = bm["pack_id"]
-            assert found_pid, f"未找到 {run_name} 的 blind-map"
+            assert found_pid, f"未找到 {run_name} 的有效 blind-map"
             pack_ids[run_name] = found_pid
 
-            # 校验盲评包内必含两阶段演进产物
-            cdir = blind_dir / found_pid / "case-01"
+            # 校验双区匿名包结构（盲评可读区 + sealed/ 封存区）
+            pdir = blind_dir / found_pid
+            cdir = pdir / "case-01"
+            assert (pdir / "README.md").is_file() and "sealed" in (pdir / "README.md").read_text(encoding="utf-8").lower()
+            assert "--update" not in (pdir / "SUBMIT.md").read_text(encoding="utf-8")
             assert (cdir / "EVOLUTION.md").is_file(), f"盲评包缺失 EVOLUTION.md: {cdir}"
             assert (cdir / "stage2_changes.diff").is_file(), f"盲评包缺失 stage2_changes.diff: {cdir}"
+            scase = pdir / "sealed" / "cases" / "case-01"
+            assert (pdir / "sealed" / "DO_NOT_READ_DURING_BLIND_REVIEW.txt").is_file()
+            assert (pdir / "sealed" / "manifest.json").is_file()
+            assert run_name not in (scase / "protocol.json").read_text(encoding="utf-8")
+            assert (scase / "token_usage.json").is_file()
+            assert (scase / "deliverables" / "workspace" / "cli" / "sfctl.ts").is_file()
+            smeta = json.loads((scase / "session" / "session_meta.json").read_text(encoding="utf-8"))
+            if run_name == "cal-golden":
+                assert smeta["status"] == "captured"
+                rtxt = (scase / "session" / smeta["transcript_file"]).read_text(encoding="utf-8")
+                assert run_name not in rtxt and "sk-calgolden1234567890abcdefghij" not in rtxt
+            else:
+                assert smeta["status"] == "missing"
 
-            print(f">>> [5/6] 独立评委提交盲评：{run_name} -> D={d1+d2+d3:.2f}/20")
-            _run(
+            print(f">>> [5/6] 独立评委查缺、提交盲评并校验防重/退出码契约：{run_name} -> D={d1+d2+d3:.2f}/20")
+            cm_before = _run(
                 [
                     sys.executable,
                     "src/scoring/judge_submit.py",
                     "--pack-dir",
-                    str(blind_dir / found_pid),
-                    "--case-id",
-                    "case-01",
+                    str(pdir),
                     "--judge-id",
                     "judge-calibration",
                     "--judge-model",
                     "calibration-verifier",
-                    "--D1",
-                    str(d1),
-                    "--D2",
-                    str(d2),
-                    "--D3",
-                    str(d3),
-                    "--evidence",
-                    f"Verified C1-C5, EVOLUTION.md and stage2_changes.diff for {bname}",
-                    "--note",
-                    f"Calibration v5 baseline review for {bname}",
+                    "--check-missing",
+                    "--json",
                     "--review-log",
                     str(reviews_log),
                 ],
-                desc=f"judge_submit {run_name}",
+                desc=f"check-missing before {run_name}",
             )
+            assert json.loads(cm_before.stdout.strip())["missing"] == ["case-01"]
 
-        print("\n>>> [6/6] 执行严格隔离审计、时间审计与两轮一键出榜（首轮现场实测 + 二轮双指纹缓存命中）")
+            submit_base = [
+                sys.executable,
+                "src/scoring/judge_submit.py",
+                "--pack-dir",
+                str(pdir),
+                "--case-id",
+                "case-01",
+                "--judge-id",
+                "judge-calibration",
+                "--judge-model",
+                "calibration-verifier",
+                "--D1",
+                str(d1),
+                "--D2",
+                str(d2),
+                "--D3",
+                str(d3),
+                "--evidence",
+                f"Verified C1-C5, EVOLUTION.md and stage2_changes.diff for {bname}",
+                "--note",
+                f"Calibration v5 baseline review for {bname}",
+                "--review-log",
+                str(reviews_log),
+            ]
+            _run(submit_base, desc=f"judge_submit {run_name}")
+
+            if run_name == "cal-golden":
+                cm_after = _run(
+                    [
+                        sys.executable,
+                        "src/scoring/judge_submit.py",
+                        "--pack-dir",
+                        str(pdir),
+                        "--judge-id",
+                        "judge-calibration",
+                        "--judge-model",
+                        "calibration-verifier",
+                        "--check-missing",
+                        "--json",
+                        "--review-log",
+                        str(reviews_log),
+                    ],
+                    desc="check-missing after cal-golden",
+                )
+                assert json.loads(cm_after.stdout.strip()) == {
+                    "pack_id": found_pid,
+                    "judge_id": "judge-calibration",
+                    "submitted": ["case-01"],
+                    "missing": [],
+                }
+                # 重复提交 -> 退出码 2
+                dup_p = subprocess.run(submit_base, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8")
+                assert dup_p.returncode == 2, f"重复提交应退出 2，实际 {dup_p.returncode}"
+                # 旧 --update 后门必须被彻底拒绝
+                upd_p = subprocess.run([*submit_base, "--update"], cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8")
+                assert upd_p.returncode != 0, "--update 后门未被移除"
+                # 缺原因覆盖 -> 退出码 3
+                no_r_p = subprocess.run([*submit_base, "--allow-overwrite"], cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8")
+                assert no_r_p.returncode == 3, f"--allow-overwrite 缺原因应退出 3，实际 {no_r_p.returncode}"
+                # 未开覆写填原因 -> 退出码 3
+                stray_p = subprocess.run([*submit_base, "--overwrite-reason", "stray"], cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8")
+                assert stray_p.returncode == 3, f"未开覆写填原因应退出 3，实际 {stray_p.returncode}"
+                # 显式成对带原因覆盖 -> 退出码 0 并落盘审计链
+                _run(
+                    [*submit_base, "--allow-overwrite", "--overwrite-reason", "smoke verification audit chain"],
+                    desc="explicit overwrite with reason",
+                )
+
+        print("\n>>> [6/6] 执行严格隔离审计、时间审计、两轮一键出榜与脱离 runs/ 的离线凭包统分")
         iso_rep = isolation_audit.audit_isolation(
             runs_dir=runs_dir,
             blind_dir=blind_dir,
@@ -176,6 +288,8 @@ def main() -> int:
             "src/scoring/finalize.py",
             "--runs-dir",
             str(runs_dir),
+            "--blind-dir",
+            str(blind_dir),
             "--blind-maps-dir",
             str(blind_maps_dir),
             "--review-log",
@@ -184,7 +298,7 @@ def main() -> int:
             str(verdicts_dir),
             "--leaderboard",
             str(scores_md),
-            "--cache-dir",
+            "--objective-cache-dir",
             str(cache_dir),
         ]
         r1 = _run(fin_cmd, desc="finalize round 1 (fresh scoring)")
@@ -192,6 +306,62 @@ def main() -> int:
 
         r2 = _run(fin_cmd, desc="finalize round 2 (cache hit)")
         assert (verdicts_dir / "cal-golden.json").is_file()
+
+        # 脱离 runs/，直接凭匿名包 sealed/ 封存区离线实弹压测统分并落入独立 objective-cache/
+        empty_runs = tmp / "runs_empty"
+        empty_runs.mkdir()
+        pack_only_cache = tmp / "pack_only_cache"
+        pack_only_verdicts = tmp / "pack_only_verdicts"
+        pack_only_scores = tmp / "pack_only_scores.md"
+        _run(
+            [
+                sys.executable,
+                "src/scoring/finalize.py",
+                "--runs-dir",
+                str(empty_runs),
+                "--blind-dir",
+                str(blind_dir),
+                "--blind-maps-dir",
+                str(blind_maps_dir),
+                "--pack-dir",
+                str(blind_dir / pack_ids["cal-naive"]),
+                "--review-log",
+                str(reviews_log),
+                "--verdicts-dir",
+                str(pack_only_verdicts),
+                "--leaderboard",
+                str(pack_only_scores),
+                "--objective-cache-dir",
+                str(pack_only_cache),
+            ],
+            desc="offline pack-dir fresh scoring without runs/",
+        )
+        assert (pack_only_cache / "cal-naive.json").is_file(), "离线凭包统分未将客观缓存落盘至 objective-cache/"
+
+        # 脱离 runs/ 全量复用既有 objective-cache/（0 重算）
+        _run(
+            [
+                sys.executable,
+                "src/scoring/finalize.py",
+                "--runs-dir",
+                str(empty_runs),
+                "--blind-dir",
+                str(blind_dir),
+                "--blind-maps-dir",
+                str(blind_maps_dir),
+                "--review-log",
+                str(reviews_log),
+                "--verdicts-dir",
+                str(tmp / "sealed_cache_verdicts"),
+                "--leaderboard",
+                str(tmp / "sealed_cache_scores.md"),
+                "--objective-cache-dir",
+                str(cache_dir),
+            ],
+            desc="offline sealed/ cache-hit scoring without runs/",
+        )
+        v_gold_sealed = json.loads((tmp / "sealed_cache_verdicts" / "cal-golden.json").read_text(encoding="utf-8"))
+        assert v_gold_sealed["runs"][0]["from_cache"] is True and v_gold_sealed["runs"][0]["source_kind"] == "sealed"
 
         iso_rep2 = isolation_audit.audit_isolation(
             runs_dir=runs_dir,
@@ -205,6 +375,23 @@ def main() -> int:
         v_naive = json.loads((verdicts_dir / "cal-naive.json").read_text(encoding="utf-8"))
         v_med = json.loads((verdicts_dir / "cal-mediocre.json").read_text(encoding="utf-8"))
         v_gold = json.loads((verdicts_dir / "cal-golden.json").read_text(encoding="utf-8"))
+        v_naive_pack = json.loads((pack_only_verdicts / "cal-naive.json").read_text(encoding="utf-8"))
+        assert v_naive_pack["runs"][0]["source_kind"] == "sealed"
+        assert v_naive_pack["runs"][0]["from_cache"] is False
+        assert abs(v_naive_pack["mean"]["total"] - v_naive["mean"]["total"]) <= 0.5, (
+            f"离线凭包统分与 runs/ 统分偏差过大：{v_naive_pack['mean']['total']} vs {v_naive['mean']['total']}"
+        )
+        assert v_gold_sealed["mean"]["total"] == v_gold["mean"]["total"], (
+            f"脱离 runs/ 复用客观缓存总分不一致：{v_gold_sealed['mean']['total']} vs {v_gold['mean']['total']}"
+        )
+        iso_rep_offline = isolation_audit.audit_isolation(
+            runs_dir=empty_runs,
+            blind_dir=blind_dir,
+            blind_maps_dir=blind_maps_dir,
+            cache_dir=pack_only_cache,
+            draft_dir=ROOT / "draft",
+        )
+        assert iso_rep_offline["ok"], f"离线凭包缓存隔离审计未通过: {iso_rep_offline['issues']}"
         raw_naive = json.loads((runs_dir / "cal-naive" / "评分.json").read_text(encoding="utf-8"))
         raw_med = json.loads((runs_dir / "cal-mediocre" / "评分.json").read_text(encoding="utf-8"))
         raw_gold = json.loads((runs_dir / "cal-golden" / "评分.json").read_text(encoding="utf-8"))

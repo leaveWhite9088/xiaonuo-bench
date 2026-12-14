@@ -296,8 +296,7 @@ def append_review(
     log_path: str | Path | None,
     record: dict,
     *,
-    reject_duplicate: bool = False,
-    allow_overwrite: bool | None = None,
+    allow_overwrite: bool = False,
     overwrite_reason: str | None = None,
     return_prior_count: bool = False,
 ):
@@ -312,16 +311,12 @@ def append_review(
     rec["total"] = round(rec["D1"] + rec["D2"] + rec["D3"], 2)
     validate_review(rec)
 
-    if allow_overwrite is not None:
-        effective_reject_duplicate = not bool(allow_overwrite)
-    else:
-        effective_reject_duplicate = bool(reject_duplicate)
-
+    has_reason = overwrite_reason is not None or bool(str(rec.get("overwrite_reason") or "").strip())
     reason = str(overwrite_reason if overwrite_reason is not None else rec.get("overwrite_reason") or "").strip()
-    if allow_overwrite is True and not reason:
-        raise OverwriteReasonRequiredError("显式开启 allow_overwrite 时必须提供非空更正原因（--overwrite-reason）。")
-    if effective_reject_duplicate and reason:
-        raise ReviewLogError("填写了更正原因但未显式允许覆盖重评。")
+    if allow_overwrite and not reason:
+        raise OverwriteReasonRequiredError("显式开启 --allow-overwrite 时必须提供非空更正原因（--overwrite-reason）。")
+    if has_reason and not allow_overwrite:
+        raise OverwriteReasonRequiredError("填写了更正原因（--overwrite-reason）但未显式开启 --allow-overwrite。")
 
     with _file_lock(path):
         existing = read_reviews(path)
@@ -334,20 +329,17 @@ def append_review(
         ]
         prior_count = len(prior_matches)
         if prior_count > 0:
-            if effective_reject_duplicate:
+            if not allow_overwrite:
                 raise DuplicateReviewError(
                     f"该评委（{rec['judge_id']} / {rec.get('judge_model')}）已提交过 "
-                    f"pack={rec['pack_id']} case={rec['case_id']}；如需重评请附加 --update 或 --allow-overwrite。"
+                    f"pack={rec['pack_id']} case={rec['case_id']}；默认拒绝重复提交。"
                 )
             latest_prior, latest_idx = prior_matches[0]
             for cand, cand_idx in prior_matches[1:]:
                 if _is_newer_or_same(cand, cand_idx, latest_prior, latest_idx):
                     latest_prior, latest_idx = cand, cand_idx
             rec["supersedes_review_id"] = latest_prior["review_id"]
-            if reason:
-                rec["overwrite_reason"] = reason
-            else:
-                rec.pop("overwrite_reason", None)
+            rec["overwrite_reason"] = reason
         else:
             rec.pop("overwrite_reason", None)
             rec.pop("supersedes_review_id", None)
