@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>林澈 · 独立 AI 应用研究与工程落地顾问工作台</title>
+  <script>
+    (function () {
+      try {
+        var raw = localStorage.getItem("linche_workbench_v1");
+        if (raw) {
+          var parsed = JSON.parse(raw);
+          if (parsed && (parsed.theme === "dark" || parsed.theme === "light")) {
+            document.documentElement.setAttribute("data-theme", parsed.theme);
+          }
+        }
+      } catch (_e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand-group">
+        <button type="button" class="brand-link" id="brand-home-btn" title="返回顾问主页首屏">
+          <span class="brand-name" id="header-brand-name">林澈</span>
+          <span class="brand-sub" id="header-brand-sub">应用研究与工程顾问工作室</span>
+        </button>
+      </div>
+
+      <nav class="primary-nav" aria-label="页面主要区域导航">
+        <a href="#projects-anchor" class="nav-anchor" data-nav-scroll="projects-anchor">代表方案</a>
+        <a href="#articles-anchor" class="nav-anchor" data-nav-scroll="articles-anchor">实测手记</a>
+        <a href="#estimator-anchor" class="nav-anchor" data-nav-scroll="estimator-anchor">排期测算</a>
+        <a href="#contact-anchor" class="nav-anchor" data-nav-scroll="contact-anchor">合作咨询</a>
+      </nav>
+
+      <div class="header-tools">
+        <div class="history-group" role="group" aria-label="工作台选型与排期历史操作">
+          <button
+            type="button"
+            class="tool-btn"
+            data-testid="workbench-undo"
+            id="workbench-undo-btn"
+            disabled
+            aria-disabled="true"
+            title="撤销上一步工作台对比或排期操作 (Ctrl+Z)"
+          >
+            ↶ 撤销
+          </button>
+          <button
+            type="button"
+            class="tool-btn"
+            data-testid="workbench-redo"
+            id="workbench-redo-btn"
+            disabled
+            aria-disabled="true"
+            title="重做工作台对比或排期操作 (Ctrl+Y / Ctrl+Shift+Z)"
+          >
+            ↷ 重做
+          </button>
+        </div>
+        <button
+          type="button"
+          class="theme-btn"
+          data-testid="theme-toggle"
+          id="theme-toggle-btn"
+          aria-label="切换深色或浅色阅读主题"
+        >
+          深色模式
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="reading-progress-track" id="reading-progress-track" hidden aria-hidden="true">
+    <div class="reading-progress-bar" id="reading-progress-bar"></div>
+  </div>
+
+  <div class="demo-banner" data-testid="demo-notice" id="demo-notice-bar">
+    <div class="container demo-banner-inner">
+      <div>
+        <span class="demo-badge">演示样本</span>
+        <span id="demo-notice-text">正在加载本地模拟顾问档案与演示说明…</span>
+      </div>
+      <div>
+        <span class="demo-email-pill" id="demo-email-display">linche@example.com（演示占位邮箱 · 正式上线前待替换）</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 列表与工作台主视图 ==================== -->
+  <main id="list-view-root">
+    <section class="hero-section" data-testid="hero-section" id="hero-section">
+      <div class="container hero-grid">
+        <div>
+          <div class="hero-eyebrow" id="hero-location-pill">中国 · 杭州｜独立顾问工作台</div>
+          <h1 class="hero-title" id="hero-tagline">把脆弱的演示原型，打磨成经得起对抗压测与线上波动的工程系统。</h1>
+          <p class="hero-role" id="hero-role-title">独立 AI 应用研究者 · 评测与智能体落地顾问</p>
+          <p class="hero-bio" id="hero-bio">正在连接本地顾问服务获取完整履历与近期可约档期…</p>
+          <div class="hero-actions">
+            <a href="#estimator-anchor" class="btn btn-primary" data-nav-scroll="estimator-anchor">试算合作排期与预算</a>
+            <a href="#projects-anchor" class="btn btn-secondary" data-nav-scroll="projects-anchor">浏览代表项目方案</a>
+            <a href="#contact-anchor" class="btn btn-soft" data-nav-scroll="contact-anchor">在线提交合作咨询</a>
+          </div>
+        </div>
+
+        <aside class="hero-aside-card" aria-label="顾问核心指标概览">
+          <div class="aside-card-header">
+            <span class="aside-name" id="aside-studio-name">林澈 · 顾问档案</span>
+            <span class="status-pill" id="aside-schedule-pill">近期档期开放测算</span>
+          </div>
+          <div class="hero-metrics" id="hero-metrics-list">
+            <div class="metric-row">
+              <span class="metric-label">服务状态</span>
+              <span class="metric-value">离线本地契约就绪</span>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- 统一搜索、分类筛选与排序 -->
+    <section class="explorer-section" aria-label="跨内容检索与筛选">
+      <div class="container">
+        <div class="toolbar-card">
+          <div class="toolbar-top">
+            <div class="search-box">
+              <span class="search-icon" aria-hidden="true">⌕</span>
+              <input
+                type="search"
+                class="search-input"
+                data-testid="search-input"
+                id="search-input"
+                placeholder="跨项目与长文检索技术细节（支持空格分隔多词，如：状态机 竞态 / 表格 召回）"
+                aria-label="搜索项目方案与技术复盘长文"
+                autocomplete="off"
+              />
+              <button type="button" class="search-clear-btn" id="search-clear-btn" hidden>清空</button>
+            </div>
+            <button
+              type="button"
+              class="chip-btn"
+              data-testid="favorite-filter"
+              id="favorite-filter-btn"
+              aria-pressed="false"
+              data-active="false"
+            >
+              ★ 只看已收藏 <span id="fav-count-badge">(0)</span>
+            </button>
+          </div>
+
+          <div class="toolbar-bottom">
+            <div class="filter-group" data-testid="category-filter" id="category-filter" role="group" aria-label="按业务方向筛选">
+              <!-- JS 动态渲染 category-option -->
+            </div>
+
+            <div class="toolbar-right">
+              <div class="segmented-control" data-testid="sort-control" id="sort-control" role="group" aria-label="列表排序方式">
+                <!-- JS 动态渲染 data-sort 按钮 -->
+              </div>
+            </div>
+          </div>
+
+          <div class="query-status-line" id="query-status-line">
+            <span id="query-result-summary">正在同步代表项目与实测手记…</span>
+            <span id="compare-hint-inline">最多可勾选 3 份项目方案做多维横向对比</span>
+          </div>
+        </div>
+
+        <!-- 全局空状态恢复容器 -->
+        <div class="empty-state-box" data-testid="empty-state" id="empty-state" hidden>
+          <h2 class="empty-title">未找到匹配当前检索条件的方案或手记</h2>
+          <p class="empty-desc" id="empty-state-reason">当前搜索关键词或筛选组合暂无命中结果，您可以尝试精简关键词、点击下方高频技术热词，或一键恢复全部内容。</p>
+          <div class="suggestion-row">
+            <span class="suggestion-label">试试检索热门主题：</span>
+            <button type="button" class="chip-btn btn-sm" data-suggest-query="回归门禁">回归门禁</button>
+            <button type="button" class="chip-btn btn-sm" data-suggest-query="状态机">状态机</button>
+            <button type="button" class="chip-btn btn-sm" data-suggest-query="表格">表格保真</button>
+            <button type="button" class="chip-btn btn-sm" data-suggest-query="深色">深色层次</button>
+          </div>
+          <button type="button" class="btn btn-primary" id="empty-reset-all-btn">清空搜索与筛选条件，恢复全部内容</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 代表项目方案列表 -->
+    <section class="section-block" id="projects-anchor" aria-labelledby="projects-heading">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <div class="section-eyebrow">Representative Cases</div>
+            <h2 class="section-title" id="projects-heading">代表项目档案与方案选型</h2>
+            <p class="section-subtitle">支持按方向筛选、收藏留存，并勾选 2～3 份方案打开原生矢量多维能力对比面板。</p>
+          </div>
+        </div>
+        <div class="project-grid" data-testid="project-list" id="project-list">
+          <!-- JS 动态渲染 project-card -->
+        </div>
+      </div>
+    </section>
+
+    <!-- 技术复盘实测手记列表 -->
+    <section class="section-block" id="articles-anchor" aria-labelledby="articles-heading">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <div class="section-eyebrow">Field Notes &amp; Essays</div>
+            <h2 class="section-title" id="articles-heading">一线工程复盘与实测手记</h2>
+            <p class="section-subtitle">围绕评测体系设计、异步时序防倒灌、离线文档解析与可用性体验的深度长文记录。</p>
+          </div>
+        </div>
+        <div class="article-grid" data-testid="article-list" id="article-list">
+          <!-- JS 动态渲染 article-card -->
+        </div>
+      </div>
+    </section>
+
+    <!-- 合作范围、阶段排期与预算测算工作台 -->
+    <section class="estimator-section" data-testid="estimator-section" id="estimator-anchor" aria-labelledby="estimator-heading">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <div class="section-eyebrow">Scope &amp; Schedule Planner</div>
+            <h2 class="section-title" id="estimator-heading">合作范围、阶段排期与预算测算台</h2>
+            <p class="section-subtitle">实时核对未来 14 周忙闲档期日历，自动识别存量客户占用冲突并提供顺延建议；所有操作均支持撤销与重做。</p>
+          </div>
+          <div>
+            <button type="button" class="btn btn-secondary btn-sm" data-testid="est-reset" id="est-reset-btn">
+              ↺ 重置为默认测算配置
+            </button>
+          </div>
+        </div>
+
+        <div class="planner-grid">
+          <div class="planner-controls-card">
+            <div class="control-group">
+              <div class="control-label-row">
+                <span class="control-label">1. 选择基础合作模式</span>
+                <span class="control-hint">单选 · 决定核心目标与基础周期</span>
+              </div>
+              <div class="mode-cards" id="est-modes-wrap" role="radiogroup" aria-label="基础合作模式">
+                <!-- JS 渲染 data-testid="est-type" -->
+              </div>
+            </div>
+
+            <div class="control-group">
+              <div class="control-label-row">
+                <span class="control-label">2. 叠加可选交付模块</span>
+                <span class="control-hint">多选 · 按需组合工程产物</span>
+              </div>
+              <div class="addon-grid" id="est-addons-wrap" role="group" aria-label="可选附加交付模块">
+                <!-- JS 渲染 data-testid="est-addon" -->
+              </div>
+            </div>
+
+            <div class="control-group">
+              <div class="control-label-row">
+                <span class="control-label">3. 业务复杂度与协同规模</span>
+                <span class="control-hint">影响联调跨度与预算系数</span>
+              </div>
+              <div class="scale-grid" data-testid="est-scale" id="est-scale" role="radiogroup" aria-label="业务规模档位">
+                <!-- JS 渲染规模档位按钮 -->
+              </div>
+            </div>
+
+            <div class="control-group">
+              <div class="control-label-row">
+                <span class="control-label">4. 期望启动周次（近 8 周可选起点）</span>
+                <span class="control-hint">结合总周期跨度自动核验忙碌周冲突</span>
+              </div>
+              <div class="week-picker-grid" data-testid="est-start-week" id="est-start-week" role="radiogroup" aria-label="期望启动周选择">
+                <!-- JS 渲染前 8 周可选启动周按钮 -->
+              </div>
+
+              <div class="calendar-strip-box" aria-label="未来 14 周连续档期忙闲全景条">
+                <div class="calendar-strip-header">
+                  <strong>未来 14 周连续档期全景核对</strong>
+                  <div class="legend-group">
+                    <span><i class="legend-dot" style="background: var(--accent-soft); border: 1px solid var(--accent);"></i>计划覆盖周</span>
+                    <span><i class="legend-dot" style="background: var(--warn-bg); border: 1px solid var(--warn-border);"></i>已约满忙碌周</span>
+                    <span><i class="legend-dot" style="background: var(--danger-bg); border: 1px solid var(--danger-border);"></i>排期冲突点</span>
+                  </div>
+                </div>
+                <div class="calendar-14-grid" id="calendar-14-grid">
+                  <!-- JS 渲染 14 周忙闲格 -->
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="planner-summary-card">
+            <div class="result-summary-box" data-testid="est-result" id="est-result">
+              <!-- JS 异步更新周期、预算区间与忙闲冲突诊断/一键顺延 -->
+              <p class="meta-inline">正在计算排期与参考预算…</p>
+            </div>
+
+            <div>
+              <div class="control-label-row">
+                <span class="control-label">分阶段里程碑与交付节奏</span>
+                <span class="control-hint" id="est-milestone-span-hint"></span>
+              </div>
+              <ul class="milestone-list" data-testid="est-milestones" id="est-milestones">
+                <!-- JS 渲染里程碑 -->
+              </ul>
+            </div>
+
+            <div class="planner-footer-actions">
+              <button type="button" class="btn btn-primary" data-testid="est-apply-to-contact" id="est-apply-btn" style="flex: 1;">
+                将当前对比方案与排期带入咨询单 ↓
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 合作咨询表单与回执区 -->
+    <section class="contact-section" data-testid="contact-section" id="contact-anchor" aria-labelledby="contact-heading">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <div class="section-eyebrow">Inquiry &amp; Engagement</div>
+            <h2 class="section-title" id="contact-heading">在线提交合作咨询单</h2>
+            <p class="section-subtitle">草稿实时保存在本地浏览器；支持将上方对比项目与无冲突排期方案非破坏性合并至留言框，提交后即时生成回执单号。</p>
+          </div>
+        </div>
+
+        <div class="contact-grid">
+          <div class="contact-form-card">
+            <div class="attached-context-bar" id="contact-attached-bar">
+              <!-- JS 实时展示当前将随单附带的对比方案与排期快照概览 -->
+            </div>
+
+            <div class="contact-error-banner" data-testid="contact-error" id="contact-error" role="alert" hidden></div>
+
+            <form id="inquiry-form" novalidate>
+              <div class="form-row-two">
+                <div class="form-field">
+                  <label class="form-label" for="contact-name-input">
+                    <span>您的姓名或团队称呼 *</span>
+                  </label>
+                  <input
+                    type="text"
+                    class="form-input"
+                    data-testid="contact-name"
+                    id="contact-name-input"
+                    name="name"
+                    maxlength="60"
+                    placeholder="例如：张工 / 某智能研发组"
+                    autocomplete="name"
+                  />
+                  <div class="field-inline-err" id="err-field-name" hidden></div>
+                </div>
+
+                <div class="form-field">
+                  <label class="form-label" for="contact-email-input">
+                    <span>回复邮箱 *</span>
+                  </label>
+                  <input
+                    type="email"
+                    class="form-input"
+                    data-testid="contact-email"
+                    id="contact-email-input"
+                    name="email"
+                    placeholder="name@company.com"
+                    autocomplete="email"
+                  />
+                  <div class="field-inline-err" id="err-field-email" hidden></div>
+                </div>
+              </div>
+
+              <div class="form-field">
+                <label class="form-label" for="contact-message-input">
+                  <span>合作背景与具体需求留言（10～500 字）*</span>
+                  <span class="char-counter" id="message-char-counter">0 / 500 字</span>
+                </label>
+                <textarea
+                  class="form-textarea"
+                  data-testid="contact-message"
+                  id="contact-message-input"
+                  name="message"
+                  rows="6"
+                  placeholder="请简述团队当前的技术栈、遇到的评测或智能体工程痛点，以及期望达成的交付目标（点击上方「带入咨询单」可自动附加方案且不会覆盖您已写的文字）…"
+                ></textarea>
+                <div class="field-inline-err" id="err-field-message" hidden></div>
+              </div>
+
+              <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
+                <button type="submit" class="btn btn-primary" data-testid="contact-submit" id="contact-submit-btn">
+                  提交合作咨询单
+                </button>
+                <span class="meta-inline">本地草稿已自动保护，偶发网络繁忙不会丢失已填内容</span>
+              </div>
+            </form>
+
+            <!-- 提交成功回执展示 -->
+            <div class="receipt-card" data-testid="contact-receipt" id="contact-receipt" hidden>
+              <div class="receipt-header">
+                <div>
+                  <div style="font-size: 0.8rem; font-weight: 600;">✓ 合作咨询单已生成正式回执</div>
+                  <div class="receipt-id-badge" id="receipt-id-text">INQ-2026-1001</div>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" data-testid="contact-copy" id="contact-copy-btn">
+                  复制回执摘要
+                </button>
+              </div>
+              <pre class="receipt-summary-pre" id="receipt-summary-pre"></pre>
+            </div>
+          </div>
+
+          <aside class="contact-side-card" aria-label="合作沟通须知与演示信息">
+            <h3 style="margin: 0 0 10px; font-family: var(--font-serif); font-size: 1.1rem;">协作流程与说明</h3>
+            <ul style="margin: 0 0 18px; padding-left: 18px; font-size: 0.875rem; color: var(--text-secondary);">
+              <li style="margin-bottom: 8px;">收到咨询回执后，通常在 1 个工作日内通过邮件回复初步架构评估意见。</li>
+              <li style="margin-bottom: 8px;">正式立项前可安排 45 分钟免费技术方案对齐通话，确认边界后再锁定排期。</li>
+              <li>所有私网评测工具与诊断代码均支持纯内网离线交付，无需将业务数据发往第三方公网。</li>
+            </ul>
+            <div style="padding: 12px 14px; border-radius: var(--radius-md); background-color: var(--bg-subtle); border: 1px solid var(--border-subtle); font-size: 0.825rem;">
+              <div style="font-weight: 700; margin-bottom: 4px; color: var(--text-primary);">顾问联系邮箱（演示占位）</div>
+              <div style="font-family: var(--font-mono); color: var(--accent); margin-bottom: 4px;" id="side-contact-email">linche@example.com</div>
+              <div style="color: var(--text-muted);" id="side-contact-note">演示占位邮箱（正式上线前待替换）</div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== 项目 / 长文详情沉浸阅读视图 ==================== -->
+  <section class="detail-view" data-testid="detail-view" id="detail-view" hidden aria-live="polite">
+    <div class="container">
+      <div class="detail-topbar">
+        <button type="button" class="btn btn-secondary" data-testid="detail-back" id="detail-back-btn">
+          ← 返回列表原位置
+        </button>
+        <div id="detail-topbar-extra" style="display: flex; align-items: center; gap: 8px;"></div>
+      </div>
+
+      <div class="detail-layout" id="detail-layout">
+        <article class="detail-main-card" id="detail-article-card">
+          <header class="detail-header">
+            <div class="card-meta-top">
+              <span class="badge-cat" id="detail-category-badge">专栏</span>
+              <span class="meta-inline" id="detail-meta-info"></span>
+            </div>
+            <h1 class="detail-title" data-testid="detail-title" id="detail-title">加载详情中…</h1>
+            <p class="detail-lead" id="detail-summary"></p>
+            <div class="tag-list" id="detail-tags" style="margin-top: 12px; margin-bottom: 0;"></div>
+          </header>
+
+          <div class="prose-body" data-testid="detail-body" id="detail-body"></div>
+
+          <nav class="article-adjacent-nav" id="article-adjacent-nav" aria-label="相邻文章切换" hidden>
+            <button type="button" class="adj-nav-btn" data-testid="article-prev" id="article-prev-btn">
+              <span class="adj-label">← 上一篇手记</span>
+              <span class="adj-title" id="article-prev-title">-</span>
+            </button>
+            <button type="button" class="adj-nav-btn is-next" data-testid="article-next" id="article-next-btn">
+              <span class="adj-label">下一篇手记 →</span>
+              <span class="adj-title" id="article-next-title">-</span>
+            </button>
+          </nav>
+        </article>
+
+        <aside class="toc-card" data-testid="article-toc" id="article-toc" aria-label="文章章节目录">
+          <div class="toc-heading">
+            <span>本文目录</span>
+            <span id="detail-read-pct">0%</span>
+          </div>
+          <ul class="toc-list" id="article-toc-list"></ul>
+        </aside>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 底部悬浮已选对比栏 ==================== -->
+  <aside class="compare-bar" data-testid="compare-bar" id="compare-bar" hidden aria-label="已选项目对比栏">
+    <div class="container compare-bar-inner">
+      <div class="compare-bar-items">
+        <span class="compare-count-badge" id="compare-bar-count">对比篮 (0/3)</span>
+        <div class="compare-pill-list" id="compare-pill-list"></div>
+      </div>
+      <div class="compare-bar-actions">
+        <button type="button" class="btn btn-secondary btn-sm" data-testid="compare-clear" id="compare-clear-btn">
+          清空
+        </button>
+        <button type="button" class="btn btn-primary btn-sm" data-testid="compare-open" id="compare-open-btn">
+          多维横向对比
+        </button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ==================== 横向对比模态面板 ==================== -->
+  <div class="modal-backdrop" data-testid="compare-panel" id="compare-panel" role="dialog" aria-modal="true" aria-labelledby="compare-modal-title" hidden>
+    <div class="compare-panel-dialog" id="compare-dialog-box">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title" id="compare-modal-title">代表项目方案多维横向对比</h2>
+          <span class="meta-inline" id="compare-modal-sub">基于四项核心量化工程能力与交付边界并排对照</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" data-testid="compare-close" id="compare-close-btn">
+          ✕ 关闭对比 (Esc)
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="compare-visual-grid">
+          <div>
+            <svg
+              class="compare-svg"
+              data-testid="compare-chart"
+              id="compare-chart"
+              viewBox="0 0 600 350"
+              role="img"
+              aria-label="已选代表项目四维量化能力雷达对比图"
+            ></svg>
+          </div>
+          <div>
+            <div style="font-size: 0.85rem; font-weight: 700; margin-bottom: 10px; color: var(--text-primary);">参比方案图例与快捷移除</div>
+            <div class="chart-legend-list" id="compare-chart-legend"></div>
+            <div style="margin-top: 14px; display: flex; flex-wrap: wrap; gap: 8px;">
+              <button type="button" class="btn btn-primary btn-sm" id="compare-apply-contact-btn" style="width: 100%;">
+                将参比方案带入合作咨询单 ↓
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-scroll-wrap" id="compare-table-wrap" style="margin: 0;"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-notice" id="toast-notice" role="status" aria-live="polite" hidden></div>
+  <div class="sr-only" id="a11y-announcer" aria-live="polite"></div>
+
+  <footer class="site-footer">
+    <div class="container">
+      <span id="footer-studio-text">林澈 · 应用研究与工程顾问工作室</span> ｜ 本地离线零外网运行工作台
+    </div>
+  </footer>
+
+  <script src="mock_backend.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

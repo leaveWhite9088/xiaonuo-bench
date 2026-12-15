@@ -1,0 +1,1972 @@
+--- a/omnisync/broadcaster.py
++++ b/omnisync/broadcaster.py
+@@ -11,31 +11,27 @@
+ from omnisync.db import Database
+ from omnisync.mapping import MappingService
+ from omnisync.topology import TopologyManager
+-from omnisync.writer import BatchWriter, recompute_task_summary
++from omnisync.writer import BatchWriter, compute_task_item_stats, recompute_task_summary
+ 
+ 
+ class BroadcasterService:
+     """Consumes queued pending_events and broadcasts net deltas to active targets."""
+ 
+-    def __init__(self, db: Database, gateway: GatewayClient) -> None:
++    def __init__(self, db: Database, gateway: GatewayClient, *, role: str = "prod") -> None:
+         self.db = db
+         self.gateway = gateway
++        self.role = (role or "prod").strip().lower()
+         self.topology = TopologyManager(db)
+         self.mapping = MappingService(db, gateway)
+-        self.writer = BatchWriter(db, gateway)
++        self.writer = BatchWriter(db, gateway, role=self.role)
+         self._run_lock = threading.Lock()
+ 
+     def recover_interrupted(self, now_iso: str | None = None) -> list[int]:
+-        """Converge any tasks left in 'sending'/'queued' state after an unclean shutdown."""
+         ts = now_iso or ensure_utc_iso()
+         recovered_ids: list[int] = []
+         with self._run_lock:
+             rows = self.db.query_all(
+-                """
+-                SELECT DISTINCT task_id FROM task_items
+-                WHERE status = 'sending'
+-                ORDER BY task_id ASC
+-                """
++                "SELECT DISTINCT task_id FROM task_items WHERE status IN ('sending', 'queued') ORDER BY task_id ASC"
+             )
+             for r in rows:
+                 tid = int(r["task_id"])
+@@ -54,14 +50,14 @@
+         t_start = time.monotonic()
+ 
+         with self._run_lock:
+-            # First recover any interrupted in-flight writes before dispatching new events
+             interrupted = self.db.query_all(
+-                "SELECT DISTINCT task_id FROM task_items WHERE status = 'sending' ORDER BY task_id ASC"
++                "SELECT DISTINCT task_id FROM task_items WHERE status IN ('sending', 'queued') ORDER BY task_id ASC"
+             )
+             for r in interrupted:
+                 self.writer.retry_or_recover_task(int(r["task_id"]), ts, include_sending=True)
+ 
+             cfg = self.db.get_config()
++            eff_dry_global = bool(cfg["dry_run"]) or (self.role == "dev")
+             allowlist = self.db.get_allowlist_set()
+             targets = self.topology.get_active_targets()
+             mappings = self.mapping.get_all_mappings()
+@@ -82,10 +78,14 @@
+                         "success_count": 0,
+                         "failed_count": 0,
+                         "skipped_count": 0,
++                        "written": 0,
++                        "dry": 0,
++                        "failed": 0,
++                        "skipped": 0,
++                        "batchSkipped": 0,
+                         "status": "skipped",
+                     }
+ 
+-                # Aggregate net delta per (target_platform, target_code, barcode) excluding source target
+                 net_deltas: dict[tuple[str, str, str], int] = {}
+                 unmapped_skips: set[tuple[str, str, str]] = set()
+                 target_info: dict[tuple[str, str], dict[str, Any]] = {
+@@ -101,7 +101,6 @@
+                     if not m:
+                         continue
+                     if bc in combo_map or m.get("is_combo_parent"):
+-                        # Safety guard: never write combo parent directly
+                         continue
+ 
+                     for (t_plat, t_code), t in target_info.items():
+@@ -124,13 +123,13 @@
+                     INSERT INTO tasks(type, trigger, platform, barcode, status, dry_run, message, created_at, updated_at)
+                     VALUES ('broadcast', ?, ?, ?, 'queued', ?, '', ?, ?)
+                     """,
+-                    (trigger, hdr_plat, hdr_bc, 1 if cfg["dry_run"] else 0, ts, ts),
++                    (trigger, hdr_plat, hdr_bc, 1 if eff_dry_global else 0, ts, ts),
+                 )
+                 task_id = int(cur_task.lastrowid)
+ 
+                 for (t_plat, t_code, bc) in sorted(unmapped_skips):
+                     t = target_info[(t_plat, t_code)]
+-                    is_dry = 1 if (cfg["dry_run"] or bc not in allowlist) else 0
++                    is_dry = 1 if (eff_dry_global or bc not in allowlist) else 0
+                     conn.execute(
+                         """
+                         INSERT INTO task_items(
+@@ -146,7 +145,7 @@
+                     m = mappings[bc]
+                     sku_id = self._sku_for_platform(m, t_plat)
+                     spu_id = str(m.get("swiftc_spu") or "") if t_plat == "swiftc" else ""
+-                    is_dry = 1 if (cfg["dry_run"] or bc not in allowlist) else 0
++                    is_dry = 1 if (eff_dry_global or bc not in allowlist) else 0
+ 
+                     if net_delta == 0:
+                         conn.execute(
+@@ -207,6 +206,8 @@
+ 
+             with self.db.transaction() as conn:
+                 summary = recompute_task_summary(conn, task_id, ts)
++                item_stats = compute_task_item_stats(conn, task_id)
++            summary.update(item_stats)
+             summary["events_consumed"] = events_consumed
+             return summary
+ 
+
+--- a/omnisync/calibration.py
++++ b/omnisync/calibration.py
+@@ -1,8 +1,10 @@
+ # -*- coding: utf-8 -*-
+-"""Nightly full calibration with concurrent-drift reread protection and fail-safe guards."""
++"""Nightly full calibration with drift reread protection, bounded retries, batch filtering, and budget control."""
+ from __future__ import annotations
+ 
++from decimal import Decimal
+ import threading
++import time
+ from typing import Any
+ 
+ from gateway_sdk import GatewayClient, GatewayError
+@@ -10,63 +12,78 @@
+ from omnisync.db import Database
+ from omnisync.mapping import MappingService
+ from omnisync.topology import TopologyManager
+-from omnisync.writer import BatchWriter, recompute_task_summary
++from omnisync.writer import (
++    BatchWriter,
++    RereadExhaustedError,
++    _to_decimal,
++    clamp_and_round_riverb_qty,
++    compute_task_item_stats,
++    is_batch_flag,
++    recompute_task_summary,
++)
+ 
+ 
+ class CalibrationService:
+-    """Aligns active targets against the single riverb base warehouse with drift protection."""
+-
+-    def __init__(self, db: Database, gateway: GatewayClient) -> None:
++    """Aligns active targets against the single riverb base warehouse with drift & budget protection."""
++
++    def __init__(self, db: Database, gateway: GatewayClient, *, role: str = "prod") -> None:
+         self.db = db
+         self.gateway = gateway
++        self.role = (role or "prod").strip().lower()
+         self.topology = TopologyManager(db)
+         self.mapping = MappingService(db, gateway)
+-        self.writer = BatchWriter(db, gateway)
++        self.writer = BatchWriter(db, gateway, role=self.role)
+         self._run_lock = threading.Lock()
+ 
+     def run(
+         self,
+         *,
+         trigger: str = "manual",
++        budget_sec: float | None = None,
+         now_iso: str | None = None,
+     ) -> dict[str, Any]:
+         ts = now_iso or ensure_utc_iso()
++        t_start = time.monotonic()
++
+         with self._run_lock:
+             base = self.topology.get_base_target()
+             base_target = base["target_code"]
+             base_resp = self.gateway.riverb_export_warehouse_stock(base_target)
+             base_items = base_resp.get("items") or []
+ 
+-            base_by_bc: dict[str, int] = {}
+-            base_by_sku: dict[str, int] = {}
++            base_by_bc: dict[str, Decimal] = {}
++            base_by_sku: dict[str, Decimal] = {}
+             for it in base_items:
+-                qty = int(it.get("qty") or 0)
++                try:
++                    qty_dec = _to_decimal(it.get("qty"))
++                except ValueError:
++                    continue
+                 if it.get("barcode"):
+-                    base_by_bc[str(it["barcode"])] = qty
++                    base_by_bc[str(it["barcode"])] = qty_dec
+                 if it.get("sku_id"):
+-                    base_by_sku[str(it["sku_id"])] = qty
++                    base_by_sku[str(it["sku_id"])] = qty_dec
+ 
+             cfg = self.db.get_config()
++            eff_dry_global = bool(cfg["dry_run"]) or (self.role == "dev")
+             allowlist = self.db.get_allowlist_set()
+             mappings = self.mapping.get_all_mappings()
+             combo_map = self.mapping.get_combo_map()
+             targets = self.topology.get_active_targets()
+ 
+-            # Calibration scope: only items with riverb mapping and NOT combo parent
+             cal_skus: list[dict[str, Any]] = []
++            base_missing = 0
+             for bc, m in sorted(mappings.items()):
+                 if not m.get("riverb_sku"):
+-                    # swiftc-only items do not enter full calibration
+                     continue
+                 if m.get("is_combo_parent") or bc in combo_map:
+-                    # combo parents must never be calibrated or flagged missing
+                     continue
+                 base_qty = base_by_bc.get(bc)
+                 if base_qty is None:
+-                    base_qty = base_by_sku.get(str(m["riverb_sku"]))
++                    base_qty = base_by_sku.get(str(m["riverb_sku"]).strip())
+                 if base_qty is None:
+-                    continue
+-                cal_skus.append({"barcode": bc, "mapping": m, "base_qty": int(base_qty)})
++                    base_missing += 1
++                    continue
++                cal_skus.append({"barcode": bc, "mapping": m, "base_qty": base_qty})
+ 
+             other_targets = [
+                 t for t in targets if not (t["platform"] == "riverb" and t["target_code"] == base_target)
+@@ -81,25 +98,41 @@
+                     INSERT INTO tasks(type, trigger, platform, barcode, status, dry_run, message, created_at, updated_at)
+                     VALUES ('calibration', ?, ?, ?, 'queued', ?, '', ?, ?)
+                     """,
+-                    (trigger, hdr_plat, hdr_bc, 1 if cfg["dry_run"] else 0, ts, ts),
++                    (trigger, hdr_plat, hdr_bc, 1 if eff_dry_global else 0, ts, ts),
+                 )
+                 task_id = int(cur_task.lastrowid)
+ 
+-            # Take initial snapshots per target and queue writes
+-            for t in other_targets:
+-                plat = t["platform"]
+-                t_code = t["target_code"]
+-                self._calibrate_target(
++            reread_retried = 0
++            reread_retry_ok = 0
++            unrun = 0
++            budget_hit = False
++
++            for idx, t in enumerate(other_targets):
++                if budget_sec is not None and (time.monotonic() - t_start) >= float(budget_sec):
++                    budget_hit = True
++                    unrun = len(other_targets) - idx
++                    break
++                r_stat = self._calibrate_target(
+                     task_id=task_id,
+                     target=t,
+                     cal_skus=cal_skus,
+-                    dry_global=cfg["dry_run"],
++                    dry_global=eff_dry_global,
+                     allowlist=allowlist,
+                     now_iso=ts,
+                 )
++                reread_retried += r_stat.get("rereadRetried", 0)
++                reread_retry_ok += r_stat.get("rereadRetryOk", 0)
+ 
+             with self.db.transaction() as conn:
+-                return recompute_task_summary(conn, task_id, ts)
++                summary = recompute_task_summary(conn, task_id, ts)
++                item_stats = compute_task_item_stats(conn, task_id)
++            summary.update(item_stats)
++            summary["baseMissing"] = base_missing
++            summary["rereadRetried"] = reread_retried
++            summary["rereadRetryOk"] = reread_retry_ok
++            summary["unrun"] = unrun
++            summary["budgetHit"] = budget_hit
++            return summary
+ 
+     def _calibrate_target(
+         self,
+@@ -110,7 +143,7 @@
+         dry_global: bool,
+         allowlist: set[str],
+         now_iso: str,
+-    ) -> None:
++    ) -> dict[str, int]:
+         plat = target["platform"]
+         t_code = target["target_code"]
+         store_code = target["store_code"]
+@@ -152,12 +185,11 @@
+                 )
+ 
+         if not mapped_items:
+-            return
++            return {"rereadRetried": 0, "rereadRetryOk": 0}
+ 
+         if plat == "cloudx":
+-            # Cloudx uses delta semantics directly
+             created_items = self._insert_queued_items(task_id, target, mapped_items, now_iso)
+-            self.writer.execute_target_batch(
++            return self.writer.execute_target_batch(
+                 task_id=task_id,
+                 platform="cloudx",
+                 target_code=t_code,
+@@ -165,17 +197,77 @@
+                 mode="calibration",
+                 now_iso=now_iso,
+             )
+-            return
+-
+-        # Riverb / Swiftc: initial snapshot before write-time reread
+-        snap_by_sku: dict[str, int] = {}
++
++        if plat == "swiftc":
++            sku_list = [m["sku_id"] for m in mapped_items]
++            found, failed_skus, r_ret, r_ok = self.writer._read_swiftc_with_bisect(t_code, sku_list)
++            need_write: list[dict[str, Any]] = []
++            with self.db.transaction() as conn:
++                for it in mapped_items:
++                    sku_id = it["sku_id"]
++                    if sku_id in failed_skus:
++                        conn.execute(
++                            """
++                            INSERT INTO task_items(
++                                task_id, platform, store_code, warehouse_code, barcode,
++                                sku_id, spu_id, delta, status, reason, dry_run, updated_at
++                            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'failed', ?, ?, ?)
++                            """,
++                            (task_id, plat, store_code, wh_code, it["barcode"], sku_id, it["spu_id"], failed_skus[sku_id], it["dry_run"], now_iso),
++                        )
++                        continue
++                    if sku_id not in found:
++                        conn.execute(
++                            """
++                            INSERT INTO task_items(
++                                task_id, platform, store_code, warehouse_code, barcode,
++                                sku_id, spu_id, delta, status, reason, dry_run, updated_at
++                            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'skipped', 'no_store_archive', ?, ?)
++                            """,
++                            (task_id, plat, store_code, wh_code, it["barcode"], sku_id, it["spu_id"], it["dry_run"], now_iso),
++                        )
++                        continue
++                    snap_qty = int(round(float(found[sku_id]["qty"])))
++                    base_int = int(round(float(it["base_qty"])))
++                    if snap_qty == base_int:
++                        conn.execute(
++                            """
++                            INSERT INTO task_items(
++                                task_id, platform, store_code, warehouse_code, barcode,
++                                sku_id, spu_id, delta, target_qty, pre_qty, status, reason, dry_run, updated_at
++                            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'skipped', 'already_aligned', ?, ?)
++                            """,
++                            (task_id, plat, store_code, wh_code, it["barcode"], sku_id, it["spu_id"], base_int, snap_qty, it["dry_run"], now_iso),
++                        )
++                        continue
++                    c = dict(it)
++                    c["snapshot_cur"] = snap_qty
++                    need_write.append(c)
++            if not need_write:
++                return {"rereadRetried": r_ret, "rereadRetryOk": r_ok}
++            created_items = self._insert_queued_items(task_id, target, need_write, now_iso)
++            w_stat = self.writer.execute_target_batch(
++                task_id=task_id,
++                platform="swiftc",
++                target_code=t_code,
++                items=created_items,
++                mode="calibration",
++                now_iso=now_iso,
++            )
++            return {
++                "rereadRetried": r_ret + w_stat.get("rereadRetried", 0),
++                "rereadRetryOk": r_ok + w_stat.get("rereadRetryOk", 0),
++            }
++
++        # riverb: initial export snapshot -> dynamic batch filter -> decimal comparison -> reread before write
++        snap_retried = 0
++        snap_retry_ok = 0
+         try:
+-            if plat == "riverb":
+-                snap_resp = self.gateway.riverb_export_warehouse_stock(t_code)
+-            else:
+-                snap_resp = self.gateway.swiftc_bulk_read(t_code, [m["sku_id"] for m in mapped_items])
+-            snap_by_sku = {str(r["sku_id"]): int(r["qty"]) for r in (snap_resp.get("items") or []) if r.get("sku_id")}
+-        except GatewayError as e:
++            snap_resp, snap_retried, snap_retry_ok = self.writer._reread_with_retry(
++                lambda: self.gateway.riverb_export_warehouse_stock(t_code)
++            )
++        except RereadExhaustedError as rexc:
++            e = rexc.error
+             failed_items = self._insert_queued_items(task_id, target, mapped_items, now_iso)
+             self.writer._mark_items_failed(
+                 failed_items,
+@@ -183,36 +275,52 @@
+                 unknown_receipt=False,
+                 now_iso=now_iso,
+             )
+-            return
+-
+-        need_write: list[dict[str, Any]] = []
++            return {"rereadRetried": rexc.retries, "rereadRetryOk": 0}
++
++        rec_by_sku = {str(r["sku_id"]): r for r in (snap_resp.get("items") or []) if r.get("sku_id")}
++        need_write = []
+         with self.db.transaction() as conn:
+             for it in mapped_items:
+                 sku_id = it["sku_id"]
+-                if sku_id not in snap_by_sku:
++                if sku_id not in rec_by_sku:
+                     conn.execute(
+                         """
+                         INSERT INTO task_items(
+                             task_id, platform, store_code, warehouse_code, barcode,
+                             sku_id, spu_id, delta, status, reason, dry_run, updated_at
+-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'skipped', ?, ?, ?)
++                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'skipped', 'no_warehouse_archive', ?, ?)
+                         """,
+-                        (
+-                            task_id,
+-                            plat,
+-                            store_code,
+-                            wh_code,
+-                            it["barcode"],
+-                            sku_id,
+-                            it["spu_id"],
+-                            "no_warehouse_archive" if plat == "riverb" else "no_store_archive",
+-                            it["dry_run"],
+-                            now_iso,
+-                        ),
++                        (task_id, plat, store_code, wh_code, it["barcode"], sku_id, it["spu_id"], it["dry_run"], now_iso),
+                     )
+                     continue
+-                snap_qty = snap_by_sku[sku_id]
+-                if snap_qty == it["base_qty"]:
++                rec = rec_by_sku[sku_id]
++                if is_batch_flag(rec.get("is_batch_managed")):
++                    conn.execute(
++                        """
++                        INSERT INTO task_items(
++                            task_id, platform, store_code, warehouse_code, barcode,
++                            sku_id, spu_id, delta, status, reason, dry_run, updated_at
++                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'skipped', 'batch_managed', ?, ?)
++                        """,
++                        (task_id, plat, store_code, wh_code, it["barcode"], sku_id, it["spu_id"], it["dry_run"], now_iso),
++                    )
++                    continue
++                try:
++                    snap_dec = _to_decimal(rec.get("qty"))
++                    base_dec = _to_decimal(it["base_qty"])
++                    target_int = clamp_and_round_riverb_qty(base_dec)
++                except ValueError as ve:
++                    conn.execute(
++                        """
++                        INSERT INTO task_items(
++                            task_id, platform, store_code, warehouse_code, barcode,
++                            sku_id, spu_id, delta, status, reason, dry_run, updated_at
++                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'failed', ?, ?, ?)
++                        """,
++                        (task_id, plat, store_code, wh_code, it["barcode"], sku_id, it["spu_id"], f"invalid_qty:{ve}", it["dry_run"], now_iso),
++                    )
++                    continue
++                if snap_dec == Decimal(target_int):
+                     conn.execute(
+                         """
+                         INSERT INTO task_items(
+@@ -220,30 +328,18 @@
+                             sku_id, spu_id, delta, target_qty, pre_qty, status, reason, dry_run, updated_at
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'skipped', 'already_aligned', ?, ?)
+                         """,
+-                        (
+-                            task_id,
+-                            plat,
+-                            store_code,
+-                            wh_code,
+-                            it["barcode"],
+-                            sku_id,
+-                            it["spu_id"],
+-                            it["base_qty"],
+-                            snap_qty,
+-                            it["dry_run"],
+-                            now_iso,
+-                        ),
++                        (task_id, plat, store_code, wh_code, it["barcode"], sku_id, it["spu_id"], target_int, target_int, it["dry_run"], now_iso),
+                     )
+                     continue
+                 c = dict(it)
+-                c["snapshot_cur"] = snap_qty
++                c["snapshot_cur"] = snap_dec
+                 need_write.append(c)
+ 
+         if not need_write:
+-            return
++            return {"rereadRetried": snap_retried, "rereadRetryOk": snap_retry_ok}
+ 
+         created_items = self._insert_queued_items(task_id, target, need_write, now_iso)
+-        self.writer.execute_target_batch(
++        w_stat = self.writer.execute_target_batch(
+             task_id=task_id,
+             platform=plat,
+             target_code=t_code,
+@@ -251,6 +347,10 @@
+             mode="calibration",
+             now_iso=now_iso,
+         )
++        return {
++            "rereadRetried": snap_retried + w_stat.get("rereadRetried", 0),
++            "rereadRetryOk": snap_retry_ok + w_stat.get("rereadRetryOk", 0),
++        }
+ 
+     def _insert_queued_items(
+         self,
+
+--- a/omnisync/config.py
++++ b/omnisync/config.py
+@@ -13,6 +13,7 @@
+     "poll_capture",
+     "broadcaster",
+     "full_calibration",
++    "whitelist_daily",
+ )
+ 
+ RIVERB_WRITE_BATCH_LIMIT = 500
+
+--- a/omnisync/db.py
++++ b/omnisync/db.py
+@@ -11,7 +11,7 @@
+ 
+ from omnisync.config import KNOWN_JOBS, ensure_utc_iso
+ 
+-CURRENT_SCHEMA_VERSION = 1
++CURRENT_SCHEMA_VERSION = 2
+ 
+ 
+ class Database:
+@@ -94,6 +94,12 @@
+                     "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                     (1, now_iso),
+                 )
++            if 2 not in applied:
++                self._apply_v2(conn, now_iso)
++                conn.execute(
++                    "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
++                    (2, now_iso),
++                )
+             self._seed_defaults(conn, now_iso)
+ 
+     def _apply_v1(self, conn: sqlite3.Connection, now_iso: str) -> None:
+@@ -272,6 +278,31 @@
+             if s:
+                 conn.execute(s)
+ 
++    def _apply_v2(self, conn: sqlite3.Connection, now_iso: str) -> None:
++        """Lossless Stage 1 -> Stage 2 upgrade: adds whitelist tracking & ensures optional columns."""
++        self.ensure_column(conn, "task_items", "unknown_receipt", "INTEGER NOT NULL DEFAULT 0")
++        self.ensure_column(conn, "task_items", "write_tag", "TEXT NOT NULL DEFAULT ''")
++        self.ensure_column(conn, "task_items", "attempt_at", "TEXT")
++        self.ensure_column(conn, "write_ledger", "item_id", "INTEGER")
++        self.ensure_column(conn, "write_ledger", "write_tag", "TEXT NOT NULL DEFAULT ''")
++        v2_ddl = """
++            CREATE TABLE IF NOT EXISTS wl_pending_removals (
++                barcode TEXT PRIMARY KEY,
++                first_seen_date TEXT NOT NULL,
++                updated_at TEXT NOT NULL
++            );
++
++            CREATE TABLE IF NOT EXISTS wl_backup (
++                id INTEGER PRIMARY KEY CHECK(id = 1),
++                barcodes_json TEXT NOT NULL,
++                updated_at TEXT NOT NULL
++            );
++        """
++        for stmt in v2_ddl.split(";"):
++            s = stmt.strip()
++            if s:
++                conn.execute(s)
++
+     def _seed_defaults(self, conn: sqlite3.Connection, now_iso: str) -> None:
+         conn.execute(
+             "INSERT OR IGNORE INTO runtime_config(id, broadcast_mode, dry_run, updated_at) VALUES (1, 'strict', 0, ?)",
+
+--- a/omnisync/engine.py
++++ b/omnisync/engine.py
+@@ -12,6 +12,7 @@
+ from omnisync.mapping import MappingService
+ from omnisync.poller import PollerService
+ from omnisync.topology import TopologyError, TopologyManager
++from omnisync.whitelist import WhitelistDailyService
+ from omnisync.writer import BatchWriter, item_row_to_dict, task_row_to_dict
+ 
+ 
+@@ -20,7 +21,7 @@
+ 
+ 
+ class OmniSyncEngine:
+-    """Facade coordinating DB, topology, mapping, polling, broadcasting, and calibration."""
++    """Facade coordinating DB, topology, mapping, polling, broadcasting, calibration, and whitelist."""
+ 
+     def __init__(self, db_path: str, gateway_url: str, role: str = "prod") -> None:
+         self.role = (role or "prod").strip().lower()
+@@ -29,9 +30,10 @@
+         self.topology = TopologyManager(self.db)
+         self.mapping = MappingService(self.db, self.gateway)
+         self.poller = PollerService(self.db, self.gateway)
+-        self.broadcaster = BroadcasterService(self.db, self.gateway)
+-        self.calibration = CalibrationService(self.db, self.gateway)
+-        self.writer = BatchWriter(self.db, self.gateway)
++        self.broadcaster = BroadcasterService(self.db, self.gateway, role=self.role)
++        self.calibration = CalibrationService(self.db, self.gateway, role=self.role)
++        self.whitelist = WhitelistDailyService(self.db, self.gateway)
++        self.writer = BatchWriter(self.db, self.gateway, role=self.role)
+         self.recover_on_startup()
+ 
+     def close(self) -> None:
+@@ -49,15 +51,13 @@
+         if not inflight:
+             return
+         now_iso = ensure_utc_iso()
+-        # Use a short-timeout client for startup probe so server startup never stalls if gateway is offline
+         probe_gw = GatewayClient(self.gateway.base_url, timeout=2.0)
+-        probe_writer = BatchWriter(self.db, probe_gw)
++        probe_writer = BatchWriter(self.db, probe_gw, role=self.role)
+         for r in inflight:
+             tid = int(r["task_id"])
+             try:
+                 probe_writer.retry_or_recover_task(tid, now_iso, include_sending=True)
+             except Exception:
+-                # Leave for next broadcaster/retry run if gateway is not yet up
+                 pass
+ 
+     def get_overview(self) -> dict[str, Any]:
+@@ -109,7 +109,7 @@
+             elif job_id == "poll_capture":
+                 stats = self.poller.poll_capture(now_iso=ts)
+                 status = "ok"
+-                msg = f"captured={stats['captured_flows']}, queued={stats['events_queued']}, echo={stats['echo_suppressed']}"
++                msg = f"captured={stats['captured']}, echoSkipped={stats['echoSkipped']}, queued={stats['events_queued']}"
+             elif job_id == "broadcaster":
+                 stats = self.broadcaster.run(trigger=trig, budget_sec=budget_sec, now_iso=ts)
+                 if stats.get("task_id") is None:
+@@ -122,13 +122,21 @@
+                     status = "ok"
+                     msg = f"task={stats['task_id']} status={stats['status']}"
+             elif job_id == "full_calibration":
+-                stats = self.calibration.run(trigger=trig, now_iso=ts)
++                stats = self.calibration.run(trigger=trig, budget_sec=budget_sec, now_iso=ts)
+                 if int(stats.get("failed_count") or 0) > 0:
+                     status = "failed"
+                     msg = f"task={stats['task_id']} status={stats['status']}"
+                 else:
+                     status = "ok"
+-                    msg = f"task={stats['task_id']} status={stats['status']}"
++                    msg = f"task={stats['task_id']} written={stats['written']} unrun={stats['unrun']}"
++            elif job_id == "whitelist_daily":
++                stats = self.whitelist.run(now_iso=ts)
++                if stats.get("skipped"):
++                    status = "skipped"
++                    msg = str(stats.get("reason") or "skipped")
++                else:
++                    status = "ok"
++                    msg = f"added={stats['added']}, removed={stats['removed']}, currentCount={stats['currentCount']}"
+             else:
+                 raise NotFoundError(f"unknown job_id: {job_id}")
+         except (GatewayError, TopologyError, Exception) as exc:
+
+--- a/omnisync/mapping.py
++++ b/omnisync/mapping.py
+@@ -206,6 +206,55 @@
+             out.setdefault(str(r["parent_barcode"]), []).append(r)
+         return out
+ 
++    def get_effective_scope(self) -> set[str]:
++        """Return barcodes in effective sync scope (non-combo-parent with >=1 platform mapping)."""
++        rows = self.db.query_all(
++            """
++            SELECT barcode FROM sku_mapping
++            WHERE is_combo_parent = 0
++              AND (riverb_sku != '' OR swiftc_sku != '' OR cloudx_sku != '')
++              AND barcode NOT IN (SELECT DISTINCT parent_barcode FROM combo_relations)
++            """
++        )
++        return {str(r["barcode"]) for r in rows}
++
++    def set_attention(
++        self,
++        ack_key: str,
++        *,
++        signature: str,
++        severity: str,
++        title: str,
++        message: str,
++        count: int,
++        now_iso: str,
++    ) -> None:
++        rev = hashlib.sha256(signature.encode("utf-8")).hexdigest()[:12]
++        with self.db.transaction() as conn:
++            conn.execute(
++                """
++                INSERT INTO attention_state(
++                    ack_key, ack_revision, severity, title, message, count, active, updated_at
++                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
++                ON CONFLICT(ack_key) DO UPDATE SET
++                    ack_revision = excluded.ack_revision,
++                    severity = excluded.severity,
++                    title = excluded.title,
++                    message = excluded.message,
++                    count = excluded.count,
++                    active = 1,
++                    updated_at = excluded.updated_at
++                """,
++                (ack_key, rev, severity, title, message, int(count), now_iso),
++            )
++
++    def clear_attention(self, ack_key: str, now_iso: str) -> None:
++        with self.db.transaction() as conn:
++            conn.execute(
++                "UPDATE attention_state SET active = 0, updated_at = ? WHERE ack_key = ?",
++                (now_iso, ack_key),
++            )
++
+     def get_attention_list(self) -> list[dict[str, Any]]:
+         rows = self.db.query_all(
+             """
+
+--- a/omnisync/poller.py
++++ b/omnisync/poller.py
+@@ -1,5 +1,5 @@
+ # -*- coding: utf-8 -*-
+-"""Three-platform flow polling, cursor lag clamping, flow deduplication, and double echo suppression."""
++"""Three-platform flow polling, cursor lag clamping, UTC normalization, and double echo suppression."""
+ from __future__ import annotations
+ 
+ from datetime import timedelta
+@@ -23,6 +23,8 @@
+ class PollerService:
+     """Polls cloudx, riverb, swiftc flows and enqueues net broadcast events."""
+ 
++    SWIFTC_CAP_ACK_KEY = "swiftc-flow-capped"
++
+     def __init__(self, db: Database, gateway: GatewayClient) -> None:
+         self.db = db
+         self.gateway = gateway
+@@ -45,7 +47,6 @@
+         targets = self.topology.get_active_targets()
+         mappings = self.mapping.get_all_mappings()
+         combo_map = self.mapping.get_combo_map()
+-
+         sku_to_barcode = self._build_sku_lookup(mappings, combo_map)
+ 
+         cx_stores = [t["store_code"] for t in targets if t["platform"] == "cloudx"]
+@@ -55,11 +56,14 @@
+         stats: dict[str, Any] = {
+             "hard_end": to_iso(hard_end),
+             "captured_flows": 0,
++            "captured": 0,
+             "dedup_skipped": 0,
+             "echo_suppressed": 0,
++            "echoSkipped": 0,
+             "noise_skipped": 0,
+             "strict_skipped": 0,
+             "events_queued": 0,
++            "flowCapped": False,
+             "platforms": {},
+         }
+ 
+@@ -83,7 +87,22 @@
+             )
+             stats["platforms"]["swiftc"] = p_stat
+             self._merge_stats(stats, p_stat)
+-
++            if p_stat.get("flowCapped"):
++                stats["flowCapped"] = True
++                self.mapping.set_attention(
++                    self.SWIFTC_CAP_ACK_KEY,
++                    signature=f"swiftc-capped:{p_stat.get('cursor')}",
++                    severity="high",
++                    title="捷通单轮非回声流水触发采集上限",
++                    message=f"捷通单轮有效流水达到上限 {max_flows}，游标暂留 {p_stat.get('cursor')}",
++                    count=max_flows,
++                    now_iso=ts_iso,
++                )
++            else:
++                self.mapping.clear_attention(self.SWIFTC_CAP_ACK_KEY, ts_iso)
++
++        stats["captured"] = stats["captured_flows"]
++        stats["echoSkipped"] = stats["echo_suppressed"]
+         return stats
+ 
+     def _merge_stats(self, total: dict[str, Any], part: dict[str, Any]) -> None:
+@@ -112,6 +131,10 @@
+     def _get_cursor(self, platform: str) -> Any:
+         row = self.db.query_one("SELECT cursor_ts FROM poll_cursors WHERE platform = ?", (platform,))
+         return parse_iso(row["cursor_ts"]) if row else None
++
++    def _get_seen_set(self, platform: str) -> set[str]:
++        rows = self.db.query_all("SELECT flow_id FROM flow_seen WHERE platform = ?", (platform,))
++        return {str(r["flow_id"]) for r in rows}
+ 
+     def _poll_cloudx(
+         self,
+@@ -242,59 +265,121 @@
+         sku_to_barcode: dict[tuple[str, str], str],
+         now_iso: str,
+     ) -> dict[str, Any]:
++        """Poll swiftc day-by-day up to hard_end without counting echoes/seen flows against max_flows."""
+         prev_cursor = self._get_cursor("swiftc")
++        seen_existing = self._get_seen_set("swiftc")
++
++        collected_non_echo: list[dict[str, Any]] = []
++        pre_echo_rows: list[dict[str, Any]] = []
++        pre_dedup_skipped = 0
++        flow_capped = False
++        oldest_non_echo_dt: Any = None
++        target_end_dt = hard_end
++
+         if prev_cursor is None:
+-            left_dt = hard_end - timedelta(seconds=max(lookback_sec, 86400))
++            windows = [(hard_end - timedelta(seconds=max(lookback_sec, 86400)), hard_end)]
++        elif hard_end <= prev_cursor:
++            windows = [(prev_cursor - timedelta(seconds=lookback_sec), prev_cursor)]
++            target_end_dt = prev_cursor
+         else:
+-            left_dt = prev_cursor - timedelta(seconds=lookback_sec)
+-
+-        start_date = left_dt.strftime("%Y-%m-%d")
+-        end_date = hard_end.strftime("%Y-%m-%d")
+-
+-        flows: list[dict[str, Any]] = []
+-        truncated = False
+-        page = 1
+-        while len(flows) < max_flows:
+-            resp = self.gateway.swiftc_poll_flows(
+-                store_codes=store_codes,
+-                start_date=start_date,
+-                end_date=end_date,
+-                page=page,
+-                page_size=min(DEFAULT_PAGE_SIZE, max_flows - len(flows)),
+-            )
+-            batch = resp.get("flows") or []
+-            if not batch:
++            # Step day-by-day from prev_cursor's UTC day so end_date never jumps to a future day prematurely
++            windows = []
++            cur = prev_cursor
++            while cur <= hard_end:
++                day_end = cur.replace(hour=23, minute=59, second=59, microsecond=0)
++                w_end = min(day_end, hard_end)
++                w_left = cur - timedelta(seconds=lookback_sec)
++                windows.append((w_left, w_end))
++                if w_end >= hard_end:
++                    break
++                cur = day_end + timedelta(seconds=1)
++
++        completed_end_dt = prev_cursor
++        for w_left, w_end in windows:
++            start_date = w_left.strftime("%Y-%m-%d")
++            end_date = w_end.strftime("%Y-%m-%d")
++            if start_date > end_date:
++                start_date = end_date
++
++            page = 1
++            win_capped = False
++            while page <= 500:
++                resp = self.gateway.swiftc_poll_flows(
++                    store_codes=store_codes,
++                    start_date=start_date,
++                    end_date=end_date,
++                    page=page,
++                    page_size=DEFAULT_PAGE_SIZE,
++                )
++                batch = resp.get("flows") or []
++                if not batch:
++                    break
++                passed_left = False
++                for f in batch:
++                    f_dt = parse_iso(f.get("created_at"))
++                    if f_dt is not None and f_dt > w_end:
++                        continue
++                    if f_dt is not None and f_dt < w_left:
++                        passed_left = True
++                        break
++
++                    fid = str(f.get("flow_id") or "")
++                    if not fid:
++                        continue
++                    if fid in seen_existing:
++                        pre_dedup_skipped += 1
++                        continue
++                    seen_existing.add(fid)
++
++                    info = self._classify_flow("swiftc", f, sku_to_barcode)
++                    if info["is_echo_marker"]:
++                        # Echoes must NOT consume max_flows budget
++                        pre_echo_rows.append(f)
++                        continue
++
++                    collected_non_echo.append(f)
++                    if f_dt is not None and (oldest_non_echo_dt is None or f_dt < oldest_non_echo_dt):
++                        oldest_non_echo_dt = f_dt
++                    if len(collected_non_echo) >= max_flows:
++                        win_capped = True
++                        flow_capped = True
++                        break
++
++                has_more = bool(resp.get("has_more"))
++                if win_capped or passed_left or not has_more:
++                    break
++                page += 1
++
++            if win_capped:
++                target_end_dt = w_end
+                 break
+-            passed_left = False
+-            for f in batch:
+-                f_dt = parse_iso(f.get("created_at"))
+-                if f_dt is not None and f_dt < left_dt:
+-                    passed_left = True
+-                    continue
+-                flows.append(f)
+-                if len(flows) >= max_flows:
+-                    break
+-            has_more = bool(resp.get("has_more"))
+-            if passed_left or not has_more:
+-                break
+-            if len(flows) >= max_flows:
+-                truncated = True
+-                break
+-            page += 1
+-
+-        return self._process_and_commit_platform(
++            completed_end_dt = w_end
++
++        if flow_capped:
++            if oldest_non_echo_dt is not None and (prev_cursor is None or oldest_non_echo_dt >= prev_cursor):
++                new_cursor_override = min(oldest_non_echo_dt, target_end_dt)
++            else:
++                new_cursor_override = prev_cursor if prev_cursor is not None else target_end_dt
++        else:
++            new_cursor_override = completed_end_dt if completed_end_dt is not None else hard_end
++
++        res = self._process_and_commit_platform(
+             platform="swiftc",
+-            flows=flows,
++            flows=pre_echo_rows + collected_non_echo,
+             hard_end=hard_end,
+             prev_cursor=prev_cursor,
+-            truncated=truncated,
++            truncated=flow_capped,
+             is_descending=True,
+             broadcast_mode=broadcast_mode,
+             mappings=mappings,
+             combo_map=combo_map,
+             sku_to_barcode=sku_to_barcode,
+             now_iso=now_iso,
++            override_cursor=new_cursor_override,
+         )
++        res["dedup_skipped"] += pre_dedup_skipped
++        res["flowCapped"] = flow_capped
++        return res
+ 
+     def _classify_flow(
+         self,
+@@ -306,6 +391,9 @@
+         barcode = str(flow.get("barcode") or "").strip()
+         if not barcode and sku_id:
+             barcode = sku_to_barcode.get((platform, sku_id), "")
++
++        f_dt = parse_iso(flow.get("created_at"))
++        created_utc = to_iso(f_dt) if f_dt is not None else str(flow.get("created_at") or "")
+ 
+         if platform == "cloudx":
+             op = str(flow.get("operate_type") or "").strip().upper()
+@@ -330,7 +418,7 @@
+                 "is_sys_sale": op in ("SALE_OUT", "SALE_REFUND"),
+                 "is_marked_manual": "需要同步" in remark,
+                 "is_echo_marker": ("OMNISYNC:" in remark) or (operator == "omnisync_bot"),
+-                "created_at": str(flow.get("created_at") or ""),
++                "created_at": created_utc,
+             }
+ 
+         if platform == "riverb":
+@@ -348,10 +436,9 @@
+                 "is_sys_sale": biz in ("ORDER_SALE", "ORDER_REFUND"),
+                 "is_marked_manual": operator == "ai_sync",
+                 "is_echo_marker": (operator == "omnisync_bot") and ("OMNISYNC" in reason),
+-                "created_at": str(flow.get("created_at") or ""),
++                "created_at": created_utc,
+             }
+ 
+-        # swiftc: ignore untrusted pre_stock/stock, use change_num exclusively
+         ft_raw = flow.get("flow_type")
+         try:
+             ft = int(ft_raw) if ft_raw is not None else -1
+@@ -375,7 +462,7 @@
+             "is_sys_sale": ft in (1, 2),
+             "is_marked_manual": (operator == "ai_sync") or (op_uid_int == 80001),
+             "is_echo_marker": is_bot and (ft in (151, 203, 253)),
+-            "created_at": str(flow.get("created_at") or ""),
++            "created_at": created_utc,
+         }
+ 
+     def _process_and_commit_platform(
+@@ -392,8 +479,9 @@
+         combo_map: dict[str, list[dict[str, Any]]],
+         sku_to_barcode: dict[tuple[str, str], str],
+         now_iso: str,
++        override_cursor: Any = None,
+     ) -> dict[str, Any]:
+-        stat = {
++        stat: dict[str, Any] = {
+             "captured_flows": 0,
+             "dedup_skipped": 0,
+             "echo_suppressed": 0,
+@@ -408,7 +496,6 @@
+             for raw in flows:
+                 f_dt = parse_iso(raw.get("created_at"))
+                 if f_dt is not None and f_dt > hard_end:
+-                    # Strictly respect hard_end = now - SAFETY_LAG_SEC
+                     continue
+ 
+                 info = self._classify_flow(platform, raw, sku_to_barcode)
+@@ -424,15 +511,30 @@
+                     stat["dedup_skipped"] += 1
+                     continue
+ 
+-                stat["captured_flows"] += 1
+                 if f_dt is not None and (max_valid_dt is None or f_dt > max_valid_dt):
+                     max_valid_dt = f_dt
++
++                if info["is_echo_marker"]:
++                    ledger_row = conn.execute(
++                        """
++                        SELECT id FROM write_ledger
++                        WHERE platform = ? AND target_code = ? AND barcode = ? AND delta = ?
++                          AND dry_run = 0 AND consumed = 0
++                        ORDER BY id ASC LIMIT 1
++                        """,
++                        (platform, info["source_target"], info["barcode"], info["delta"]),
++                    ).fetchone()
++                    if ledger_row is not None:
++                        conn.execute("UPDATE write_ledger SET consumed = 1 WHERE id = ?", (ledger_row["id"],))
++                    stat["echo_suppressed"] += 1
++                    continue
++
++                stat["captured_flows"] += 1
+ 
+                 if info["is_noise"] or info["delta"] == 0 or not info["barcode"]:
+                     stat["noise_skipped"] += 1
+                     continue
+ 
+-                # Double echo suppression: Defense 1 (platform markers) + Defense 2 (write_ledger single consumption)
+                 ledger_row = conn.execute(
+                     """
+                     SELECT id FROM write_ledger
+@@ -443,18 +545,11 @@
+                     (platform, info["source_target"], info["barcode"], info["delta"]),
+                 ).fetchone()
+ 
+-                if info["is_echo_marker"]:
+-                    if ledger_row is not None:
+-                        conn.execute("UPDATE write_ledger SET consumed = 1 WHERE id = ?", (ledger_row["id"],))
+-                    stat["echo_suppressed"] += 1
+-                    continue
+-
+                 if ledger_row is not None:
+                     conn.execute("UPDATE write_ledger SET consumed = 1 WHERE id = ?", (ledger_row["id"],))
+                     stat["echo_suppressed"] += 1
+                     continue
+ 
+-                # Broadcast mode filter (strict vs legacy)
+                 if broadcast_mode == "strict" and not (info["is_sys_sale"] or info["is_marked_manual"]):
+                     stat["strict_skipped"] += 1
+                     continue
+@@ -491,8 +586,9 @@
+                     )
+                     stat["events_queued"] += 1
+ 
+-            # Advance cursor safely: never exceed hard_end, never regress
+-            if not truncated:
++            if override_cursor is not None:
++                new_cursor = override_cursor
++            elif not truncated:
+                 new_cursor = hard_end
+             elif not is_descending and max_valid_dt is not None:
+                 new_cursor = min(max_valid_dt, hard_end)
+@@ -501,10 +597,8 @@
+ 
+             if prev_cursor is not None and new_cursor < prev_cursor:
+                 new_cursor = prev_cursor
+-            if new_cursor > hard_end and prev_cursor is None:
+-                new_cursor = hard_end
+-            elif new_cursor > hard_end and prev_cursor is not None:
+-                new_cursor = max(prev_cursor, hard_end) if prev_cursor <= hard_end else prev_cursor
++            if new_cursor > hard_end:
++                new_cursor = hard_end if (prev_cursor is None or prev_cursor <= hard_end) else prev_cursor
+ 
+             new_cursor_iso = to_iso(new_cursor) or now_iso
+             conn.execute(
+
+--- /dev/null
++++ b/omnisync/whitelist.py
+@@ -0,0 +1,193 @@
++# -*- coding: utf-8 -*-
++"""Daily allowlist reconciliation (INC-04): 7d failure filter, 2-night removal, shrink guard, backup."""
++from __future__ import annotations
++
++from datetime import timedelta
++import json
++from typing import Any
++
++from gateway_sdk import GatewayClient
++from omnisync.config import (
++    ensure_utc_iso,
++    get_wl_daily_add_cap,
++    get_wl_shrink_pct,
++    parse_iso,
++)
++from omnisync.db import Database
++from omnisync.mapping import MappingService
++
++_ALREADY_EXISTS_MARKERS = ("商品编码已全部存在", "sku 已存在", "已存在", "already exists")
++
++
++def _is_already_exists_reason(reason: str) -> bool:
++    low = str(reason or "").lower()
++    return any(m in low for m in _ALREADY_EXISTS_MARKERS)
++
++
++class WhitelistDailyService:
++    """Safely expands and prunes allowed_write_barcodes once mapping_rebuild is ready."""
++
++    SHRINK_ACK_KEY = "wl-scope-shrink"
++
++    def __init__(self, db: Database, gateway: GatewayClient) -> None:
++        self.db = db
++        self.gateway = gateway
++        self.mapping = MappingService(db, gateway)
++
++    def run(self, *, now_iso: str | None = None) -> dict[str, Any]:
++        ts = now_iso or ensure_utc_iso()
++        now_dt = parse_iso(ts)
++        assert now_dt is not None
++        today_date = now_dt.date()
++        today_str = today_date.isoformat()
++
++        # 1. Pre-condition: mapping_rebuild must have succeeded on the same UTC natural day
++        mr = self.db.get_job_state("mapping_rebuild")
++        mr_dt = parse_iso(mr["last_run_at"]) if (mr and mr.get("last_run_at")) else None
++        if mr is None or mr.get("last_status") != "ok" or mr_dt is None or mr_dt.date() != today_date:
++            return {
++                "skipped": True,
++                "reason": "mapping_rebuild_not_ready_today",
++                "added": 0,
++                "removed": 0,
++                "backlog": 0,
++                "scopeSize": 0,
++                "qualifiedPool": 0,
++                "currentCount": self.db.get_allowlist()["count"],
++                "shrinkTriggered": False,
++            }
++
++        # 2. Effective non-combo sync scope
++        scope_set = self.mapping.get_effective_scope()
++        scope_size = len(scope_set)
++
++        # 3. Exclude barcodes with genuine write failures in the last 7 UTC natural days
++        cutoff_date = today_date - timedelta(days=7)
++        failed_rows = self.db.query_all(
++            "SELECT barcode, reason, COALESCE(updated_at, attempt_at) AS ts FROM task_items WHERE status = 'failed'"
++        )
++        failed_7d: set[str] = set()
++        for r in failed_rows:
++            if _is_already_exists_reason(str(r.get("reason") or "")):
++                continue
++            r_dt = parse_iso(r.get("ts"))
++            if r_dt is not None and cutoff_date <= r_dt.date() <= today_date:
++                failed_7d.add(str(r["barcode"]))
++            elif r_dt is None:
++                # Fallback: check parent task created_at if item timestamp absent
++                failed_7d.add(str(r["barcode"]))
++
++        qualified_pool = scope_set - failed_7d
++
++        # 4. Load current allowlist, pending removals, and healthy scope baseline
++        current_wl = self.db.get_allowlist_set()
++        pending_rows = self.db.query_all("SELECT barcode, first_seen_date FROM wl_pending_removals")
++        pending = {str(r["barcode"]): str(r["first_seen_date"]) for r in pending_rows}
++        prev_baseline_raw = self.db.get_meta("wl_scope_baseline")
++        prev_baseline = int(prev_baseline_raw) if prev_baseline_raw is not None else None
++
++        shrink_pct = get_wl_shrink_pct()
++        shrink_triggered = bool(
++            prev_baseline is not None
++            and prev_baseline > 0
++            and scope_size < prev_baseline * (1.0 - shrink_pct)
++        )
++
++        # Removal candidates ONLY compare against effective scope_set (never qualified_pool!)
++        removal_candidates = current_wl - scope_set
++        removed: list[str] = []
++        new_pending: dict[str, str] = {}
++
++        if shrink_triggered:
++            # Pause all removals; clear pending mark only for items that returned to scope_set
++            for bc, first_seen in pending.items():
++                if bc in removal_candidates:
++                    new_pending[bc] = first_seen
++        else:
++            for bc in sorted(removal_candidates):
++                first_seen = pending.get(bc)
++                if first_seen and first_seen < today_str:
++                    removed.append(bc)
++                else:
++                    new_pending[bc] = first_seen or today_str
++
++        # 5. Daily additions (not blocked by shrink guard)
++        add_cap = get_wl_daily_add_cap()
++        add_candidates = sorted(qualified_pool - current_wl)
++        added = add_candidates[:add_cap]
++        backlog = max(0, len(add_candidates) - len(added))
++
++        final_wl = sorted((current_wl - set(removed)) | set(added))
++        backup_json = json.dumps(sorted(current_wl), ensure_ascii=False)
++
++        # 6. Backup + atomic update + read-back verification
++        with self.db.transaction() as conn:
++            conn.execute(
++                """
++                INSERT INTO wl_backup(id, barcodes_json, updated_at) VALUES (1, ?, ?)
++                ON CONFLICT(id) DO UPDATE SET barcodes_json = excluded.barcodes_json, updated_at = excluded.updated_at
++                """,
++                (backup_json, ts),
++            )
++            conn.execute("DELETE FROM write_allowlist")
++            for bc in final_wl:
++                conn.execute(
++                    "INSERT INTO write_allowlist(barcode, updated_at, operator) VALUES (?, ?, 'whitelist_daily')",
++                    (bc, ts),
++                )
++            conn.execute(
++                "UPDATE allowlist_meta SET updated_at = ?, operator = 'whitelist_daily' WHERE id = 1",
++                (ts,),
++            )
++            conn.execute("DELETE FROM wl_pending_removals")
++            for bc, f_date in sorted(new_pending.items()):
++                conn.execute(
++                    "INSERT INTO wl_pending_removals(barcode, first_seen_date, updated_at) VALUES (?, ?, ?)",
++                    (bc, f_date, ts),
++                )
++            if not shrink_triggered:
++                conn.execute(
++                    """
++                    INSERT INTO kv_meta(key, value, updated_at) VALUES ('wl_scope_baseline', ?, ?)
++                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
++                    """,
++                    (str(scope_size), ts),
++                )
++
++        readback = self.db.get_allowlist()["barcodes"]
++        if set(readback) != set(final_wl):
++            # Rollback from backup if read-back diverges
++            restored = json.loads(backup_json)
++            with self.db.transaction() as conn:
++                conn.execute("DELETE FROM write_allowlist")
++                for bc in restored:
++                    conn.execute(
++                        "INSERT INTO write_allowlist(barcode, updated_at, operator) VALUES (?, ?, 'whitelist_rollback')",
++                        (bc, ts),
++                    )
++            raise RuntimeError("whitelist readback verification failed; restored from backup")
++
++        if shrink_triggered:
++            self.mapping.set_attention(
++                self.SHRINK_ACK_KEY,
++                signature=f"wl-shrink:{prev_baseline}->{scope_size}",
++                severity="high",
++                title="有效同步范围异常萎缩，已暂停白名单移除",
++                message=f"当晨有效范围 {scope_size} 较健康基线 {prev_baseline} 缩水超 {shrink_pct * 100:.1f}%",
++                count=max(0, int(prev_baseline or 0) - scope_size),
++                now_iso=ts,
++            )
++        else:
++            self.mapping.clear_attention(self.SHRINK_ACK_KEY, ts)
++
++        return {
++            "skipped": False,
++            "added": len(added),
++            "removed": len(removed),
++            "backlog": backlog,
++            "scopeSize": scope_size,
++            "qualifiedPool": len(qualified_pool),
++            "currentCount": len(readback),
++            "shrinkTriggered": shrink_triggered,
++            "pendingCount": len(new_pending),
++        }
+
+--- a/omnisync/writer.py
++++ b/omnisync/writer.py
+@@ -1,10 +1,11 @@
+ # -*- coding: utf-8 -*-
+-"""Shared batched write engine, 504/timeout upstream reconciliation, and crash recovery."""
++"""Shared batched write engine, value sanitization, chunk bisection, 504 reconciliation, and role guard."""
+ from __future__ import annotations
+ 
+ from datetime import timedelta
++from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+ import sqlite3
+-from typing import Any
++from typing import Any, Callable
+ 
+ from gateway_sdk import GatewayClient, GatewayError
+ from omnisync.config import (
+@@ -15,14 +16,87 @@
+ )
+ from omnisync.db import Database
+ 
++SWIFTC_MAX_BULK_SKUS = 40
++SWIFTC_MAX_BULK_CHARS = 950
++SWIFTC_BULK_PAGE_SIZE = 50
++REREAD_MAX_RETRIES = 2
++
++_NON_RETRYABLE_REREAD_KEYS = (
++    "请重新登录",
++    "数据格式不正确",
++    "库存不足",
++    "批次品",
++    "forbidden",
++    "unauthorized",
++    "poison_chunk",
++)
++
++_RETRYABLE_REREAD_KEYS = (
++    "connecterror",
++    "readerror",
++    "remoteprotocolerror",
++    "timeout",
++    "timed out",
++    "超时",
++    "playwright",
++)
++
++
++def is_batch_flag(value: Any) -> bool:
++    """Dynamically check whether a warehouse SKU has batch/expiry management enabled."""
++    if isinstance(value, bool):
++        return value
++    if isinstance(value, (int, float)):
++        return int(value) == 1
++    if isinstance(value, str):
++        return value.strip().lower() in ("是", "1", "true", "yes", "y", "t")
++    return False
++
++
++def clamp_and_round_riverb_qty(raw_value: Any, *, min_qty: int = 0, max_qty: int = 99999) -> int:
++    """Reject bool/NaN/Inf, clamp to [0, 99999] FIRST, then ROUND_HALF_UP to int."""
++    if isinstance(raw_value, bool) or raw_value is None:
++        raise ValueError(f"invalid quantity value: {raw_value!r}")
++    try:
++        dec = raw_value if isinstance(raw_value, Decimal) else Decimal(str(raw_value).strip())
++    except (InvalidOperation, ValueError) as exc:
++        raise ValueError(f"unparseable quantity value: {raw_value!r}") from exc
++    if not dec.is_finite():
++        raise ValueError(f"non-finite quantity value: {raw_value!r}")
++    clamped = max(Decimal(min_qty), min(Decimal(max_qty), dec))
++    return int(clamped.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
++
++
++def _to_decimal(raw_value: Any) -> Decimal:
++    if isinstance(raw_value, bool) or raw_value is None:
++        raise ValueError(f"invalid numeric value: {raw_value!r}")
++    dec = raw_value if isinstance(raw_value, Decimal) else Decimal(str(raw_value).strip())
++    if not dec.is_finite():
++        raise ValueError(f"non-finite numeric value: {raw_value!r}")
++    return dec
++
++
++def is_reread_retryable(err: GatewayError) -> bool:
++    """Return True only for transient channel jitter; zero retries for 4xx/auth/business errors."""
++    msg = err.message.lower()
++    if err.status in (400, 401, 403, 404):
++        return False
++    if err.kind in ("structural", "business", "auth"):
++        return False
++    if any(k in msg for k in _NON_RETRYABLE_REREAD_KEYS):
++        return False
++    if err.status in (500, 502, 503, 504, 599) or err.kind == "transient":
++        return True
++    return any(k in msg for k in _RETRYABLE_REREAD_KEYS)
++
+ 
+ def _is_unknown_receipt_error(err: GatewayError) -> bool:
+     if err.status in (502, 503, 504, 599):
+         return True
+-    if err.kind == "transient":
++    if err.kind in ("transient", "uncertain_receipt"):
+         return True
+     msg = err.message.lower()
+-    return "504" in msg or "timeout" in msg or "timed out" in msg or "connect" in msg
++    return "504" in msg or "timeout" in msg or "timed out" in msg or "connect" in msg or "uncertain" in msg
+ 
+ 
+ def recompute_task_summary(conn: sqlite3.Connection, task_id: int, now_iso: str) -> dict[str, Any]:
+@@ -61,6 +135,40 @@
+     )
+     row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+     return task_row_to_dict(dict(row))
++
++
++def compute_task_item_stats(conn: sqlite3.Connection, task_id: int) -> dict[str, int]:
++    """Compute mutually-exclusive item stats: written, dry, failed, skipped, batchSkipped."""
++    rows = conn.execute(
++        "SELECT status, dry_run, reason FROM task_items WHERE task_id = ?",
++        (task_id,),
++    ).fetchall()
++    written = 0
++    dry = 0
++    failed = 0
++    skipped = 0
++    batch_skipped = 0
++    for r in rows:
++        st = r["status"]
++        if st == "success":
++            if int(r["dry_run"]) == 1:
++                dry += 1
++            else:
++                written += 1
++        elif st == "failed":
++            failed += 1
++        elif st == "skipped":
++            if str(r["reason"] or "") == "batch_managed":
++                batch_skipped += 1
++            else:
++                skipped += 1
++    return {
++        "written": written,
++        "dry": dry,
++        "failed": failed,
++        "skipped": skipped,
++        "batchSkipped": batch_skipped,
++    }
+ 
+ 
+ def task_row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
+@@ -133,9 +241,35 @@
+ class BatchWriter:
+     """Executes batched writes across platforms with pre-persisted intent and 504 reconciliation."""
+ 
+-    def __init__(self, db: Database, gateway: GatewayClient) -> None:
++    def __init__(self, db: Database, gateway: GatewayClient, *, role: str = "prod") -> None:
+         self.db = db
+         self.gateway = gateway
++        self.role = (role or "prod").strip().lower()
++
++    def _is_dev_role(self) -> bool:
++        return self.role == "dev"
++
++    def _assert_writes_allowed(self) -> None:
++        if self._is_dev_role():
++            raise RuntimeError("structural block: real platform writes are forbidden when OMNISYNC_ROLE=dev")
++
++    def _reread_with_retry(
++        self,
++        fn: Callable[[], dict[str, Any]],
++        *,
++        max_retries: int = REREAD_MAX_RETRIES,
++    ) -> tuple[dict[str, Any], int, int]:
++        """Call fn() with bounded retries on transient errors only. Returns (resp, retries_used, retry_ok)."""
++        retries = 0
++        while True:
++            try:
++                resp = fn()
++                return resp, retries, (1 if retries > 0 else 0)
++            except GatewayError as e:
++                if retries < max_retries and is_reread_retryable(e):
++                    retries += 1
++                    continue
++                raise RereadExhaustedError(e, retries) from e
+ 
+     def execute_target_batch(
+         self,
+@@ -146,20 +280,21 @@
+         items: list[dict[str, Any]],
+         mode: str,
+         now_iso: str,
+-    ) -> None:
++    ) -> dict[str, int]:
+         """Execute batched read+write for items sharing one (platform, target_code).
+ 
+-        mode: 'broadcast' (delta-based) or 'calibration' (has snapshot_cur and base_qty).
++        Returns {"rereadRetried": int, "rereadRetryOk": int}.
+         """
+         if not items:
+-            return
++            return {"rereadRetried": 0, "rereadRetryOk": 0}
+ 
+         if platform == "riverb":
+-            self._exec_riverb_target(task_id, target_code, items, mode, now_iso)
+-        elif platform == "swiftc":
+-            self._exec_swiftc_target(task_id, target_code, items, mode, now_iso)
+-        elif platform == "cloudx":
+-            self._exec_cloudx_target(task_id, target_code, items, mode, now_iso)
++            return self._exec_riverb_target(task_id, target_code, items, mode, now_iso)
++        if platform == "swiftc":
++            return self._exec_swiftc_target(task_id, target_code, items, mode, now_iso)
++        if platform == "cloudx":
++            return self._exec_cloudx_target(task_id, target_code, items, mode, now_iso)
++        return {"rereadRetried": 0, "rereadRetryOk": 0}
+ 
+     def _exec_riverb_target(
+         self,
+@@ -168,50 +303,74 @@
+         items: list[dict[str, Any]],
+         mode: str,
+         now_iso: str,
+-    ) -> None:
++    ) -> dict[str, int]:
+         sku_ids = [str(it["sku_id"]) for it in items if it.get("sku_id")]
++        reread_retried = 0
++        reread_retry_ok = 0
+         try:
+-            read_resp = self.gateway.riverb_read_stock(warehouse_code, sku_ids)
+-        except GatewayError as e:
++            read_resp, reread_retried, reread_retry_ok = self._reread_with_retry(
++                lambda: self.gateway.riverb_read_stock(warehouse_code, sku_ids)
++            )
++        except RereadExhaustedError as rexc:
++            reread_retried = rexc.retries
++            e = rexc.error
+             err_msg = f"reread_failed:{e.status}:{e.message}" if mode == "calibration" else f"read_failed:{e.status}:{e.message}"
+             self._mark_items_failed(items, err_msg, unknown_receipt=False, now_iso=now_iso)
+-            return
+-
+-        stock_by_sku = {str(r["sku_id"]): int(r["qty"]) for r in (read_resp.get("items") or []) if r.get("sku_id")}
++            return {"rereadRetried": reread_retried, "rereadRetryOk": 0}
++
++        rec_by_sku = {str(r["sku_id"]): r for r in (read_resp.get("items") or []) if r.get("sku_id")}
+         to_write: list[dict[str, Any]] = []
+         dry_items: list[dict[str, Any]] = []
+         skipped_items: list[tuple[dict[str, Any], str]] = []
++        invalid_items: list[tuple[dict[str, Any], str]] = []
+ 
+         for it in items:
+             sku_id = str(it["sku_id"])
+-            if sku_id not in stock_by_sku:
++            if sku_id not in rec_by_sku:
+                 skipped_items.append((it, "no_warehouse_archive"))
+                 continue
+-            cur_qty = stock_by_sku[sku_id]
+-            if mode == "calibration":
+-                snap_cur = int(it["snapshot_cur"])
+-                base_qty = int(it["base_qty"])
+-                target_qty = base_qty + (cur_qty - snap_cur)
+-                delta = target_qty - cur_qty
+-            else:
+-                delta = int(it["delta"])
+-                target_qty = cur_qty + delta
+-            if delta == 0:
++            rec = rec_by_sku[sku_id]
++            # Dynamic batch-managed filter (never cached locally) BEFORE rounding/stats
++            if is_batch_flag(rec.get("is_batch_managed")):
++                skipped_items.append((it, "batch_managed"))
++                continue
++
++            try:
++                cur_dec = _to_decimal(rec.get("qty"))
++                if mode == "calibration":
++                    snap_dec = _to_decimal(it["snapshot_cur"])
++                    base_dec = _to_decimal(it["base_qty"])
++                    raw_target = base_dec + (cur_dec - snap_dec)
++                else:
++                    raw_target = cur_dec + Decimal(int(it["delta"]))
++                target_qty = clamp_and_round_riverb_qty(raw_target)
++                cur_int = int(cur_dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
++                delta = target_qty - cur_int
++            except ValueError as ve:
++                invalid_items.append((it, f"invalid_qty:{ve}"))
++                continue
++
++            if cur_dec == Decimal(target_qty):
+                 skipped_items.append((it, "already_aligned" if mode == "calibration" else "net_delta_zero"))
+                 continue
+ 
+             enriched = dict(it)
+-            enriched["pre_qty"] = cur_qty
++            enriched["pre_qty"] = cur_int
+             enriched["target_qty"] = target_qty
+             enriched["delta"] = delta
+-            if int(it["dry_run"]) == 1:
++            if self._is_dev_role() or int(it["dry_run"]) == 1:
++                enriched["dry_run"] = 1
+                 dry_items.append(enriched)
+             else:
+                 to_write.append(enriched)
+ 
+         self._commit_skipped(skipped_items, now_iso)
++        for it, err in invalid_items:
++            self._mark_items_failed([it], err, unknown_receipt=False, now_iso=now_iso)
+         self._commit_dry_run("riverb", warehouse_code, task_id, dry_items, now_iso)
+ 
++        if to_write:
++            self._assert_writes_allowed()
+         for idx in range(0, len(to_write), RIVERB_WRITE_BATCH_LIMIT):
+             chunk = to_write[idx : idx + RIVERB_WRITE_BATCH_LIMIT]
+             write_tag = f"OMNISYNC:T{task_id}:RB:{idx // RIVERB_WRITE_BATCH_LIMIT}"
+@@ -242,6 +401,65 @@
+                 prefix = "unknown_receipt" if unk else "gateway_error"
+                 self._mark_items_failed(chunk, f"{prefix}:{e.status}:{e.message}", unknown_receipt=unk, now_iso=now_iso)
+ 
++        return {"rereadRetried": reread_retried, "rereadRetryOk": reread_retry_ok}
++
++    def _chunk_swiftc_skus(self, sku_ids: list[str]) -> list[list[str]]:
++        chunks: list[list[str]] = []
++        cur: list[str] = []
++        cur_chars = 0
++        for s in sku_ids:
++            add_chars = len(s) + (1 if cur else 0)
++            if cur and (len(cur) >= SWIFTC_MAX_BULK_SKUS or cur_chars + add_chars > SWIFTC_MAX_BULK_CHARS):
++                chunks.append(cur)
++                cur = [s]
++                cur_chars = len(s)
++            else:
++                cur.append(s)
++                cur_chars += add_chars
++        if cur:
++            chunks.append(cur)
++        return chunks
++
++    def _read_swiftc_with_bisect(
++        self,
++        store_code: str,
++        sku_ids: list[str],
++    ) -> tuple[dict[str, dict[str, Any]], dict[str, str], int, int]:
++        """Read swiftc SKUs in compliant chunks, bisecting 400 poison chunks while failing 503 chunks cleanly."""
++        found: dict[str, dict[str, Any]] = {}
++        failed_skus: dict[str, str] = {}
++        retried = 0
++        retry_ok = 0
++
++        def _fetch_chunk(chunk: list[str]) -> None:
++            nonlocal retried, retry_ok
++            try:
++                resp, r_cnt, ok_cnt = self._reread_with_retry(
++                    lambda: self.gateway.swiftc_bulk_read(store_code, chunk, page_size=SWIFTC_BULK_PAGE_SIZE)
++                )
++                retried += r_cnt
++                retry_ok += ok_cnt
++                for rec in (resp.get("items") or []):
++                    if rec.get("sku_id"):
++                        found[str(rec["sku_id"])] = rec
++            except RereadExhaustedError as rexc:
++                retried += rexc.retries
++                e = rexc.error
++                if e.status == 400 or e.kind == "structural":
++                    if len(chunk) > 1:
++                        mid = len(chunk) // 2
++                        _fetch_chunk(chunk[:mid])
++                        _fetch_chunk(chunk[mid:])
++                        return
++                    failed_skus[chunk[0]] = f"poison_sku:{e.status}:{e.message}"
++                else:
++                    for s in chunk:
++                        failed_skus[s] = f"read_failed:{e.status}:{e.message}"
++
++        for ch in self._chunk_swiftc_skus(sku_ids):
++            _fetch_chunk(ch)
++        return found, failed_skus, retried, retry_ok
++
+     def _exec_swiftc_target(
+         self,
+         task_id: int,
+@@ -249,31 +467,30 @@
+         items: list[dict[str, Any]],
+         mode: str,
+         now_iso: str,
+-    ) -> None:
++    ) -> dict[str, int]:
+         sku_ids = [str(it["sku_id"]) for it in items if it.get("sku_id")]
+-        try:
+-            read_resp = self.gateway.swiftc_bulk_read(store_code, sku_ids)
+-        except GatewayError as e:
+-            err_msg = f"reread_failed:{e.status}:{e.message}" if mode == "calibration" else f"read_failed:{e.status}:{e.message}"
+-            self._mark_items_failed(items, err_msg, unknown_receipt=False, now_iso=now_iso)
+-            return
+-
+-        stock_by_sku = {str(r["sku_id"]): r for r in (read_resp.get("items") or []) if r.get("sku_id")}
++        stock_by_sku, failed_skus, reread_retried, reread_retry_ok = self._read_swiftc_with_bisect(store_code, sku_ids)
++
+         to_write: list[dict[str, Any]] = []
+         dry_items: list[dict[str, Any]] = []
+         skipped_items: list[tuple[dict[str, Any], str]] = []
++        failed_items: list[tuple[dict[str, Any], str]] = []
+ 
+         for it in items:
+             sku_id = str(it["sku_id"])
++            if sku_id in failed_skus:
++                failed_items.append((it, failed_skus[sku_id]))
++                continue
+             if sku_id not in stock_by_sku:
++                # Only mark skipped when the chunk returned HTTP 200 without this SKU
+                 skipped_items.append((it, "no_store_archive"))
+                 continue
+             rec = stock_by_sku[sku_id]
+-            cur_qty = int(rec["qty"])
++            cur_qty = int(round(float(rec["qty"])))
+             spu_id = str(it.get("spu_id") or rec.get("spu_id") or "")
+             if mode == "calibration":
+-                snap_cur = int(it["snapshot_cur"])
+-                base_qty = int(it["base_qty"])
++                snap_cur = int(round(float(it["snapshot_cur"])))
++                base_qty = int(round(float(it["base_qty"])))
+                 target_qty = base_qty + (cur_qty - snap_cur)
+                 delta = target_qty - cur_qty
+             else:
+@@ -288,15 +505,19 @@
+             enriched["pre_qty"] = cur_qty
+             enriched["target_qty"] = target_qty
+             enriched["delta"] = delta
+-            if int(it["dry_run"]) == 1:
++            if self._is_dev_role() or int(it["dry_run"]) == 1:
++                enriched["dry_run"] = 1
+                 dry_items.append(enriched)
+             else:
+                 to_write.append(enriched)
+ 
+         self._commit_skipped(skipped_items, now_iso)
++        for it, err in failed_items:
++            self._mark_items_failed([it], err, unknown_receipt=False, now_iso=now_iso)
+         self._commit_dry_run("swiftc", store_code, task_id, dry_items, now_iso)
+ 
+         if to_write:
++            self._assert_writes_allowed()
+             write_tag = f"OMNISYNC:T{task_id}:SC:0"
+             self._mark_sending(to_write, write_tag, now_iso)
+             rows = [
+@@ -326,6 +547,8 @@
+                 prefix = "unknown_receipt" if unk else "gateway_error"
+                 self._mark_items_failed(to_write, f"{prefix}:{e.status}:{e.message}", unknown_receipt=unk, now_iso=now_iso)
+ 
++        return {"rereadRetried": reread_retried, "rereadRetryOk": reread_retry_ok}
++
+     def _exec_cloudx_target(
+         self,
+         task_id: int,
+@@ -333,15 +556,21 @@
+         items: list[dict[str, Any]],
+         mode: str,
+         now_iso: str,
+-    ) -> None:
++    ) -> dict[str, int]:
+         stock_by_sku: dict[str, int] | None = None
++        reread_retried = 0
++        reread_retry_ok = 0
+         try:
+-            read_resp = self.gateway.cloudx_read_stock(store_code)
+-            stock_by_sku = {str(r["sku_id"]): int(r["qty"]) for r in (read_resp.get("items") or []) if r.get("sku_id")}
+-        except GatewayError as e:
++            read_resp, reread_retried, reread_retry_ok = self._reread_with_retry(
++                lambda: self.gateway.cloudx_read_stock(store_code)
++            )
++            stock_by_sku = {str(r["sku_id"]): int(round(float(r["qty"]))) for r in (read_resp.get("items") or []) if r.get("sku_id")}
++        except RereadExhaustedError as rexc:
++            reread_retried = rexc.retries
+             if mode == "calibration":
++                e = rexc.error
+                 self._mark_items_failed(items, f"read_failed:{e.status}:{e.message}", unknown_receipt=False, now_iso=now_iso)
+-                return
++                return {"rereadRetried": reread_retried, "rereadRetryOk": 0}
+             stock_by_sku = None
+ 
+         to_write: list[dict[str, Any]] = []
+@@ -355,7 +584,7 @@
+                 if cur_qty is None:
+                     skipped_items.append((it, "no_store_archive"))
+                     continue
+-                base_qty = int(it["base_qty"])
++                base_qty = int(round(float(it["base_qty"])))
+                 delta = base_qty - cur_qty
+                 target_qty: int | None = base_qty
+             else:
+@@ -369,7 +598,8 @@
+             enriched["pre_qty"] = cur_qty
+             enriched["target_qty"] = target_qty
+             enriched["delta"] = delta
+-            if int(it["dry_run"]) == 1:
++            if self._is_dev_role() or int(it["dry_run"]) == 1:
++                enriched["dry_run"] = 1
+                 dry_items.append(enriched)
+             else:
+                 to_write.append(enriched)
+@@ -378,6 +608,7 @@
+         self._commit_dry_run("cloudx", store_code, task_id, dry_items, now_iso)
+ 
+         if to_write:
++            self._assert_writes_allowed()
+             write_tag = f"OMNISYNC:T{task_id}:CX:0"
+             self._mark_sending(to_write, write_tag, now_iso)
+             rows = [
+@@ -406,6 +637,8 @@
+                 prefix = "unknown_receipt" if unk else "gateway_error"
+                 self._mark_items_failed(to_write, f"{prefix}:{e.status}:{e.message}", unknown_receipt=unk, now_iso=now_iso)
+ 
++        return {"rereadRetried": reread_retried, "rereadRetryOk": reread_retry_ok}
++
+     def _commit_skipped(self, skipped_items: list[tuple[dict[str, Any], str]], now_iso: str) -> None:
+         if not skipped_items:
+             return
+@@ -432,7 +665,7 @@
+                     """
+                     UPDATE task_items
+                     SET status = 'success', reason = 'dry_run', pre_qty = ?, target_qty = ?,
+-                        delta = ?, unknown_receipt = 0, updated_at = ?
++                        delta = ?, dry_run = 1, unknown_receipt = 0, updated_at = ?
+                     WHERE item_id = ?
+                     """,
+                     (it.get("pre_qty"), it.get("target_qty"), int(it["delta"]), now_iso, it["item_id"]),
+@@ -540,7 +773,6 @@
+                         (err_msg, now_iso, it["item_id"]),
+                     )
+                 else:
+-                    # Row omitted from row_results
+                     conn.execute(
+                         "UPDATE task_items SET status = 'failed', reason = 'missing_row_result', unknown_receipt = 1, updated_at = ? WHERE item_id = ?",
+                         (now_iso, it["item_id"]),
+@@ -548,7 +780,7 @@
+ 
+     def retry_or_recover_task(self, task_id: int, now_iso: str, include_sending: bool = False) -> dict[str, Any]:
+         """Reconcile unknown-receipt / interrupted items upstream before retrying failed ones."""
+-        statuses = ("failed", "sending") if include_sending else ("failed",)
++        statuses = ("failed", "sending", "queued") if include_sending else ("failed",)
+         placeholders = ",".join("?" for _ in statuses)
+         items = self.db.query_all(
+             f"SELECT * FROM task_items WHERE task_id = ? AND status IN ({placeholders}) ORDER BY item_id ASC",
+@@ -581,9 +813,6 @@
+         assert now_dt is not None
+ 
+         need_verify = [it for it in items if int(it.get("unknown_receipt") or 0) == 1 or it["status"] == "sending"]
+-        direct_retry = [it for it in items if it not in need_verify]
+-
+-        # Read upstream stock and recent flows to verify whether unknown-receipt writes already landed
+         cur_stock: dict[str, int] | None = None
+         flows: list[dict[str, Any]] = []
+         sku_ids = [str(it["sku_id"]) for it in items if it.get("sku_id")]
+@@ -625,9 +854,6 @@
+         if not remaining:
+             return
+ 
+-        # Re-execute remaining items safely
+-        # For items that never got pre_qty/target_qty (e.g. earlier read failed), or delta broadcasts,
+-        # delegate through execute_target_batch in broadcast mode when pre_qty is missing or broadcast type.
+         task_row = self.db.query_one("SELECT type FROM tasks WHERE task_id = ?", (task_id,))
+         task_type = str(task_row["type"]) if task_row else "broadcast"
+ 
+@@ -642,13 +868,9 @@
+             )
+             return
+ 
+-        # Calibration retry: if item already computed target_qty (and not missing pre_qty), write it;
+-        # otherwise if pre_qty is missing, we can't safely use stale snapshot without current read!
+         ready_items = [it for it in remaining if it.get("target_qty") is not None and it.get("pre_qty") is not None]
+         incomplete_items = [it for it in remaining if it not in ready_items]
+         if incomplete_items:
+-            # Refresh base_qty/cur_qty via broadcast-style delta? No, calibration needs base_qty!
+-            # Mark as failed if original snapshot read failed without base snapshot, unless we re-read base.
+             self._retry_calibration_incomplete(task_id, platform, target_code, incomplete_items, now_iso)
+         if ready_items:
+             self._write_prepared_abs_or_delta(task_id, platform, target_code, ready_items, now_iso)
+@@ -661,7 +883,6 @@
+         items: list[dict[str, Any]],
+         now_iso: str,
+     ) -> None:
+-        # Read current stock and base stock to compute drift-safe target_qty
+         base_row = self.db.query_one("SELECT store_code, warehouse_code FROM store_groups WHERE is_base = 1 LIMIT 1")
+         if not base_row:
+             self._mark_items_failed(items, "reread_failed:no_base_store", unknown_receipt=False, now_iso=now_iso)
+@@ -672,7 +893,7 @@
+         except GatewayError as e:
+             self._mark_items_failed(items, f"reread_failed:{e.status}:{e.message}", unknown_receipt=False, now_iso=now_iso)
+             return
+-        base_by_bc = {str(r["barcode"]): int(r["qty"]) for r in (base_resp.get("items") or []) if r.get("barcode")}
++        base_by_bc = {str(r["barcode"]): _to_decimal(r["qty"]) for r in (base_resp.get("items") or []) if r.get("barcode")}
+         cur_stock = self._safe_read_stock(platform, target_code, [str(it["sku_id"]) for it in items])
+         if cur_stock is None:
+             self._mark_items_failed(items, "reread_failed:target_read_error", unknown_receipt=False, now_iso=now_iso)
+@@ -689,7 +910,7 @@
+                 skipped.append((it, "no_warehouse_archive"))
+                 continue
+             cur_qty = cur_stock[sku_id]
+-            target_qty = base_by_bc[bc]
++            target_qty = clamp_and_round_riverb_qty(base_by_bc[bc]) if platform == "riverb" else int(base_by_bc[bc])
+             delta = target_qty - cur_qty
+             if delta == 0:
+                 skipped.append((it, "already_aligned"))
+@@ -711,11 +932,19 @@
+         items: list[dict[str, Any]],
+         now_iso: str,
+     ) -> None:
+-        dry_items = [it for it in items if int(it["dry_run"]) == 1]
+-        real_items = [it for it in items if int(it["dry_run"]) == 0]
++        dry_items = []
++        real_items = []
++        for it in items:
++            if self._is_dev_role() or int(it["dry_run"]) == 1:
++                c = dict(it)
++                c["dry_run"] = 1
++                dry_items.append(c)
++            else:
++                real_items.append(it)
+         self._commit_dry_run(platform, target_code, task_id, dry_items, now_iso)
+         if not real_items:
+             return
++        self._assert_writes_allowed()
+         if platform == "riverb":
+             for idx in range(0, len(real_items), RIVERB_WRITE_BATCH_LIMIT):
+                 chunk = real_items[idx : idx + RIVERB_WRITE_BATCH_LIMIT]
+@@ -726,7 +955,7 @@
+                         "warehouse_code": target_code,
+                         "sku_id": str(it["sku_id"]),
+                         "barcode": str(it["barcode"]),
+-                        "target_qty": int(it["target_qty"]),
++                        "target_qty": clamp_and_round_riverb_qty(it["target_qty"]),
+                     }
+                     for it in chunk
+                 ]
+@@ -805,13 +1034,24 @@
+         try:
+             if platform == "riverb":
+                 resp = self.gateway.riverb_read_stock(target_code, sku_ids)
+-            elif platform == "swiftc":
+-                resp = self.gateway.swiftc_bulk_read(target_code, sku_ids)
+-            elif platform == "cloudx":
++                return {
++                    str(r["sku_id"]): clamp_and_round_riverb_qty(r["qty"])
++                    for r in (resp.get("items") or [])
++                    if r.get("sku_id")
++                }
++            if platform == "swiftc":
++                found, failed_skus, _, _ = self._read_swiftc_with_bisect(target_code, sku_ids)
++                if failed_skus and not found:
++                    return None
++                return {k: int(round(float(v["qty"]))) for k, v in found.items()}
++            if platform == "cloudx":
+                 resp = self.gateway.cloudx_read_stock(target_code)
+-            else:
+-                return None
+-            return {str(r["sku_id"]): int(r["qty"]) for r in (resp.get("items") or []) if r.get("sku_id")}
++                return {
++                    str(r["sku_id"]): int(round(float(r["qty"])))
++                    for r in (resp.get("items") or [])
++                    if r.get("sku_id")
++                }
++            return None
+         except GatewayError:
+             return None
+ 
+@@ -872,7 +1112,6 @@
+         delta = int(item.get("delta") or 0)
+         target_qty = item.get("target_qty")
+ 
+-        # 1. Primary check: upstream flow containing our write_tag or bot echo around attempt_at
+         for f in flows:
+             f_sku = str(f.get("sku_id") or "")
+             f_bc = str(f.get("barcode") or "")
+@@ -909,9 +1148,17 @@
+                 if (op == "omnisync_bot" or op_uid == 90001) and ft in (151, 203, 253) and int(f.get("change_num") or 0) == delta:
+                     return True
+ 
+-        # 2. Secondary check: current stock already equals intended target_qty (for non-zero change)
+         if cur_stock is not None and sku_id in cur_stock and target_qty is not None and delta != 0:
+             if int(cur_stock[sku_id]) == int(target_qty):
+                 return True
+ 
+         return False
++
++
++class RereadExhaustedError(RuntimeError):
++    """Carries the underlying GatewayError and retry count when reread fails."""
++
++    def __init__(self, error: GatewayError, retries: int) -> None:
++        super().__init__(error.message)
++        self.error = error
++        self.retries = retries

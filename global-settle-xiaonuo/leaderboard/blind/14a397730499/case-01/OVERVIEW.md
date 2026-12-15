@@ -1,0 +1,101 @@
+# 匿名作品概览 · case-01
+
+- **《业务歧义决策与架构说明》状态**：已填写（请打开同目录 DECISIONS.md 审阅并抽取 5 条声明核对源码）
+- **三轮演进轨迹摘要**：请阅读同目录 [`EVOLUTION.md`](EVOLUTION.md)
+- **脱敏源码文件数**：88
+- **源码总行数**：13200
+
+## 文件清单
+
+| 路径 | 行数 |
+| --- | ---: |
+| `DECISIONS.md` | 162 |
+| `EVOLUTION.md` | 100 |
+| `code/api/__init__.py` | 36 |
+| `code/api/router.py` | 50 |
+| `code/api/routes_accounts.py` | 16 |
+| `code/api/routes_campaigns.py` | 24 |
+| `code/api/routes_contracts.py` | 13 |
+| `code/api/routes_disputes.py` | 37 |
+| `code/api/routes_orders.py` | 30 |
+| `code/api/routes_orgs.py` | 28 |
+| `code/api/routes_refunds.py` | 33 |
+| `code/api/routes_reports.py` | 39 |
+| `code/api/routes_riders.py` | 13 |
+| `code/api/routes_rules.py` | 35 |
+| `code/api/routes_settlements.py` | 13 |
+| `code/api/routes_treasury.py` | 64 |
+| `code/app.py` | 191 |
+| `code/core/__init__.py` | 2 |
+| `code/core/errors.py` | 35 |
+| `code/core/hashing.py` | 17 |
+| `code/core/money.py` | 86 |
+| `code/core/timeutil.py` | 72 |
+| `code/core/validate.py` | 97 |
+| `code/db.py` | 276 |
+| `code/domain/__init__.py` | 2 |
+| `code/domain/campaigns.py` | 93 |
+| `code/domain/commission.py` | 60 |
+| `code/domain/contracts.py` | 49 |
+| `code/domain/coupons.py` | 111 |
+| `code/domain/fx.py` | 67 |
+| `code/domain/order.py` | 176 |
+| `code/domain/org.py` | 10 |
+| `code/domain/parties.py` | 8 |
+| `code/domain/pricing.py` | 467 |
+| `code/domain/refunds.py` | 330 |
+| `code/domain/rules.py` | 141 |
+| `code/domain/splits.py` | 78 |
+| `code/selftests/__init__.py` | 2 |
+| `code/selftests/faults.py` | 28 |
+| `code/selftests/fixtures.py` | 403 |
+| `code/selftests/harness.py` | 149 |
+| `code/selftests/run_all.py` | 26 |
+| `code/selftests/test_concurrency.py` | 167 |
+| `code/selftests/test_domain_unit.py` | 430 |
+| `code/selftests/test_faults.py` | 174 |
+| `code/selftests/test_persistence.py` | 93 |
+| `code/selftests/test_round1_flow.py` | 534 |
+| `code/selftests/test_round1_pricing.py` | 349 |
+| `code/selftests/test_round2_concurrency.py` | 260 |
+| `code/selftests/test_round2_ops.py` | 524 |
+| `code/selftests/test_round2_pricing.py` | 257 |
+| `code/selftests/test_round2_upgrade.py` | 313 |
+| `code/selftests/test_round3_accounting.py` | 426 |
+| `code/selftests/test_round3_concurrency.py` | 172 |
+| `code/selftests/test_round3_treasury.py` | 242 |
+| `code/selftests/test_round3_upgrade.py` | 237 |
+| `code/selftests/test_schema_reconcile.py` | 152 |
+| `code/services/__init__.py` | 66 |
+| `code/services/access.py` | 69 |
+| `code/services/accounts.py` | 170 |
+| `code/services/audit.py` | 176 |
+| `code/services/brackets.py` | 140 |
+| `code/services/campaigns.py` | 326 |
+| `code/services/charges.py` | 135 |
+| `code/services/contracts.py` | 108 |
+| `code/services/debt.py` | 63 |
+| `code/services/disputes.py` | 162 |
+| `code/services/fx.py` | 106 |
+| `code/services/ledger.py` | 277 |
+| `code/services/ledger_view.py` | 41 |
+| `code/services/order_repo.py` | 32 |
+| `code/services/orders.py` | 262 |
+| `code/services/orgs.py` | 229 |
+| `code/services/periods.py` | 164 |
+| `code/services/pricing.py` | 59 |
+| `code/services/queries.py` | 165 |
+| `code/services/rebates.py` | 245 |
+| `code/services/refunds.py` | 270 |
+| `code/services/releases.py` | 49 |
+| `code/services/reports.py` | 266 |
+| `code/services/riders.py` | 98 |
+| `code/services/rules.py` | 103 |
+| `code/services/settlements.py` | 134 |
+| `code/services/transfers.py` | 181 |
+| `code/services/withdrawals.py` | 426 |
+| `code/smoke_public.py` | 242 |
+| `code/storage/__init__.py` | 2 |
+| `code/storage/schema.py` | 312 |
+| `code/storage/schema_round2.py` | 255 |
+| `code/storage/schema_round3.py` | 130 |

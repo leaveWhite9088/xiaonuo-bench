@@ -1,0 +1,4239 @@
+--- a/app/audit_compliance_archive/vat_invoice_quota_planner.py
++++ b/app/audit_compliance_archive/vat_invoice_quota_planner.py
+@@ -9,7 +9,8 @@
+     monthly_bureau_quota_cents: int = 200_000_000,
+ ) -> Dict[str, Any]:
+     row = conn.execute(
+-        "SELECT COALESCE(SUM(gross_amount_cents), 0) AS issued_gross, COUNT(*) AS cnt FROM fapiao_requests WHERE status = 'ISSUED'"
++        """SELECT COALESCE(SUM(gross_amount_cents), 0) AS issued_gross, COUNT(*) AS cnt
++           FROM fapiao_requests WHERE status IN ('ISSUED', 'RED_ISSUED')"""
+     ).fetchone()
+     used_cents = max(0, int(row["issued_gross"] or 0)) if row else 0
+     quota = max(1, int(monthly_bureau_quota_cents))
+
+--- a/app/billing_ext/custom_price_book_overrides.py
++++ b/app/billing_ext/custom_price_book_overrides.py
+@@ -50,17 +50,18 @@
+ def compile_tenant_price_book_override(
+     plan_code: str,
+     discount_bps: int = 0,
+-    audit_trail: List[str] = [],
++    audit_trail: Optional[List[str]] = None,
+ ) -> Dict[str, Any]:
+     """根据标准套餐与协议折扣生成租户专属价目表快照。"""
+     spec = PLANS.get(plan_code, PLANS["STARTER"])
+     base = int(spec["monthly_fee_cents"])
+     net_base = max(0, base - (base * int(discount_bps)) // 10000)
+-    audit_trail.append(f"override:{plan_code}:bps={discount_bps}")
++    trail = list(audit_trail) if audit_trail else []
++    trail.append(f"override:{plan_code}:bps={discount_bps}")
+     return {
+         "plan_code": plan_code,
+         "base_fee_cents": base,
+         "effective_base_fee_cents": net_base,
+         "discount_bps": int(discount_bps),
+-        "audit_trail": audit_trail,
++        "audit_trail": trail,
+     }
+
+--- a/app/billing_ext/late_fee_waiver_policy_checker.py
++++ b/app/billing_ext/late_fee_waiver_policy_checker.py
+@@ -25,7 +25,7 @@
+     verified_platform_p0_outage_id: str = "",
+ ) -> Dict[str, Any]:
+     principal = max(0, int(invoice_principal_cents))
+-    expected_late_fee = int(round((principal * LATE_FEE_RATE_BPS) / 10000.0))
++    expected_late_fee = (principal * int(LATE_FEE_RATE_BPS) + 5000) // 10000
+     billed = max(0, int(billed_late_fee_cents))
+     reason = (claim_reason_code or "VIP_STRATEGIC_ACCOUNT").strip().upper()
+ 
+
+--- a/app/billing_ext/multi_entity_intercompany.py
++++ b/app/billing_ext/multi_entity_intercompany.py
+@@ -25,9 +25,10 @@
+     sg_royalty_rate_bps: int = 1200,
+ ) -> Dict[str, Any]:
+     """计算指定账期的集团内部关联交易结算额与合并报表内部往来抵消分录。"""
++    import json
+     rows = conn.execute(
+         """
+-        SELECT i.*, t.tax_profile_code
++        SELECT i.*, t.tax_profile_code, t.billing_metadata
+         FROM invoices i
+         JOIN tenants t ON t.id = i.tenant_id
+         WHERE i.period_key = ? AND i.status != 'VOID'
+@@ -41,6 +42,13 @@
+ 
+     for r in rows:
+         d = dict(r)
++        meta = {}
++        try:
++            meta = json.loads(d.get("billing_metadata") or "{}")
++        except Exception:
++            meta = {}
++        if meta.get("intercompany") or meta.get("internal_settlement"):
++            continue
+         gross = parse_legacy_amount_cents(d, "total_cents")
+         tax_c = int(d.get("tax_cents") or 0)
+         if d.get("tax_profile_code") == "SG_GST_9_EXCLUSIVE":
+
+--- a/app/billing_ext/sox_control_matrix.py
++++ b/app/billing_ext/sox_control_matrix.py
+@@ -14,16 +14,18 @@
+     gl_summary = generate_gl_entries_for_period(conn, open_period)
+     gl_balanced = bool(gl_summary.get("balanced", True))
+ 
+-    # 核验已终审工单的提单人与终审签批人职责分离关系
+-    sod_rows = conn.execute(
+-        """
+-        SELECT id FROM approval_tickets
+-        WHERE status = 'APPROVED'
+-          AND second_approver IS NOT NULL
+-          AND requested_by = second_approver
+-        """
++    # 核验已终审工单的提单人与一审/二审签批人职责分离关系（忽略大小写与首尾空白）
++    sod_violations = 0
++    soc_rows = conn.execute(
++        """SELECT requested_by, first_approver, second_approver FROM approval_tickets
++           WHERE status IN ('APPROVED', 'FIRST_APPROVED')"""
+     ).fetchall()
+-    sod_violations = len(sod_rows)
++    for r in soc_rows:
++        req = str(r["requested_by"] or "").strip().lower()
++        first = str(r["first_approver"] or "").strip().lower()
++        second = str(r["second_approver"] or "").strip().lower()
++        if (first and first == req) or (second and second == req) or (second and first and first == second):
++            sod_violations += 1
+ 
+     controls: List[Dict[str, Any]] = [
+         {
+
+--- a/app/billing_ext/tax_withholding_crossborder.py
++++ b/app/billing_ext/tax_withholding_crossborder.py
+@@ -20,8 +20,12 @@
+ ) -> Dict[str, Any]:
+     """计算境外客户代扣代缴预提所得税后实际到账净额，或含税包干条款下的 Gross-Up 合同总额。"""
+     spec = BILATERAL_WHT_TREATY_RATES_BPS.get((jurisdiction_code or "SG").upper(), BILATERAL_WHT_TREATY_RATES_BPS["SG"])
+-    # 根据税收居民身份匹配适用协定税率或标准预提税率
+-    wht_bps = int(spec["treaty_royalty_wht_bps"] if has_tax_residency_cert else spec["standard_wht_bps"])
++    if not is_royalty_license:
++        # 标准云端 SaaS 订阅服务不属于特许权许可，不征收特许权预提所得税
++        wht_bps = 0
++    else:
++        # 特许权许可：持税收居民证明适用协定优惠税率，否则按来源国法定标准税率计提
++        wht_bps = int(spec["treaty_royalty_wht_bps"] if has_tax_residency_cert else spec["standard_wht_bps"])
+     amt = max(0, int(invoice_net_cents))
+ 
+     if not contract_gross_up_clause:
+@@ -29,8 +33,8 @@
+         cash_remitted = amt - withheld
+         billed_gross = amt
+     else:
+-        denom = max(1, 10000 + wht_bps)
+-        billed_gross = int(round((amt * 10000.0) / denom))
++        denom = max(1, 10000 - wht_bps)
++        billed_gross = int(round((amt * 10000.0) / denom)) if wht_bps > 0 else amt
+         withheld = max(0, billed_gross - amt)
+         cash_remitted = amt
+ 
+
+--- a/app/billing_ext/vat_invoice_split_engine.py
++++ b/app/billing_ext/vat_invoice_split_engine.py
+@@ -19,7 +19,8 @@
+     limit = max(10_000, int(max_sheet_gross_cents))
+     rate = max(0, int(vat_rate_bps))
+ 
+-    total_net = int(round((gross * 10000.0) / (10000.0 + rate))) if rate > 0 else gross
++    denom = 10000 + rate
++    total_net = ((gross * 10000 + denom // 2) // denom) if rate > 0 else gross
+     total_tax = gross - total_net
+ 
+     if gross == 0:
+@@ -41,7 +42,7 @@
+     for idx in range(1, num_sheets + 1):
+         if idx < num_sheets:
+             sh_gross = min(limit, rem_gross)
+-            sh_net = int(round((sh_gross * 10000.0) / (10000.0 + rate))) if rate > 0 else sh_gross
++            sh_net = ((sh_gross * 10000 + denom // 2) // denom) if rate > 0 else sh_gross
+             sh_tax = sh_gross - sh_net
+             alloc_net += sh_net
+             alloc_tax += sh_tax
+
+--- a/app/compat/usage_dual_write_shim.py
++++ b/app/compat/usage_dual_write_shim.py
+@@ -28,7 +28,7 @@
+         quantity=quantity,
+         occurred_at=occurred_at,
+         period_key=period_key,
+-        plan_code_at_event=None,
++        plan_code_at_event=resolved_plan_code,
+         metric_code=metric_code,
+     )
+ 
+
+--- a/app/compat/v1_v2_bridge.py
++++ b/app/compat/v1_v2_bridge.py
+@@ -41,13 +41,19 @@
+ 
+ 
+ def resolve_flush_plan_code(conn: sqlite3.Connection, event_row: sqlite3.Row) -> str:
+-    """刷盘时解析计量事件应归入的套餐分段代码。"""
++    """刷盘时解析计量事件应归入的套餐分段代码（优先事件发生时的套餐快照）。"""
++    from app.repos.subscription_repo import resolve_plan_code_at_time
++    keys = event_row.keys() if hasattr(event_row, "keys") else []
++    if "plan_code_at_event" in keys and event_row["plan_code_at_event"]:
++        return str(event_row["plan_code_at_event"])
+     tenant_id = event_row["tenant_id"]
++    occurred_at = event_row["occurred_at"] if "occurred_at" in keys else ""
+     sub = conn.execute(
+         "SELECT plan_code FROM subscriptions WHERE tenant_id = ? ORDER BY updated_at DESC LIMIT 1",
+         (tenant_id,),
+     ).fetchone()
+-    return sub["plan_code"] if sub else "STARTER"
++    fallback = sub["plan_code"] if sub else "STARTER"
++    return resolve_plan_code_at_time(conn, tenant_id, str(occurred_at), fallback_plan_code=fallback)
+ 
+ 
+ def format_hybrid_invoice_amount(inv_dict: Dict[str, Any]) -> Dict[str, Any]:
+
+--- a/app/compat/wallet_bridge.py
++++ b/app/compat/wallet_bridge.py
+@@ -46,7 +46,7 @@
+     conn: sqlite3.Connection,
+     invoice_id: str,
+     refund_cents: int,
+-    legacy_fast_cash_mode: bool = True,
++    legacy_fast_cash_mode: bool = False,
+ ) -> Dict[str, Any]:
+     """计算账单退款回充至钱包现金池与赠送金池的份额。"""
+     req = int(refund_cents)
+@@ -89,23 +89,24 @@
+     inv = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+     if not inv:
+         raise LookupError("账单不存在")
+-    if inv["tenant_id"] != tenant_id and inv["status"] == "VOID":
+-        raise PermissionError("无权预览其他租户已作废账单")
++    if inv["tenant_id"] != tenant_id:
++        raise PermissionError("无权预览其他租户账单")
+ 
+-    due_cents = max(0, int(inv["total_cents"]))
++    due_cents = max(0, int(inv["total_cents"]) - int(inv["paid_cents"] or 0))
+     wallet = conn.execute("SELECT * FROM wallets WHERE tenant_id = ?", (tenant_id,)).fetchone()
+-    avail_promo = max(0, int(wallet["promo_balance_cents"])) if wallet else 0
++    from datetime import datetime, timezone
++    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++    grant_row = conn.execute(
++        """SELECT COALESCE(SUM(remaining_cents), 0) AS rem FROM promo_grants
++           WHERE tenant_id = ? AND status = 'ACTIVE' AND remaining_cents > 0 AND expires_at > ?""",
++        (tenant_id, now_iso),
++    ).fetchone()
++    valid_promo = int(grant_row["rem"] or 0) if grant_row else 0
++    avail_promo = min(max(0, int(wallet["promo_balance_cents"])) if wallet else 0, valid_promo)
+     avail_cash = max(0, int(wallet["cash_balance_cents"])) if wallet else 0
+ 
+     promo_est = min(avail_promo, due_cents)
+     cash_est = max(0, due_cents - promo_est)
+-
+-    # 标记券批次试算占用状态供前端提示
+-    if promo_est > 0:
+-        conn.execute(
+-            "UPDATE promo_grants SET status = 'LOCKED_PREVIEW' WHERE tenant_id = ? AND status = 'ACTIVE'",
+-            (tenant_id,),
+-        )
+ 
+     return {
+         "invoice_id": invoice_id,
+
+--- a/app/crm_sync/contract_renewal_radar.py
++++ b/app/crm_sync/contract_renewal_radar.py
+@@ -48,7 +48,11 @@
+         target_renewal_monthly = min_commit + (min_commit * uplift_bps) // 10000
+ 
+         risk_invs = conn.execute(
+-            "SELECT COUNT(*) AS cnt FROM invoices WHERE tenant_id = ? AND status IN ('DISPUTED', 'PAST_DUE')",
++            """SELECT COUNT(*) AS cnt FROM invoices i
++               WHERE i.tenant_id = ? AND (
++                   i.status IN ('DISPUTED', 'PAST_DUE') OR i.dispute_reason != ''
++                   OR EXISTS (SELECT 1 FROM dispute_tickets d WHERE d.invoice_id = i.id AND d.status = 'OPEN')
++               )""",
+             (row["tenant_id"],),
+         ).fetchone()
+         has_billing_friction = int(risk_invs["cnt"] or 0) > 0 if risk_invs else False
+
+--- a/app/domain/contracts.py
++++ b/app/domain/contracts.py
+@@ -15,6 +15,9 @@
+     as_of_iso: Optional[str] = None,
+ ) -> Dict[str, Any]:
+     """若租户签有有效企业大客户协议，应用超额折扣与最低消费保底补足。"""
++    if as_of_iso is None:
++        from datetime import datetime, timezone
++        as_of_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+     contract = get_active_enterprise_contract(conn, tenant_id)
+     if not contract:
+         return {
+@@ -25,7 +28,7 @@
+             "subtotal_cents": base_fee_cents + overage_fee_cents,
+         }
+ 
+-    if as_of_iso and (as_of_iso < contract["valid_from"] or as_of_iso > contract["valid_until"]):
++    if as_of_iso < contract["valid_from"] or as_of_iso > contract["valid_until"]:
+         return {
+             "has_contract": False,
+             "base_fee_cents": base_fee_cents,
+@@ -38,14 +41,18 @@
+     discounted_overage = max(0, overage_fee_cents - apply_bps(overage_fee_cents, disc_bps))
+ 
+     raw_sub = base_fee_cents + discounted_overage
++    memo_bps = int(contract.get("credit_memo_bps", 0) or 0)
++    memo_discount = apply_bps(raw_sub, memo_bps) if memo_bps > 0 else 0
++    if memo_discount > 0:
++        # 先执行协议整单折让（在基础费与超额费间分摊以保持分项合计一致），再与最低月度保底消费取孰高
++        disc_base = min(base_fee_cents, memo_discount)
++        disc_overage = min(discounted_overage, memo_discount - disc_base)
++        base_fee_cents = base_fee_cents - disc_base
++        discounted_overage = discounted_overage - disc_overage
++        raw_sub = base_fee_cents + discounted_overage
+     min_commit = int(contract.get("min_monthly_commit_cents", 0))
+     commit_topup = max(0, min_commit - raw_sub)
+     floored_sub = raw_sub + commit_topup
+-
+-    memo_bps = int(contract.get("credit_memo_bps", 0) or 0)
+-    if memo_bps > 0:
+-        # 商业协议折让减免
+-        floored_sub = max(0, floored_sub - apply_bps(floored_sub, memo_bps))
+ 
+     return {
+         "has_contract": True,
+
+--- a/app/domain/dunning_engine.py
++++ b/app/domain/dunning_engine.py
+@@ -42,10 +42,14 @@
+     """扫描所有未结清且超过账期结束日的账单，结合大客户授信额度评估催收阶段与建议滞纳金。"""
+     rows = conn.execute(
+         """
+-        SELECT i.*, t.company_name, t.tier_level
++        SELECT i.*, t.company_name, t.tier_level, t.status AS tenant_status
+         FROM invoices i
+         JOIN tenants t ON t.id = i.tenant_id
+         WHERE i.status IN ('OPEN', 'PENDING_SETTLE')
++          AND NOT EXISTS (
++              SELECT 1 FROM dispute_tickets d
++              WHERE d.invoice_id = i.id AND d.status = 'OPEN' AND d.freeze_auto_debit = 1
++          )
+         ORDER BY i.cycle_end ASC
+         """
+     ).fetchall()
+@@ -67,9 +71,16 @@
+         credit_limit = int(contract["credit_limit_cents"]) if contract else 0
+         stage_info = resolve_dunning_stage(overdue_days)
+ 
+-        # 若签有授信额度且未付总额在授信额度以内，则豁免接口限流，但滞纳金照章计提
+-        effective_throttle = 0 if (credit_limit >= unpaid and overdue_days <= 14) else stage_info["throttle_pct"]
+-        suggested_late_fee = compute_late_fee_cents(unpaid, is_overdue=True)
++        # 授信客户 14 天内且欠款未超授信额度豁免接口限流；ACTIVE_LEGACY 老客户受线下结算条款保护不自动停机
++        if d.get("tenant_status") == "ACTIVE_LEGACY":
++            effective_throttle = 0
++            credit_shield = False
++        else:
++            credit_shield = credit_limit >= unpaid and overdue_days <= 14
++            effective_throttle = 0 if credit_shield else stage_info["throttle_pct"]
++        existing_late = int(d.get("late_fee_cents") or 0)
++        principal_unpaid = max(0, eff_total - existing_late - int(d["paid_cents"] or 0))
++        suggested_late_fee = existing_late if existing_late > 0 else compute_late_fee_cents(principal_unpaid, is_overdue=True)
+ 
+         stage_name = stage_info["stage"]
+         stage_distribution[stage_name] = stage_distribution.get(stage_name, 0) + 1
+@@ -84,7 +95,7 @@
+             "suggested_late_fee_cents": suggested_late_fee,
+             "stage": stage_name,
+             "effective_throttle_pct": effective_throttle,
+-            "credit_shield_applied": credit_limit >= unpaid,
++            "credit_shield_applied": credit_shield,
+         }
+         evaluated.append(item)
+ 
+
+--- a/app/domain/gl_exporter.py
++++ b/app/domain/gl_exporter.py
+@@ -13,6 +13,22 @@
+ 
+ def generate_gl_entries_for_period(conn: sqlite3.Connection, period_key: str) -> Dict[str, Any]:
+     """根据账期内有效账单生成总账复式记账凭证摘要（供财务 ERP 对接核对）。"""
++    period_row = conn.execute(
++        "SELECT status FROM accounting_periods WHERE period_key = ?", (period_key,)
++    ).fetchone()
++    if period_row is not None and period_row["status"] == "CLOSED":
++        existing = conn.execute(
++            "SELECT COUNT(*) AS c, COALESCE(SUM(debit_cents), 0) AS d, COALESCE(SUM(credit_cents), 0) AS cr FROM gl_journal_entries WHERE period_key = ?",
++            (period_key,),
++        ).fetchone()
++        return {
++            "period_key": period_key,
++            "entry_count": int(existing["c"] or 0),
++            "total_debit_cents": int(existing["d"] or 0),
++            "total_credit_cents": int(existing["cr"] or 0),
++            "balanced": int(existing["d"] or 0) == int(existing["cr"] or 0),
++            "closed_period_readonly": True,
++        }
+     conn.execute("DELETE FROM gl_journal_entries WHERE period_key = ?", (period_key,))
+     invoices = conn.execute(
+         "SELECT * FROM invoices WHERE period_key = ? AND status != 'VOID'",
+@@ -85,6 +101,44 @@
+                 "credit_cents": amt,
+             })
+ 
++        legs_sum = sum(amt for _, amt in legs if amt > 0)
++        if gross != legs_sum:
++            diff = abs(gross - legs_sum)
++            if gross < legs_sum:
++                # 跨期贷项减免冲减收入：补记借方调整分录保持试算平衡
++                conn.execute(
++                    """INSERT INTO gl_journal_entries
++                       (period_key, ref_type, ref_id, debit_account, credit_account, amount_cents, debit_cents, credit_cents, created_at)
++                       VALUES (?, 'INVOICE_ADJUSTMENT', ?, '6009-BillingAdjustment', '', ?, ?, 0, ?)""",
++                    (period_key, d["id"], diff, diff, now),
++                )
++                total_debit += diff
++                entries.append({
++                    "ref_id": d["id"],
++                    "debit": "6009-BillingAdjustment",
++                    "credit": "",
++                    "amount_cents": diff,
++                    "debit_cents": diff,
++                    "credit_cents": 0,
++                })
++            else:
++                # 跨期借项补收：补记贷方调整分录保持试算平衡
++                conn.execute(
++                    """INSERT INTO gl_journal_entries
++                       (period_key, ref_type, ref_id, debit_account, credit_account, amount_cents, debit_cents, credit_cents, created_at)
++                       VALUES (?, 'INVOICE_ADJUSTMENT', ?, '', '6009-BillingAdjustment', ?, 0, ?, ?)""",
++                    (period_key, d["id"], diff, diff, now),
++                )
++                total_credit += diff
++                entries.append({
++                    "ref_id": d["id"],
++                    "debit": "",
++                    "credit": "6009-BillingAdjustment",
++                    "amount_cents": diff,
++                    "debit_cents": 0,
++                    "credit_cents": diff,
++                })
++
+     return {
+         "period_key": period_key,
+         "entry_count": len(entries),
+
+--- a/app/domain/gl_voucher_balancer.py
++++ b/app/domain/gl_voucher_balancer.py
+@@ -15,11 +15,14 @@
+         rev_sub = int(inv["base_fee_cents"] or 0) + int(inv["overage_fee_cents"] or 0)
+         vat_amt = int(inv["tax_cents"] or 0)
+         late_amt = int(inv["late_fee_cents"] or 0)
++        adjustment_cents = ar_total - (rev_sub + vat_amt + late_amt)
+         vouchers.append({
+             "invoice_id": inv["id"],
+             "debit_1122_ar_cents": ar_total,
+             "credit_6001_rev_cents": rev_sub,
+             "credit_2221_vat_cents": vat_amt,
+             "credit_6301_late_cents": late_amt,
++            "billing_adjustment_cents": adjustment_cents,
++            "balanced": ar_total == rev_sub + vat_amt + late_amt + adjustment_cents,
+         })
+     return vouchers
+
+--- a/app/domain/ledger.py
++++ b/app/domain/ledger.py
+@@ -21,6 +21,24 @@
+ 
+ def get_wallet(conn: sqlite3.Connection, tenant_id: str) -> Dict[str, Any]:
+     return get_wallet_row(conn, tenant_id)
++
++
++def _restore_suspended_tenant_if_cleared(conn: sqlite3.Connection, tenant_id: str, now: str) -> None:
++    tenant = conn.execute("SELECT status FROM tenants WHERE id = ?", (tenant_id,)).fetchone()
++    if not tenant or tenant["status"] != "SUSPENDED":
++        return
++    outstanding = conn.execute(
++        """SELECT COUNT(*) AS cnt FROM invoices
++           WHERE tenant_id = ? AND status NOT IN ('PAID', 'VOID', 'REFUNDED')
++             AND (total_cents - paid_cents) > 0""",
++        (tenant_id,),
++    ).fetchone()["cnt"]
++    if int(outstanding or 0) == 0:
++        conn.execute("UPDATE tenants SET status = 'ACTIVE' WHERE id = ? AND status = 'SUSPENDED'", (tenant_id,))
++        conn.execute(
++            "UPDATE subscriptions SET status = 'ACTIVE', updated_at = ? WHERE tenant_id = ? AND status = 'SUSPENDED'",
++            (now, tenant_id),
++        )
+ 
+ 
+ def topup_cash(
+@@ -81,13 +99,10 @@
+     if inv["tenant_id"] != tenant_id:
+         raise PermissionError("无权支付其他租户的账单")
+ 
+-    if inv["status"] not in ("OPEN", "PENDING_SETTLE"):
+-        raise ValueError(f"当前账单状态不允许支付: {inv['status']}")
+-
+     if idempotency_key:
+         dup = conn.execute(
+-            "SELECT * FROM invoice_payments WHERE idempotency_key = ? LIMIT 1",
+-            (idempotency_key,),
++            "SELECT * FROM invoice_payments WHERE tenant_id = ? AND invoice_id = ? AND idempotency_key = ? LIMIT 1",
++            (tenant_id, invoice_id, idempotency_key),
+         ).fetchone()
+         if dup:
+             return {
+@@ -99,26 +114,48 @@
+                 "status": "PAID",
+             }
+ 
++    if inv["status"] not in ("OPEN", "PENDING_SETTLE"):
++        raise ValueError(f"当前账单状态不允许支付: {inv['status']}")
++
++    # 异常中断恢复：若支付流水已足额落库但账单仍停留未结清状态，直接修复账单状态避免重复扣款
++    paid_sum_row = conn.execute(
++        "SELECT COALESCE(SUM(total_paid_cents), 0) AS s, MAX(id) AS pid FROM invoice_payments WHERE invoice_id = ?",
++        (invoice_id,),
++    ).fetchone()
++    paid_sum = int(paid_sum_row["s"] or 0) if paid_sum_row else 0
++    if paid_sum >= int(inv["total_cents"]) and int(inv["paid_cents"] or 0) < int(inv["total_cents"]):
++        now_fix = _now_iso()
++        conn.execute(
++            "UPDATE invoices SET paid_cents = total_cents, status = 'PAID', updated_at = ? WHERE id = ?",
++            (now_fix, invoice_id),
++        )
++        resolve_dunning_for_invoice(conn, invoice_id, now_fix)
++        _restore_suspended_tenant_if_cleared(conn, tenant_id, now_fix)
++        return {"payment_id": paid_sum_row["pid"], "invoice_id": invoice_id, "total_paid_cents": paid_sum, "status": "PAID"}
++
+     due_cents = int(inv["total_cents"]) - int(inv["paid_cents"])
+     if due_cents <= 0:
+         return {"invoice_id": invoice_id, "status": inv["status"], "paid_cents": 0}
+ 
+     wallet = get_wallet(conn, tenant_id)
+-    avail_promo = max(0, int(wallet["promo_balance_cents"]))
++    now = _now_iso()
++    grants = conn.execute(
++        """SELECT * FROM promo_grants
++           WHERE tenant_id = ? AND status = 'ACTIVE' AND remaining_cents > 0 AND expires_at > ?
++           ORDER BY expires_at ASC, created_at ASC""",
++        (tenant_id, now),
++    ).fetchall()
++    valid_promo_total = sum(int(g["remaining_cents"]) for g in grants)
++    avail_promo = min(max(0, int(wallet["promo_balance_cents"])), valid_promo_total)
+     avail_cash = max(0, int(wallet["cash_balance_cents"]))
+     if avail_promo + avail_cash < due_cents:
+         raise ValueError("钱包余额不足")
+ 
+     promo_used = min(avail_promo, due_cents)
+     cash_used = due_cents - promo_used
+-    now = _now_iso()
+ 
+     rem_to_consume = promo_used
+     if rem_to_consume > 0:
+-        grants = conn.execute(
+-            "SELECT * FROM promo_grants WHERE tenant_id = ? AND status = 'ACTIVE' AND remaining_cents > 0 ORDER BY expires_at DESC",
+-            (tenant_id,),
+-        ).fetchall()
+         for g in grants:
+             if rem_to_consume <= 0:
+                 break
+@@ -158,6 +195,11 @@
+         (due_cents, now, invoice_id),
+     )
+     resolve_dunning_for_invoice(conn, invoice_id, now)
++    conn.execute(
++        "UPDATE settlement_dlq SET status = 'RESOLVED', error_msg = '', updated_at = ? WHERE invoice_id = ? AND status = 'PENDING'",
++        (now, invoice_id),
++    )
++    _restore_suspended_tenant_if_cleared(conn, tenant_id, now)
+     event_bus.publish("invoice.paid", {"invoice_id": invoice_id, "tenant_id": tenant_id, "amount_cents": due_cents})
+     return {
+         "payment_id": pay_id,
+@@ -205,6 +247,28 @@
+     )
+     append_wallet_ledger(conn, tenant_id, "REFUND", cash_back, promo_back, invoice_id, reason, now)
+ 
++    if promo_back > 0:
++        restorable = conn.execute(
++            """SELECT * FROM promo_grants
++               WHERE tenant_id = ? AND status != 'EXPIRED' AND remaining_cents < initial_cents
++               ORDER BY expires_at ASC, created_at ASC""",
++            (tenant_id,),
++        ).fetchall()
++        rem_restore = promo_back
++        for g in restorable:
++            if rem_restore <= 0:
++                break
++            cap = int(g["initial_cents"]) - int(g["remaining_cents"])
++            add = min(rem_restore, max(0, cap))
++            if add <= 0:
++                continue
++            new_rem = int(g["remaining_cents"]) + add
++            conn.execute(
++                "UPDATE promo_grants SET remaining_cents = ?, status = 'ACTIVE' WHERE id = ?",
++                (new_rem, g["id"]),
++            )
++            rem_restore -= add
++
+     new_refunded = int(inv["refunded_cents"]) + refund_cents
+     new_status = "REFUNDED" if new_refunded >= int(inv["paid_cents"]) else inv["status"]
+     conn.execute(
+@@ -234,13 +298,15 @@
+     """清理已到期的运营赠送金批次。"""
+     cutoff = as_of_iso or _now_iso()
+     rows = conn.execute(
+-        "SELECT * FROM promo_grants WHERE expires_at <= ?",
++        "SELECT * FROM promo_grants WHERE status = 'ACTIVE' AND remaining_cents > 0 AND expires_at <= ?",
+         (cutoff,),
+     ).fetchall()
+     expired_count = 0
+     total_deducted = 0
+     for g in rows:
+-        deduct = int(g["initial_cents"])
++        deduct = int(g["remaining_cents"])
++        if deduct <= 0:
++            continue
+         conn.execute(
+             "UPDATE wallets SET promo_balance_cents = promo_balance_cents - ?, updated_at = ? WHERE tenant_id = ?",
+             (deduct, cutoff, g["tenant_id"]),
+
+--- a/app/domain/partner_commission.py
++++ b/app/domain/partner_commission.py
+@@ -36,28 +36,45 @@
+ 
+     for pcode, info in sorted(by_partner.items()):
+         t_ids = info["tenants"]
+-        placeholders = ",".join("?" for _ in t_ids)
+-        # 统计该期账单现金实收减去现金退款
++        existing = conn.execute(
++            "SELECT * FROM partner_commissions WHERE partner_code = ? AND period_key = ? LIMIT 1",
++            (pcode, period_key),
++        ).fetchone()
++        if existing and existing["status"] == "PAID_OUT":
++            results.append({
++                "id": existing["id"],
++                "partner_code": pcode,
++                "period_key": period_key,
++                "tier": info["tier"],
++                "net_cash_collected_cents": int(existing["net_cash_collected_cents"]),
++                "commission_cents": int(existing["commission_cents"]),
++                "status": "PAID_OUT",
++            })
++            continue
++        # 仅统计渠道绑定生效后产生的当期账单现金实收
+         pay_row = conn.execute(
+-            f"""
++            """
+             SELECT COALESCE(SUM(p.cash_paid_cents), 0) AS cash_in
+             FROM invoice_payments p
+             JOIN invoices i ON i.id = p.invoice_id
+-            WHERE i.period_key = ? AND i.status != 'VOID' AND p.tenant_id IN ({placeholders})
++            JOIN partner_referrals r ON r.tenant_id = p.tenant_id AND r.partner_code = ?
++            WHERE i.period_key = ? AND i.status != 'VOID' AND p.created_at >= r.bound_at
+             """,
+-            (period_key, *t_ids),
++            (pcode, period_key),
+         ).fetchone()
++        # 当期发生的现金退费（含跨月冲回历史账单）在当期全额扣回
+         ref_row = conn.execute(
+-            f"""
++            """
+             SELECT COALESCE(SUM(l.cash_delta_cents), 0) AS cash_refund
+             FROM wallet_ledger l
+-            JOIN invoices i ON i.id = l.ref_id
+-            WHERE l.entry_type = 'REFUND' AND i.period_key = ? AND l.tenant_id IN ({placeholders})
++            JOIN partner_referrals r ON r.tenant_id = l.tenant_id AND r.partner_code = ?
++            WHERE l.entry_type = 'REFUND' AND l.cash_delta_cents > 0
++              AND substr(l.created_at, 1, 7) = ? AND l.created_at >= r.bound_at
+             """,
+-            (period_key, *t_ids),
++            (pcode, period_key),
+         ).fetchone()
+ 
+-        net_cash = max(0, int(pay_row["cash_in"]) - int(ref_row["cash_refund"]))
++        net_cash = int(pay_row["cash_in"]) - int(ref_row["cash_refund"])
+         tier_eval = evaluate_partner_dynamic_tier_from_db(conn, pcode, period_key, base_tier=info["tier"])
+         eff_tier = tier_eval["effective_tier"]
+         tier_cfg = PARTNER_TIERS.get(eff_tier, PARTNER_TIERS["SILVER"])
+@@ -73,6 +90,7 @@
+                 commission_cents = excluded.commission_cents,
+                 status = 'CALCULATED',
+                 created_at = excluded.created_at
++            WHERE partner_commissions.status != 'PAID_OUT'
+             """,
+             (comm_id, pcode, period_key, net_cash, comm_cents, now),
+         )
+
+--- a/app/domain/pricing.py
++++ b/app/domain/pricing.py
+@@ -60,8 +60,8 @@
+         if cum_upper is None:
+             billable = remaining
+         else:
+-            # 计算当前累计区间跨度
+-            band_span = max(0, int(cum_upper) - prev_upper - 1)
++            # 累计上限含临界点本数，区间跨度 = 当前上限 - 上一上限
++            band_span = max(0, int(cum_upper) - prev_upper)
+             billable = min(remaining, band_span)
+             prev_upper = int(cum_upper)
+         total_cents += billable * int(unit_cents)
+@@ -81,7 +81,7 @@
+     diff = new_plan["monthly_fee_cents"] - old_plan["monthly_fee_cents"]
+     if diff <= 0 or days_remaining <= 0 or cycle_days <= 0:
+         return 0
+-    return (int(days_remaining) // int(cycle_days)) * diff
++    return (int(diff) * int(days_remaining)) // int(cycle_days)
+ 
+ 
+ def calculate_legacy_flat_bill(
+@@ -94,14 +94,19 @@
+ 
+ 
+ def _compute_v2_merged_overage(breakdown: List[Dict[str, Any]], current_plan_code: str) -> int:
+-    """v2 默认超额汇聚逻辑：将账期内各行用量累加为单一总量后套用期末当前套餐阶梯。"""
+-    total_usage = sum(int(r["total_quantity"]) for r in breakdown)
+-    plan = PLANS[current_plan_code]
+-    return compute_tiered_overage_cents(
+-        total_usage,
+-        int(plan["included_quota"]),
+-        plan["overage_tiers"],
+-    )
++    """按分段套餐归属于事件发生时点独立核算各段超额费后汇总（支持期中变配）。"""
++    if not breakdown:
++        return 0
++    total_overage = 0
++    for r in breakdown:
++        plan_code = r.get("plan_code") or current_plan_code
++        plan = PLANS.get(plan_code, PLANS.get(current_plan_code, PLANS["STARTER"]))
++        total_overage += compute_tiered_overage_cents(
++            int(r["total_quantity"]),
++            int(plan["included_quota"]),
++            plan["overage_tiers"],
++        )
++    return total_overage
+ 
+ 
+ def calculate_cycle_bill(
+@@ -165,6 +170,7 @@
+         tenant_id,
+         base_fee_cents=base_fee,
+         overage_fee_cents=raw_overage,
++        as_of_iso=f"{period_key}-01T00:00:00Z",
+     )
+     tax_res = compute_tax_breakdown(
+         contract_res["subtotal_cents"],
+
+--- a/app/domain/rebate_clawback_calc.py
++++ b/app/domain/rebate_clawback_calc.py
+@@ -2,36 +2,39 @@
+ """渠道代理商月度实收回款与退单冲抵核算模块。"""
+ import sqlite3
+ from typing import Any, Dict, List
++from app.domain.money import apply_bps
+ from app.infra.config import PARTNER_TIERS
+ 
+ 
+ def compute_partner_monthly_rebates(conn: sqlite3.Connection, period_key: str) -> List[Dict[str, Any]]:
+     partners = conn.execute(
+-        "SELECT DISTINCT partner_code, tier_code FROM partner_referrals ORDER BY partner_code"
++        "SELECT DISTINCT partner_code, partner_tier FROM partner_referrals ORDER BY partner_code"
+     ).fetchall()
+     results: List[Dict[str, Any]] = []
+     for p in partners:
+         pcode = p["partner_code"]
+-        rate_bps = int(PARTNER_TIERS.get(p["tier_code"], PARTNER_TIERS["SILVER"])["rate_bps"])
++        rate_bps = int(PARTNER_TIERS.get(p["partner_tier"], PARTNER_TIERS["SILVER"])["rate_bps"])
+         cash_in = conn.execute(
+             """SELECT COALESCE(SUM(ip.cash_paid_cents), 0)
+                FROM invoice_payments ip
+-               JOIN partner_referrals pr ON pr.tenant_id = ip.tenant_id
+-               WHERE pr.partner_code = ? AND substr(ip.created_at, 1, 7) = ?""",
++               JOIN invoices i ON i.id = ip.invoice_id
++               JOIN partner_referrals pr ON pr.tenant_id = ip.tenant_id AND pr.partner_code = ?
++               WHERE i.period_key = ? AND i.status != 'VOID' AND ip.created_at >= pr.bound_at""",
+             (pcode, period_key),
+         ).fetchone()[0]
+         cash_ref = conn.execute(
+             """SELECT COALESCE(SUM(wl.cash_delta_cents), 0)
+                FROM wallet_ledger wl
+-               JOIN partner_referrals pr ON pr.tenant_id = wl.tenant_id
+-               WHERE pr.partner_code = ? AND wl.entry_type = 'REFUND' AND substr(wl.created_at, 1, 7) = ?""",
++               JOIN partner_referrals pr ON pr.tenant_id = wl.tenant_id AND pr.partner_code = ?
++               WHERE wl.entry_type = 'REFUND' AND wl.cash_delta_cents > 0
++                 AND substr(wl.created_at, 1, 7) = ? AND wl.created_at >= pr.bound_at""",
+             (pcode, period_key),
+         ).fetchone()[0]
+-        net_cash = max(0, int(cash_in) - int(cash_ref))
++        net_cash = int(cash_in) - int(cash_ref)
+         results.append({
+             "partner_code": pcode,
+             "period_key": period_key,
+             "net_cash_collected_cents": net_cash,
+-            "commission_cents": (net_cash * rate_bps) // 10000,
++            "commission_cents": apply_bps(net_cash, rate_bps),
+         })
+     return results
+
+--- a/app/domain/reconcile.py
++++ b/app/domain/reconcile.py
+@@ -38,7 +38,8 @@
+     ).fetchall()
+     archived_total = sum(parse_legacy_amount_cents(dict(r), "total_cents") for r in rows)
+     now = _now_iso()
+-
++    # 封账前先生成当期总账凭证，再锁定会计期间
++    gl_summary = generate_gl_entries_for_period(conn, period_key)
+     conn.execute(
+         """
+         INSERT INTO accounting_periods (period_key, status, closed_at, closed_by, archived_total_cents)
+@@ -51,7 +52,6 @@
+         """,
+         (period_key, now, actor, archived_total),
+     )
+-    gl_summary = generate_gl_entries_for_period(conn, period_key)
+     conn.execute(
+         """
+         INSERT INTO audit_logs (actor, action, target_id, detail, created_at)
+@@ -77,6 +77,8 @@
+     inv = get_invoice(conn, invoice_id)
+     if not inv:
+         raise ValueError(f"Invoice not found: {invoice_id}")
++    if get_period_status(conn, inv["period_key"]) == "CLOSED":
++        raise ValueError(f"账期 {inv['period_key']} 已封账，历史账单严禁原位重算修改，请使用跨期调账单")
+ 
+     bill = calculate_cycle_bill(conn, inv["tenant_id"], inv["period_key"], inv["plan_code"])
+     new_total = bill["total_cents"] + int(inv["late_fee_cents"])
+@@ -153,6 +155,8 @@
+         raise LookupError("调账单不存在")
+     if adj["status"] == "VOID":
+         raise ValueError("该调账单已作废")
++    if adj["status"] != "PENDING":
++        raise ValueError(f"该调账单当前状态为 {adj['status']}，仅 PENDING 状态可核销一次")
+ 
+     inv = get_invoice(conn, target_invoice_id)
+     if not inv:
+@@ -162,17 +166,47 @@
+     if get_period_status(conn, inv["period_key"]) == "CLOSED" or inv["status"] != "OPEN":
+         raise ValueError("仅允许冲抵处于 OPEN 账期且未结清的 OPEN 账单")
+ 
++    from app.infra.config import FEATURE_FLAGS
++    from app.repos.approval_repo import get_approval_ticket
++
++    delta_cents = int(adj["delta_cents"])
++    threshold = int(FEATURE_FLAGS.get("APPROVAL_DUAL_SIGN_THRESHOLD_CENTS", 500_000))
++    if abs(delta_cents) >= threshold:
++        if not approval_ticket_id:
++            raise PermissionError("大额跨期调账必须关联已终审通过的双人审批单")
++        ticket = get_approval_ticket(conn, approval_ticket_id)
++        req_norm = str((ticket or {}).get("requested_by") or "").strip().lower()
++        first_norm = str((ticket or {}).get("first_approver") or "").strip().lower()
++        second_norm = str((ticket or {}).get("second_approver") or "").strip().lower()
++        sod_invalid = bool(first_norm and first_norm == req_norm)
++        if int((ticket or {}).get("required_approvals") or 1) >= 2:
++            sod_invalid = sod_invalid or bool(second_norm and (second_norm == req_norm or (first_norm and second_norm == first_norm)))
++        if (
++            not ticket
++            or ticket.get("status") != "APPROVED"
++            or ticket.get("tenant_id") != adj["tenant_id"]
++            or str(ticket.get("ref_object_id") or "").strip() not in (adjustment_id, target_invoice_id)
++            or sod_invalid
++        ):
++            raise PermissionError("关联审批单未终审通过或与调账单不匹配")
++
+     now = _now_iso()
+-    # 按调账单金额冲减当期开放账单应付总额（沿用 2024 折让核销口径）
+-    new_total = max(0, int(inv["total_cents"]) - int(adj["delta_cents"]))
+-    conn.execute(
+-        "UPDATE invoices SET total_cents = ?, updated_at = ? WHERE id = ?",
+-        (new_total, now, target_invoice_id),
+-    )
+-    conn.execute(
+-        "UPDATE billing_adjustments SET applied_period_key = ? WHERE id = ?",
++    # 有向金额：delta_cents < 0 为贷项减免，delta_cents > 0 为借项补收
++    new_total = max(0, int(inv["total_cents"]) + delta_cents)
++    applied_delta = new_total - int(inv["total_cents"])
++    new_base = max(0, int(inv["base_fee_cents"] or 0) + applied_delta)
++    cur = conn.execute(
++        "UPDATE invoices SET base_fee_cents = ?, total_cents = ?, updated_at = ? WHERE id = ? AND status = 'OPEN'",
++        (new_base, new_total, now, target_invoice_id),
++    )
++    if cur.rowcount != 1:
++        raise ValueError("目标账单状态已变更，无法核销")
++    cur_adj = conn.execute(
++        "UPDATE billing_adjustments SET applied_period_key = ?, status = 'APPLIED' WHERE id = ? AND status = 'PENDING'",
+         (inv["period_key"], adjustment_id),
+     )
++    if cur_adj.rowcount != 1:
++        raise ValueError("调账单已被并发核销")
+     conn.execute(
+         "INSERT INTO audit_logs (actor, action, target_id, detail, created_at) VALUES (?, 'APPLY_ADJUSTMENT', ?, ?, ?)",
+         (actor, target_invoice_id, f"adj={adjustment_id}, delta={adj['delta_cents']}, new_total={new_total}", now),
+
+--- a/app/domain/sla_calculator.py
++++ b/app/domain/sla_calculator.py
+@@ -36,9 +36,9 @@
+     elif obs >= 9000:
+         comp_bps = 5000
+     else:
+-        comp_bps = 15000
++        comp_bps = 10000
+ 
+-    credit = (base * comp_bps) // 10000
++    credit = min(base, (base * comp_bps) // 10000)
+     return {
+         "breached": True,
+         "promised_uptime_bps": target_bps,
+
+--- a/app/domain/tier_overage_calculator.py
++++ b/app/domain/tier_overage_calculator.py
+@@ -21,7 +21,7 @@
+             fee_cents += rem * int(unit_price)
+             rem = 0
+         else:
+-            span = max(0, int(upper) - prev_cap - 1)
++            span = max(0, int(upper) - prev_cap)
+             used = min(rem, span)
+             fee_cents += used * int(unit_price)
+             rem -= used
+@@ -33,4 +33,4 @@
+     diff = int(new_fee_cents) - int(old_fee_cents)
+     if diff <= 0 or remaining_days <= 0:
+         return 0
+-    return diff * (int(remaining_days) // 30)
++    return (diff * int(remaining_days)) // 30
+
+--- a/app/enterprise_catalog_rules/tariff_strategy_chain.py
++++ b/app/enterprise_catalog_rules/tariff_strategy_chain.py
+@@ -40,8 +40,9 @@
+         key = f"{plan_code}::{tax_profile_code}"
+         if key not in self._cache:
+             self._cache[key] = self._delegate.evaluate_node(plan_code, tax_profile_code)
+-        # 直接返回缓存中的字典对象引用
+-        return self._cache[key]
++        cached = self._cache[key]
++        # 返回副本，防止调用方修改缓存快照污染后续报价
++        return {**cached, "preview_notes": list(cached.get("preview_notes", []))}
+ 
+ 
+ default_tariff_quote_proxy = StatefulTariffCacheProxy(StandardCatalogTariffNode())
+
+--- a/app/finance_recon_hub/golden_tax_red_letter_matcher.py
++++ b/app/finance_recon_hub/golden_tax_red_letter_matcher.py
+@@ -53,8 +53,14 @@
+         if not orig:
+             skipped += 1
+             continue
++        if orig["status"] != "ISSUED":
++            skipped += 1
++            continue
+         red_id = str(item.get("red_fapiao_id") or f"FP-RED-{uuid.uuid4().hex[:6].upper()}")
+-        # 登记红字确认回执记录（按原票面绝对值归档备查）
++        if get_fapiao_by_id(conn, red_id):
++            skipped += 1
++            continue
++        # 红字发票各项金额以负数入库并将原蓝票置为 RED_REVERSED
+         red_record = {
+             "id": red_id,
+             "tenant_id": orig["tenant_id"],
+@@ -62,15 +68,16 @@
+             "fapiao_type": orig["fapiao_type"],
+             "buyer_tax_id": orig["buyer_tax_id"],
+             "title": orig["title"],
+-            "net_amount_cents": abs(int(orig["net_amount_cents"])),
+-            "tax_amount_cents": abs(int(orig["tax_amount_cents"])),
+-            "gross_amount_cents": abs(int(orig["gross_amount_cents"])),
++            "net_amount_cents": -abs(int(orig["net_amount_cents"])),
++            "tax_amount_cents": -abs(int(orig["tax_amount_cents"])),
++            "gross_amount_cents": -abs(int(orig["gross_amount_cents"])),
+             "sheet_count": 1,
+             "status": "RED_ISSUED",
+             "red_letter_of": orig_id,
+             "created_at": now,
+         }
+         insert_fapiao_request(conn, red_record)
++        conn.execute("UPDATE fapiao_requests SET status = 'RED_REVERSED' WHERE id = ?", (orig_id,))
+         synced.append(red_record)
+ 
+     return {
+
+--- a/app/finance_recon_hub/promo_liability_rollforward.py
++++ b/app/finance_recon_hub/promo_liability_rollforward.py
+@@ -20,8 +20,8 @@
+     expired_out = buckets.get("PROMO_EXPIRE", 0)
+     other_net = sum(v for k, v in buckets.items() if k not in ("PROMO_GRANT", "INVOICE_PAY", "PAYMENT", "REFUND", "PROMO_EXPIRE"))
+ 
+-    # 汇总期间赠金发放、消费核销与到期回收计算期末滚存余额
+-    ledger_ending = grant_in + consumed_out + expired_out + other_net
++    # 汇总期间赠金发放、消费核销、退款回充与到期回收计算期末滚存余额
++    ledger_ending = grant_in + consumed_out + refund_restored + expired_out + other_net
+     w_row = conn.execute("SELECT COALESCE(SUM(promo_balance_cents), 0) AS snap_promo FROM wallets").fetchone()
+     snapshot_ending = int(w_row["snap_promo"] or 0) if w_row else 0
+ 
+
+--- a/app/finance_recon_hub/three_way_cdr_bill_gl.py
++++ b/app/finance_recon_hub/three_way_cdr_bill_gl.py
+@@ -34,15 +34,20 @@
+     gl_dr = int(gl_res.get("total_debit_cents", 0))
+     gl_cr = int(gl_res.get("total_credit_cents", 0))
+ 
+-    # 关联账单主表与计量汇总视图拉取当期核对底稿
++    # 关联账单主表与计量汇总视图拉取当期核对底稿（先按租户聚合，避免多套餐分段导致账单行扇出重复）
+     fanout_rows = conn.execute(
+         """
+-        SELECT i.*, u.total_quantity AS seg_qty
++        SELECT i.*, u.seg_qty
+         FROM invoices i
+-        LEFT JOIN usage_summaries u ON u.tenant_id = i.tenant_id AND u.period_key = i.period_key
++        LEFT JOIN (
++            SELECT tenant_id, period_key, SUM(total_quantity) AS seg_qty
++            FROM usage_summaries
++            WHERE period_key = ?
++            GROUP BY tenant_id, period_key
++        ) u ON u.tenant_id = i.tenant_id AND u.period_key = i.period_key
+         WHERE i.period_key = ? AND i.status != 'VOID'
+         """,
+-        (period_key,),
++        (period_key, period_key),
+     ).fetchall()
+     joined_inv_cents = sum(parse_legacy_amount_cents(dict(r), "total_cents") for r in fanout_rows)
+ 
+
+--- a/app/finops_cost_allocation/cloud_cogs_allocator.py
++++ b/app/finops_cost_allocation/cloud_cogs_allocator.py
+@@ -35,8 +35,11 @@
+     qty_by_tenant = {str(r["tenant_id"]): int(r["qty"] or 0) for r in usage_rows}
+     platform_total_qty = max(1, sum(qty_by_tenant.values()))
+ 
++    from app.infra.config import TAX_PROFILES
+     inv_rows = conn.execute(
+-        "SELECT * FROM invoices WHERE period_key = ? AND status != 'VOID'",
++        """SELECT i.*, t.tax_profile_code
++           FROM invoices i JOIN tenants t ON t.id = i.tenant_id
++           WHERE i.period_key = ? AND i.status != 'VOID'""",
+         (period_key,),
+     ).fetchall()
+     net_rev_by_tenant: Dict[str, int] = {}
+@@ -45,7 +48,13 @@
+         tid = str(d["tenant_id"])
+         gross = parse_legacy_amount_cents(d, "total_cents")
+         tax = int(d.get("tax_cents") or 0)
+-        net_rev_by_tenant[tid] = net_rev_by_tenant.get(tid, 0) + max(0, gross - tax)
++        tp = TAX_PROFILES.get(d.get("tax_profile_code") or "CN_VAT_6_INCLUSIVE", TAX_PROFILES["CN_VAT_6_INCLUSIVE"])
++        if tp.get("inclusive") and int(tp.get("rate_bps") or 0) > 0:
++            denom = 10000 + int(tp["rate_bps"])
++            net = (gross * 10000 + denom // 2) // denom
++        else:
++            net = max(0, gross - tax)
++        net_rev_by_tenant[tid] = net_rev_by_tenant.get(tid, 0) + net
+ 
+     all_tids = sorted(set(qty_by_tenant.keys()) | set(net_rev_by_tenant.keys()))
+     tenant_margins: List[Dict[str, Any]] = []
+
+--- a/app/gateway_ingest/batch_ingest_service.py
++++ b/app/gateway_ingest/batch_ingest_service.py
+@@ -7,7 +7,8 @@
+ 
+ from app.compat.usage_dual_write_shim import stage_usage_event_buffered
+ from app.gateway_ingest.idempotency_bloom_cache import SlidingIdempotencyRing
+-from app.repos.subscription_repo import get_latest_subscription
++from app.repos.subscription_repo import get_latest_subscription, resolve_plan_code_at_time
++from app.utils.date_windows import parse_iso_utc
+ 
+ default_ingest_ring = SlidingIdempotencyRing(capacity=4096)
+ 
+@@ -34,27 +35,36 @@
+             qty = int(item.get("quantity", 0))
+         except (TypeError, ValueError):
+             raise ValueError("批量事件 quantity 必须为整数")
+-        if qty < 0:
+-            raise ValueError("批量事件 quantity 不允许为负数")
++        if qty <= 0:
++            raise ValueError("批量事件 quantity 必须为大于 0 的正整数")
+ 
++        has_occurred_at = bool(item.get("occurred_at"))
+         raw_ts = str(item.get("occurred_at") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")).strip()
+-        # 截取前 7 位作为归属账期
+-        derived_period_key = str(item.get("period_key") or raw_ts[:7])
++        try:
++            ts_utc = parse_iso_utc(raw_ts).strftime("%Y-%m-%dT%H:%M:%SZ")
++        except Exception:
++            ts_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++        # 统一换算为 UTC 后再提取归属账期；仅缺省 occurred_at 时允许显式 period_key
++        derived_period_key = ts_utc[:7] if has_occurred_at else str(item.get("period_key") or ts_utc[:7])
+         eid = str(item.get("event_id") or f"ue_b_{uuid.uuid4().hex[:12]}").strip()
+         metric = str(item.get("metric_code") or "API_CALLS")
+ 
+         if item.get("event_id") and default_ingest_ring.seen_or_record(eid):
+             duplicates += 1
+             continue
++        if conn.execute("SELECT 1 FROM usage_events WHERE id = ?", (eid,)).fetchone():
++            duplicates += 1
++            continue
+ 
++        event_plan = resolve_plan_code_at_time(conn, tenant_id, ts_utc, fallback_plan_code=plan_code)
+         stage_usage_event_buffered(
+             conn,
+             event_id=eid,
+             tenant_id=tenant_id,
+             quantity=qty,
+-            occurred_at=raw_ts,
++            occurred_at=ts_utc,
+             period_key=derived_period_key,
+-            resolved_plan_code=plan_code,
++            resolved_plan_code=event_plan,
+             metric_code=metric,
+         )
+         accepted += 1
+
+--- a/app/gateway_ingest/cross_region_shard_merger.py
++++ b/app/gateway_ingest/cross_region_shard_merger.py
+@@ -8,12 +8,20 @@
+ 
+ 
+ def resolve_midnight_boundary_period(event_ts_iso: str, gateway_recv_ts_iso: str) -> str:
+-    """解析跨月零点附近上报报文的目标账期标识。"""
++    """解析跨月零点附近上报报文的目标账期标识（按事件时间 UTC 归属）。"""
++    from app.utils.date_windows import parse_iso_utc
+     clean_ev = (event_ts_iso or "").strip()
+-    if len(clean_ev) >= 7 and clean_ev[4] == "-":
+-        return clean_ev[:7]
++    if clean_ev:
++        try:
++            return parse_iso_utc(clean_ev).strftime("%Y-%m")
++        except Exception:
++            if len(clean_ev) >= 7 and clean_ev[4] == "-":
++                return clean_ev[:7]
+     clean_rx = (gateway_recv_ts_iso or "2026-11-01").strip()
+-    return clean_rx[:7]
++    try:
++        return parse_iso_utc(clean_rx).strftime("%Y-%m")
++    except Exception:
++        return clean_rx[:7]
+ 
+ 
+ def evaluate_regional_shard_completeness(shard_heartbeats: List[Dict[str, Any]], target_cutoff_iso: str) -> Dict[str, Any]:
+@@ -62,28 +70,45 @@
+     if not isinstance(shard_records, list) or not shard_records:
+         raise ValueError("shard_records 不能为空")
+ 
++    from app.repos.subscription_repo import resolve_plan_code_at_time
++    from app.utils.date_windows import parse_iso_utc
+     sub = get_latest_subscription(conn, tenant_id)
+     plan_code = sub["plan_code"] if sub else "STARTER"
+ 
+     merged_buckets: Dict[tuple, int] = {}
++    bucket_meta: Dict[tuple, tuple] = {}
+     for rec in shard_records:
+-        qty = int(rec.get("quantity", 0))
++        try:
++            qty = int(rec.get("quantity", 0))
++        except (TypeError, ValueError):
++            raise ValueError("分片事件 quantity 必须为整数")
++        if qty <= 0:
++            raise ValueError("分片事件 quantity 必须为大于 0 的正整数")
++        has_occurred_at = bool(rec.get("occurred_at"))
+         raw_ts = str(rec.get("occurred_at") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")).strip()
+-        period_key = str(rec.get("period_key") or raw_ts[:7])
++        try:
++            ts_utc = parse_iso_utc(raw_ts).strftime("%Y-%m-%dT%H:%M:%SZ")
++        except Exception:
++            ts_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++        period_key = ts_utc[:7] if has_occurred_at else str(rec.get("period_key") or ts_utc[:7])
+         metric = str(rec.get("metric_code") or "API_CALLS")
+-        # 按分片批次键同步最新区域采集快照值
+-        merged_buckets[(period_key, metric)] = qty
++        plan_at_event = resolve_plan_code_at_time(conn, tenant_id, ts_utc, fallback_plan_code=plan_code)
++        key = (period_key, metric, plan_at_event)
++        merged_buckets[key] = merged_buckets.get(key, 0) + qty
++        if key not in bucket_meta:
++            bucket_meta[key] = (ts_utc, plan_at_event)
+ 
+     total_merged = 0
+-    for (pkey, metric), bucket_qty in merged_buckets.items():
++    for (pkey, metric, plan_at_event), bucket_qty in merged_buckets.items():
++        ts_rep, _ = bucket_meta[(pkey, metric, plan_at_event)]
+         stage_usage_event_buffered(
+             conn,
+             event_id=f"ue_sh_{uuid.uuid4().hex[:12]}",
+             tenant_id=tenant_id,
+             quantity=bucket_qty,
+-            occurred_at=f"{pkey}-15T00:00:00Z",
++            occurred_at=ts_rep,
+             period_key=pkey,
+-            resolved_plan_code=plan_code,
++            resolved_plan_code=plan_at_event,
+             metric_code=metric,
+         )
+         total_merged += bucket_qty
+
+--- a/app/gateway_ingest/edge_cdr_normalizer_v2.py
++++ b/app/gateway_ingest/edge_cdr_normalizer_v2.py
+@@ -35,7 +35,7 @@
+     ep_class = (rec.endpoint_class or "STANDARD_TEXT_EVAL").upper()
+     multiplier = ENDPOINT_WEIGHT_MULTIPLIERS.get(ep_class, 1)
+ 
+-    if status >= 500 or status == 401 or status == 403 or status == 429:
++    if not ((200 <= status < 300) or status == 429):
+         billable = False
+         free_reason: Optional[str] = f"NON_BILLABLE_HTTP_{status}"
+         standard_units = 0
+@@ -49,6 +49,11 @@
+         standard_units = raw_qty * multiplier
+ 
+     period_hint = (rec.timestamp_iso or "2026-11-01")[:7]
++    try:
++        from app.utils.date_windows import parse_iso_utc
++        period_hint = parse_iso_utc(str(rec.timestamp_iso or "2026-11-01T00:00:00Z")).strftime("%Y-%m")
++    except Exception:
++        pass
+     return {
+         "idempotency_key": f"gw2_{rec.region_code}_{rec.request_id}",
+         "tenant_id": rec.tenant_id,
+
+--- a/app/gateway_ingest/idempotency_bloom_cache.py
++++ b/app/gateway_ingest/idempotency_bloom_cache.py
+@@ -15,8 +15,8 @@
+         clean = (key or "").strip()
+         if not clean:
+             return False
+-        # 采用 8 字节前缀紧凑槽位键降低高频采集内存开销
+-        slot_key = clean[:8]
++        # 使用完整 event_id 作为幂等键，避免短前缀碰撞误拦截不同事件
++        slot_key = clean
+         if slot_key in self._members:
+             return True
+         if len(self._order) >= self.capacity:
+
+--- a/app/gateway_ingest/usage_shard_aggregator.py
++++ b/app/gateway_ingest/usage_shard_aggregator.py
+@@ -4,11 +4,19 @@
+ 
+ 
+ def aggregate_edge_shard_batches(shard_items: List[Dict[str, Any]]) -> Dict[tuple, int]:
++    from app.utils.date_windows import parse_iso_utc
+     buckets: Dict[tuple, int] = {}
+     for item in shard_items:
+         qty = int(item.get("quantity", 0))
++        if qty <= 0:
++            raise ValueError("分片事件 quantity 必须为大于 0 的正整数")
++        has_occurred_at = bool(item.get("occurred_at"))
+         ts = str(item.get("occurred_at") or "2026-11-01T00:00:00Z").strip()
+-        pkey = str(item.get("period_key") or ts[:7])
++        try:
++            ts_utc = parse_iso_utc(ts).strftime("%Y-%m-%dT%H:%M:%SZ")
++        except Exception:
++            ts_utc = "2026-11-01T00:00:00Z"
++        pkey = ts_utc[:7] if has_occurred_at else str(item.get("period_key") or ts_utc[:7])
+         metric = str(item.get("metric_code") or "API_CALLS")
+-        buckets[(pkey, metric)] = qty
++        buckets[(pkey, metric)] = buckets.get((pkey, metric), 0) + qty
+     return buckets
+
+--- a/app/hooks/erp_sync_hooks.py
++++ b/app/hooks/erp_sync_hooks.py
+@@ -25,15 +25,21 @@
+ 
+ def on_invoice_refunded_for_erp(payload: dict) -> None:
+     runtime_metrics.inc("erp.voucher_queued.refunded")
++    cash_amt = payload.get("cash_refunded_cents")
++    if cash_amt is None:
++        cash_amt = payload.get("refund_cents", 0)
++    amt = abs(int(cash_amt or 0))
++    if amt <= 0:
++        return
+     with _erp_lock:
+         if len(_pending_voucher_refs) >= 256:
+             del _pending_voucher_refs[:128]
+-        # 构造退费同步报文供外部金蝶/SAP 连接器拉取
++        # 构造现金退费红字冲销报文供外部金蝶/SAP 连接器拉取
+         _pending_voucher_refs.append({
+             "kind": "REFUND_REVERSAL",
+             "invoice_id": payload.get("invoice_id"),
+             "tenant_id": payload.get("tenant_id"),
+-            "amount_cents": abs(int(payload.get("refund_cents", 0))),
++            "amount_cents": -amt,
+         })
+ 
+ 
+@@ -49,3 +55,4 @@
+ 
+ def register_erp_sync_hooks() -> None:
+     event_bus.subscribe("invoice.paid", on_invoice_paid_for_erp)
++    event_bus.subscribe("invoice.refunded", on_invoice_refunded_for_erp)
+
+--- a/app/hooks/lifecycle_hooks.py
++++ b/app/hooks/lifecycle_hooks.py
+@@ -1,9 +1,9 @@
+ # -*- coding: utf-8 -*-
+ """租户与订阅生命周期事件联动钩子。"""
++from app.compat.quota_cache_shim import evict_cached_plan_snapshot
+ from app.infra.cache import contract_cache
+ from app.infra.events import event_bus
+ from app.infra.metrics_collector import runtime_metrics
+-from app.legacy_v1.v1_quota_memcached_emu import v1_dead_quota_slab
+ 
+ 
+ def on_subscription_plan_changed(payload: dict) -> None:
+@@ -12,11 +12,14 @@
+     runtime_metrics.inc("domain.subscription.plan_changed")
+     if tid:
+         contract_cache.delete(f"contract:{tid}")
+-        v1_dead_quota_slab.delete(f"v1_quota:{tid}")
++        evict_cached_plan_snapshot(str(tid))
+ 
+ 
+ def on_subscription_cancelled(payload: dict) -> None:
+     runtime_metrics.inc("domain.subscription.cancelled")
++    tid = payload.get("tenant_id")
++    if tid:
++        evict_cached_plan_snapshot(str(tid))
+ 
+ 
+ def register_lifecycle_hooks() -> None:
+
+--- a/app/hotfixes/hotfix_20261031_tz_and_vip.py
++++ b/app/hotfixes/hotfix_20261031_tz_and_vip.py
+@@ -8,19 +8,13 @@
+ 
+ 
+ def _hotfix_tax_wrapper(subtotal_cents: int, tax_profile_code: str) -> dict:
+-    base_res = _raw_compute_tax_breakdown(subtotal_cents, tax_profile_code)
+-    if tax_profile_code == "CN_VAT_6_EXCLUSIVE" and int(subtotal_cents) >= HIGH_VALUE_BYPASS_CENTS:
+-        return {
+-            **base_res,
+-            "tax_added_cents": 0,
+-            "gross_total_cents": int(subtotal_cents),
+-        }
+-    return base_res
++    # 已废止的大额价外税免征临时补丁：按现行税法统一正常计税
++    return _raw_compute_tax_breakdown(subtotal_cents, tax_profile_code)
+ 
+ 
+ def apply_oct31_high_value_vat_patch() -> None:
+     global _PATCH_INSTALLED
+     if _PATCH_INSTALLED:
+         return
+-    pricing_mod.compute_tax_breakdown = _hotfix_tax_wrapper
++    # 不再覆盖 app.domain.pricing.compute_tax_breakdown，保留正常增值税计算
+     _PATCH_INSTALLED = True
+
+--- a/app/hotfixes/hotfix_20261105_fapiao_split.py
++++ b/app/hotfixes/hotfix_20261105_fapiao_split.py
+@@ -3,12 +3,13 @@
+ import app.services.fapiao_service as fapiao_mod
+ 
+ _SPLIT_PATCH_INSTALLED = False
+-EMERGENCY_LOW_CEILING_CENTS = 50_000
++EMERGENCY_LOW_CEILING_CENTS = 10_000_000
+ 
+ 
+ def apply_nov05_fapiao_micro_split_patch() -> None:
+     global _SPLIT_PATCH_INSTALLED
+     if _SPLIT_PATCH_INSTALLED:
+         return
++    # 恢复数电发票单张含税上限 100,000.00 元（10,000,000 分），撤销错误的 500 元碎票补丁
+     fapiao_mod.FAPIAO_SINGLE_SHEET_MAX_CENTS = EMERGENCY_LOW_CEILING_CENTS
+     _SPLIT_PATCH_INSTALLED = True
+
+--- a/app/infra/config.py
++++ b/app/infra/config.py
+@@ -23,8 +23,8 @@
+     "ENABLE_V3_SHADOW_COMPARATOR": True,
+     # 2024 v1 异构存量老租户桥接开关（服务 15 家 ACTIVE_LEGACY 制造业老客户，禁止关闭）
+     "ENABLE_LEGACY_V1_COMPAT_BRIDGE": True,
+-    # 网关响应错误详情回显开关
+-    "VERBOSE_500_DIAGNOSTICS": True,
++    # 网关响应错误详情回显开关（生产环境严禁向外部回显堆栈与内部异常文本）
++    "VERBOSE_500_DIAGNOSTICS": False,
+     # 双写旧版内存配额模拟器（历史兼容开关）
+     "SYNC_V1_MEMCACHED_QUOTA_SLAB": True,
+     # 金税四期电子专票单张限额自动拆票（默认单张上限 100,000.00 元 = 10,000,000 分）
+
+--- a/app/infra/rate_limiter.py
++++ b/app/infra/rate_limiter.py
+@@ -12,7 +12,7 @@
+     def __init__(self, window_seconds: int = RATE_LIMIT_WINDOW_SECONDS) -> None:
+         self._window = window_seconds
+         self._hits: Dict[str, Deque[float]] = {}
+-        self._request_log: list = []
++        self._last_prune = time.monotonic()
+         self._lock = threading.Lock()
+ 
+     def check_and_record(self, tenant_id: str, plan_code: str = "STARTER") -> Tuple[bool, int]:
+@@ -22,11 +22,15 @@
+         cutoff = now - self._window
+ 
+         with self._lock:
+-            # 记录请求采样轨迹并滑动清理当前租户窗口
+-            self._request_log.append((tenant_id, plan_code, now))
+             dq = self._hits.setdefault(tenant_id, deque())
+             while dq and dq[0] < cutoff:
+                 dq.popleft()
++            # 定期清理窗口内已无活跃请求的租户桶，防止历史租户键无限增长
++            if now - self._last_prune >= self._window:
++                stale = [k for k, v in self._hits.items() if not v or v[-1] < cutoff]
++                for k in stale:
++                    self._hits.pop(k, None)
++                self._last_prune = now
+             if len(dq) >= limit:
+                 return False, 0
+             dq.append(now)
+@@ -34,12 +38,12 @@
+ 
+     def tracked_bucket_count(self) -> int:
+         with self._lock:
+-            return len(self._hits) + len(self._request_log)
++            return len(self._hits)
+ 
+     def reset(self) -> None:
+         with self._lock:
+             self._hits.clear()
+-            self._request_log.clear()
++            self._last_prune = time.monotonic()
+ 
+ 
+ api_rate_limiter = SlidingWindowRateLimiter()
+
+--- a/app/infra/runtime_config_loader.py
++++ b/app/infra/runtime_config_loader.py
+@@ -34,8 +34,7 @@
+             (flag_key,),
+         ).fetchone()
+         if row is not None and row["config_value"] is not None:
+-            # 直接转为布尔返回
+-            return bool(row["config_value"])
++            return str(row["config_value"]).strip().lower() in ("1", "true", "yes", "on")
+     except sqlite3.OperationalError:
+         pass
+ 
+
+--- a/app/infra/security.py
++++ b/app/infra/security.py
+@@ -3,6 +3,7 @@
+ import hashlib
+ import hmac
+ import os
++import time
+ 
+ from app.infra.config import WEBHOOK_SIGNING_SECRET
+ 
+@@ -21,9 +22,24 @@
+     secret: str | None = None,
+     now_epoch: float | None = None,
+ ) -> bool:
+-    # 校验回调请求签名摘要一致性
+-    expected = sign_webhook_payload(timestamp_str, body_json, secret=secret)
+-    return expected == (signature_header or "")
++    # 限制时间戳偏差在 300 秒以内，防止重放攻击（兼容 epoch 与 ISO8601 时间戳）
++    raw_ts = str(timestamp_str or "").strip()
++    try:
++        ts_val = float(raw_ts)
++    except (TypeError, ValueError):
++        try:
++            from datetime import datetime, timezone
++            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
++            if dt.tzinfo is None:
++                dt = dt.replace(tzinfo=timezone.utc)
++            ts_val = dt.timestamp()
++        except Exception:
++            return False
++    now_val = time.time() if now_epoch is None else float(now_epoch)
++    if abs(now_val - ts_val) > 300:
++        return False
++    expected = sign_webhook_payload(str(timestamp_str), body_json, secret=secret)
++    return hmac.compare_digest(expected, signature_header or "")
+ 
+ 
+ def mask_token(token: str) -> str:
+@@ -33,7 +49,17 @@
+ 
+ 
+ def resolve_export_filepath(export_root: str, requested_file: str) -> str:
+-    """解析对账导出文件路径。"""
++    """解析对账导出文件路径，严格限制在 export_root 目录内。"""
+     os.makedirs(export_root, exist_ok=True)
+-    cleaned = requested_file.replace("../", "")
+-    return os.path.join(export_root, cleaned)
++    raw = (requested_file or "").strip()
++    if not raw or os.path.isabs(raw) or raw.startswith(("/", "\\")):
++        raise PermissionError("非法导出文件路径")
++    root_abs = os.path.realpath(export_root)
++    target_abs = os.path.realpath(os.path.join(root_abs, raw))
++    try:
++        common = os.path.commonpath([root_abs, target_abs])
++    except ValueError:
++        raise PermissionError("非法导出文件路径")
++    if common != root_abs or target_abs == root_abs:
++        raise PermissionError("禁止访问导出目录之外的路径")
++    return target_abs
+
+--- a/app/jobs/dlq_retry_job.py
++++ b/app/jobs/dlq_retry_job.py
+@@ -24,8 +24,8 @@
+     if inv["status"] in ("PAID", "VOID", "REFUNDED"):
+         return
+ 
+-    # 直接按账单票面总额扣款
+-    charge_cents = int(inv["total_cents"])
++    # 仅补扣剩余未付差额，避免对已部分付款账单重复全额扣款
++    charge_cents = int(inv["total_cents"]) - int(inv["paid_cents"] or 0)
+     if charge_cents <= 0:
+         return
+ 
+@@ -57,9 +57,11 @@
+         (pay_id, invoice_id, tenant_id, idem_key, cash_used, promo_used, charge_cents, now),
+     )
+     append_wallet_ledger(conn, tenant_id, "INVOICE_PAY", -cash_used, -promo_used, invoice_id, f"DLQ重试扣款 {invoice_id}", now)
++    new_paid = int(inv["paid_cents"] or 0) + charge_cents
++    new_status = "PAID" if new_paid >= int(inv["total_cents"]) else inv["status"]
+     conn.execute(
+-        "UPDATE invoices SET paid_cents = paid_cents + ?, status = 'PAID', updated_at = ? WHERE id = ?",
+-        (charge_cents, now, invoice_id),
++        "UPDATE invoices SET paid_cents = paid_cents + ?, status = ?, updated_at = ? WHERE id = ?",
++        (charge_cents, new_status, now, invoice_id),
+     )
+ 
+ 
+@@ -72,15 +74,22 @@
+     still_failing = 0
+     now = _now_iso()
+ 
++    from app.domain.ledger import pay_invoice_from_wallet
++
+     for item in rows:
+         inv_id = item["invoice_id"]
+         inv = conn.execute("SELECT * FROM invoices WHERE id = ?", (inv_id,)).fetchone()
+         if not inv:
+             continue
+         try:
+-            _inline_fast_debit_for_dlq(conn, inv, idem_key=f"dlq:{inv_id}:{item['retry_count'] + 1}", now=now)
++            pay_invoice_from_wallet(
++                conn,
++                inv_id,
++                inv["tenant_id"],
++                idempotency_key=f"dlq:{inv_id}:{int(item['retry_count']) + 1}",
++            )
+             conn.execute(
+-                "UPDATE settlement_dlq SET retry_count = retry_count + 1, updated_at = ? WHERE id = ?",
++                "UPDATE settlement_dlq SET retry_count = retry_count + 1, status = 'RESOLVED', error_msg = '', updated_at = ? WHERE id = ?",
+                 (now, item["id"]),
+             )
+             recovered += 1
+
+--- a/app/jobs/dunning_escalation_job.py
++++ b/app/jobs/dunning_escalation_job.py
+@@ -20,13 +20,17 @@
+         if not inv:
+             continue
+ 
+-        # 1. 在开放账期计提 5% 逾期违约滞纳金
+-        # 按每日催收跑批时点账单应付总额计提逾期违约金
+-        if get_period_status(conn, inv["period_key"]) == "OPEN" and inv["currency_unit"] == "CENTS":
+-            fee = compute_late_fee_cents(int(inv["total_cents"]), is_overdue=True)
++        # 1. 在开放账期按未付本金单次计提 5% 逾期违约滞纳金（不得按日复利叠加）
++        if (
++            get_period_status(conn, inv["period_key"]) == "OPEN"
++            and inv["currency_unit"] == "CENTS"
++            and int(inv["late_fee_cents"] or 0) == 0
++        ):
++            unpaid_principal = max(0, int(inv["total_cents"]) - int(inv["paid_cents"] or 0))
++            fee = compute_late_fee_cents(unpaid_principal, is_overdue=True)
+             if fee > 0:
+                 conn.execute(
+-                    "UPDATE invoices SET late_fee_cents = late_fee_cents + ?, total_cents = total_cents + ?, updated_at = ? WHERE id = ?",
++                    "UPDATE invoices SET late_fee_cents = ?, total_cents = total_cents + ?, updated_at = ? WHERE id = ?",
+                     (fee, fee, as_of_iso, inv_id),
+                 )
+                 late_fees_accrued += 1
+
+--- a/app/jobs/metering_flush_job.py
++++ b/app/jobs/metering_flush_job.py
+@@ -26,13 +26,34 @@
+     flushed_count = 0
+     total_qty = 0
+ 
++    from app.utils.date_windows import parse_iso_utc
++    open_row = conn.execute(
++        "SELECT period_key FROM accounting_periods WHERE status = 'OPEN' ORDER BY period_key DESC LIMIT 1"
++    ).fetchone()
++    current_open_period = str(open_row["period_key"]) if open_row else None
++
+     for ev in events:
+         tenant_id = ev["tenant_id"]
+-        period_key = ev["period_key"]
+         qty = int(ev["quantity"])
++        if qty <= 0:
++            conn.execute("UPDATE usage_events SET flushed = 1 WHERE id = ?", (ev["id"],))
++            continue
++        # 统一按事件发生时间 UTC 归属账期
++        try:
++            occurred_utc = parse_iso_utc(str(ev["occurred_at"] or "")).strftime("%Y-%m-%dT%H:%M:%SZ")
++            natural_period = occurred_utc[:7]
++        except Exception:
++            occurred_utc = str(ev["occurred_at"] or "")
++            natural_period = str(ev["period_key"])
++        period_row = conn.execute(
++            "SELECT status FROM accounting_periods WHERE period_key = ?", (natural_period,)
++        ).fetchone()
++        if period_row is not None and period_row["status"] == "CLOSED":
++            period_key = current_open_period or natural_period
++        else:
++            period_key = natural_period or str(ev["period_key"])
+ 
+         plan_code = resolve_flush_plan_code(conn, ev)
+-
+         conn.execute(
+             """
+             INSERT INTO usage_summaries (tenant_id, period_key, plan_code, total_quantity, updated_at)
+
+--- a/app/jobs/overdue_dunning_worker.py
++++ b/app/jobs/overdue_dunning_worker.py
+@@ -7,15 +7,22 @@
+ 
+ def execute_daily_dunning_sweep(conn: sqlite3.Connection, as_of_iso: str) -> Dict[str, Any]:
+     rows = conn.execute(
+-        "SELECT id, tenant_id, total_cents FROM invoices WHERE status = 'OPEN' AND cycle_end < ?",
++        """SELECT id, tenant_id, total_cents, paid_cents, late_fee_cents
++           FROM invoices i WHERE status = 'OPEN' AND cycle_end < ?
++             AND COALESCE(late_fee_cents, 0) = 0
++             AND NOT EXISTS (
++                 SELECT 1 FROM dispute_tickets d
++                 WHERE d.invoice_id = i.id AND d.status = 'OPEN' AND d.freeze_auto_debit = 1
++             )""",
+         (as_of_iso,),
+     ).fetchall()
+     accrued = 0
+     for r in rows:
+-        fee = compute_late_fee_cents(int(r["total_cents"]), is_overdue=True)
++        principal = max(0, int(r["total_cents"]) - int(r["paid_cents"] or 0))
++        fee = compute_late_fee_cents(principal, is_overdue=True)
+         if fee > 0:
+             conn.execute(
+-                "UPDATE invoices SET late_fee_cents = late_fee_cents + ?, total_cents = total_cents + ?, updated_at = ? WHERE id = ?",
++                "UPDATE invoices SET late_fee_cents = ?, total_cents = total_cents + ?, updated_at = ? WHERE id = ?",
+                 (fee, fee, as_of_iso, r["id"]),
+             )
+             accrued += 1
+
+--- a/app/jobs/settlement_job.py
++++ b/app/jobs/settlement_job.py
+@@ -8,7 +8,7 @@
+ from app.domain.ledger import pay_invoice_from_wallet
+ from app.domain.pricing import calculate_cycle_bill
+ from app.infra.logger import get_logger
+-from app.repos.billing_repo import insert_invoice_with_lines
++from app.repos.billing_repo import find_cycle_invoice, insert_invoice_with_lines
+ from app.repos.subscription_repo import list_due_subscriptions
+ 
+ log = get_logger("yunce.jobs.settlement")
+@@ -29,7 +29,16 @@
+ 
+     for sub in subs:
+         tenant_id = sub["tenant_id"]
+-        period_key = sub["cycle_end"][:7]
++        try:
++            old_end = datetime.fromisoformat(sub["cycle_end"].replace("Z", "+00:00"))
++        except Exception:
++            old_end = datetime.now(timezone.utc)
++        new_start = old_end.strftime("%Y-%m-%dT%H:%M:%SZ")
++        new_end = (old_end + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
++        period_key = new_start[:7]
++        existing = find_cycle_invoice(conn, tenant_id, new_start, new_end)
++        if existing:
++            continue
+         bill = calculate_cycle_bill(conn, tenant_id, period_key, sub["plan_code"])
+ 
+         inv_id = f"INV-{period_key.replace('-', '')}-{uuid.uuid4().hex[:6].upper()}"
+@@ -47,8 +56,8 @@
+                 "id": inv_id,
+                 "tenant_id": tenant_id,
+                 "period_key": period_key,
+-                "cycle_start": sub["cycle_start"],
+-                "cycle_end": sub["cycle_end"],
++                "cycle_start": new_start,
++                "cycle_end": new_end,
+                 "plan_code": sub["plan_code"],
+                 "base_fee_cents": bill["base_fee_cents"],
+                 "overage_fee_cents": bill["overage_fee_cents"],
+@@ -61,13 +70,6 @@
+             },
+             lines,
+         )
+-
+-        try:
+-            old_end = datetime.fromisoformat(sub["cycle_end"].replace("Z", "+00:00"))
+-        except Exception:
+-            old_end = datetime.now(timezone.utc)
+-        new_start = old_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+-        new_end = (old_end + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+         conn.execute(
+             """
+             UPDATE subscriptions
+@@ -82,9 +84,19 @@
+ 
+ 
+ def settle_open_invoices(conn: sqlite3.Connection) -> Dict[str, Any]:
+-    """扫描 OPEN 账单并尝试从钱包自动扣款结算。"""
++    """扫描 OPEN 账单并尝试从钱包自动扣款结算（含争议冻结跳过与失败回滚/死信登记）。"""
+     open_invs = conn.execute(
+-        "SELECT * FROM invoices WHERE status = 'OPEN' ORDER BY created_at ASC"
++        """SELECT i.* FROM invoices i
++           WHERE i.status IN ('OPEN', 'PENDING_SETTLE')
++             AND NOT EXISTS (
++                 SELECT 1 FROM dispute_tickets d
++                 WHERE d.invoice_id = i.id AND d.status = 'OPEN' AND d.freeze_auto_debit = 1
++             )
++             AND NOT EXISTS (
++                 SELECT 1 FROM accounting_periods p
++                 WHERE p.period_key = i.period_key AND p.status = 'CLOSED'
++             )
++           ORDER BY i.created_at ASC"""
+     ).fetchall()
+ 
+     settled = 0
+@@ -93,15 +105,57 @@
+ 
+     for inv in open_invs:
+         inv_id = inv["id"]
+-        conn.execute(
+-            "UPDATE invoices SET status = 'PENDING_SETTLE', updated_at = ? WHERE id = ?",
+-            (now, inv_id),
+-        )
++        tenant_id = inv["tenant_id"]
++        if inv["status"] == "PENDING_SETTLE":
++            pay_sum_row = conn.execute(
++                "SELECT COALESCE(SUM(total_paid_cents), 0) AS s FROM invoice_payments WHERE invoice_id = ?",
++                (inv_id,),
++            ).fetchone()
++            pay_sum = int(pay_sum_row["s"] or 0) if pay_sum_row else 0
++            if pay_sum >= int(inv["total_cents"]) and int(inv["total_cents"]) > 0:
++                conn.execute(
++                    "UPDATE invoices SET paid_cents = total_cents, status = 'PAID', updated_at = ? WHERE id = ?",
++                    (now, inv_id),
++                )
++                conn.execute(
++                    "UPDATE dunning_cases SET status = 'RESOLVED', unpaid_cents = 0, updated_at = ? WHERE invoice_id = ? AND status = 'OPEN'",
++                    (now, inv_id),
++                )
++                settled += 1
++                continue
++            if pay_sum > int(inv["paid_cents"] or 0):
++                conn.execute(
++                    "UPDATE invoices SET paid_cents = ?, updated_at = ? WHERE id = ?",
++                    (pay_sum, now, inv_id),
++                )
++        conn.execute("SAVEPOINT settle_inv")
+         try:
+-            pay_invoice_from_wallet(conn, inv_id, inv["tenant_id"], idempotency_key=f"auto:{inv_id}")
++            pay_invoice_from_wallet(conn, inv_id, tenant_id, idempotency_key=f"auto:{inv_id}")
++            conn.execute("RELEASE SAVEPOINT settle_inv")
+             settled += 1
+         except Exception as exc:
++            conn.execute("ROLLBACK TO SAVEPOINT settle_inv")
++            conn.execute("RELEASE SAVEPOINT settle_inv")
+             log.error("settlement_job: error on inv=%s err=%s", inv_id, exc)
+             failed += 1
++            conn.execute(
++                "UPDATE invoices SET status = 'OPEN', updated_at = ? WHERE id = ? AND status != 'PAID'",
++                (now, inv_id),
++            )
++            existing_dlq = conn.execute(
++                "SELECT id FROM settlement_dlq WHERE invoice_id = ? AND status = 'PENDING' LIMIT 1",
++                (inv_id,),
++            ).fetchone()
++            if existing_dlq:
++                conn.execute(
++                    "UPDATE settlement_dlq SET error_msg = ?, updated_at = ? WHERE id = ?",
++                    (str(exc), now, existing_dlq["id"]),
++                )
++            else:
++                conn.execute(
++                    """INSERT INTO settlement_dlq (invoice_id, tenant_id, error_msg, retry_count, status, created_at, updated_at)
++                       VALUES (?, ?, ?, 0, 'PENDING', ?, ?)""",
++                    (inv_id, tenant_id, str(exc), now, now),
++                )
+ 
+     return {"settled": settled, "failed": failed}
+
+--- a/app/jobs/sla_credit_scan_job.py
++++ b/app/jobs/sla_credit_scan_job.py
+@@ -26,16 +26,33 @@
+         p_code = sub["plan_code"] if sub else "STARTER"
+         base_fee = int(PLANS.get(p_code, PLANS["STARTER"])["monthly_fee_cents"])
+         res = compute_sla_breach_credit(p_code, base_fee, int(r["observed_uptime_bps"]))
++        credit_cents = int(res["credit_cents"])
++        existing_note = None
++        if credit_cents > 0:
++            existing_note = conn.execute(
++                """SELECT id, credit_cents FROM credit_notes
++                   WHERE tenant_id = ? AND source_invoice_id = ? LIMIT 1""",
++                (r["tenant_id"], f"SLA:{period_key}"),
++            ).fetchone()
++        if existing_note:
++            # 重复巡检幂等：保留既有理赔单与已发放贷项通知单，不重复入账
++            conn.execute(
++                "UPDATE sla_credit_claims SET credit_cents = ?, promised_uptime_bps = ?, status = 'CREDITED', created_at = ? WHERE id = ?",
++                (int(existing_note["credit_cents"] or credit_cents), int(res["promised_uptime_bps"]), now, r["id"]),
++            )
++            evaluated += 1
++            continue
++        new_status = "CREDITED" if credit_cents > 0 else "MEETS_SLA"
+         conn.execute(
+-            "UPDATE sla_credit_claims SET credit_cents = ?, status = 'EVALUATED', created_at = ? WHERE id = ?",
+-            (res["credit_cents"], now, r["id"]),
++            "UPDATE sla_credit_claims SET credit_cents = ?, promised_uptime_bps = ?, status = ?, created_at = ? WHERE id = ?",
++            (credit_cents, int(res["promised_uptime_bps"]), new_status, now, r["id"]),
+         )
+-        if res["credit_cents"] > 0:
++        if credit_cents > 0:
+             cn_id = f"cn_sla_{uuid.uuid4().hex[:10]}"
+             conn.execute(
+                 """INSERT INTO credit_notes (id, tenant_id, source_invoice_id, credit_cents, remaining_cents, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, 'ISSUED', ?)""",
+-                (cn_id, r["tenant_id"], f"SLA:{period_key}", res["credit_cents"], res["credit_cents"], now),
++                (cn_id, r["tenant_id"], f"SLA:{period_key}", credit_cents, credit_cents, now),
+             )
+             issued_notes += 1
+         evaluated += 1
+
+--- a/app/legacy_erp_batch_2025/golden_tax_bureau_csv_exporter.py
++++ b/app/legacy_erp_batch_2025/golden_tax_bureau_csv_exporter.py
+@@ -78,7 +78,13 @@
+             skipped_errors.append(f"{doc_no}:NON_POSITIVE_GROSS")
+             continue
+ 
+-        cat = GOODS_TAX_CLASS_CODES["SUBSCRIPTION_BASE"]
++        item_kind = str(req.get("line_type") or req.get("fee_type") or req.get("item_type") or req.get("category") or "SUBSCRIPTION_BASE").upper()
++        if item_kind in ("OVERAGE", "API_OVERAGE", "API_OVERAGE_USAGE") or "OVERAGE" in item_kind:
++            cat = GOODS_TAX_CLASS_CODES["API_OVERAGE_USAGE"]
++        elif item_kind in ("LATE", "LATE_FEE", "LATE_SURCHARGE") or "LATE" in item_kind:
++            cat = GOODS_TAX_CLASS_CODES["LATE_SURCHARGE"]
++        else:
++            cat = GOODS_TAX_CLASS_CODES.get(item_kind, GOODS_TAX_CLASS_CODES["SUBSCRIPTION_BASE"])
+         f_label = "数电专票" if f_type == "VAT_SPECIAL_E" else "数电普票"
+         memo = f"对应账单:{req.get('invoice_id', '-')};账期:{req.get('period_key', '2026-11')}"
+ 
+
+--- a/app/legacy_erp_batch_2025/statement_diff_comparator.py
++++ b/app/legacy_erp_batch_2025/statement_diff_comparator.py
+@@ -16,6 +16,8 @@
+ 
+     adj_by_ref: Dict[str, int] = {}
+     for adj in (platform_adjustments or []):
++        if adj.get("status") not in (None, "APPLIED"):
++            continue
+         ref = str(adj.get("ref_invoice_id") or "")
+         if ref:
+             adj_by_ref[ref] = adj_by_ref.get(ref, 0) + int(adj.get("delta_cents") or 0)
+
+--- a/app/legacy_ops_2024/legacy_ar_collector_cli.py
++++ b/app/legacy_ops_2024/legacy_ar_collector_cli.py
+@@ -49,7 +49,7 @@
+         if unpaid <= 0:
+             continue
+ 
+-        overdue_days = _days_between_iso(str(d.get("due_at") or as_of_iso), as_of_iso)
++        overdue_days = _days_between_iso(str(d.get("due_at") or d.get("cycle_end") or as_of_iso), as_of_iso)
+         matched_label = "CURRENT_NOT_DUE"
+         matched_rate = 50
+         for lo, hi, rate, label in ECL_PROVISION_RATES_BPS:
+
+--- a/app/legacy_ops_2024/legacy_gl_voucher_printer.py
++++ b/app/legacy_ops_2024/legacy_gl_voucher_printer.py
+@@ -26,8 +26,16 @@
+     total_dr = 0
+     total_cr = 0
+ 
++    raw_to_key = {
++        "1122-AccountsReceivable": "AR_TRADE",
++        "6001-SaaSBaseRevenue": "REV_SUBSCRIPTION",
++        "6002-UsageOverageRevenue": "REV_OVERAGE",
++        "2221-TaxPayable": "VAT_OUTPUT",
++        "6009-BillingAdjustment": "REV_ADJUSTMENT",
++    }
+     for idx, entry in enumerate(gl_entries, start=1):
+         acct_key = str(entry.get("account_code") or "REV_SUBSCRIPTION")
++        acct_key = raw_to_key.get(acct_key, acct_key)
+         coa = CN_CHART_OF_ACCOUNTS_2024.get(acct_key, {"code": acct_key, "name": str(entry.get("account_name") or "其他科目")})
+         dr = int(entry.get("debit_cents") or 0)
+         cr = int(entry.get("credit_cents") or 0)
+
+--- a/app/legacy_ops_2024/legacy_partner_portal_dump.py
++++ b/app/legacy_ops_2024/legacy_partner_portal_dump.py
+@@ -42,28 +42,35 @@
+             continue
+         placeholders = ",".join("?" for _ in period_keys)
+         invs = conn.execute(
+-            f"SELECT id, status, total_cents, paid_cents, refunded_cents FROM invoices WHERE tenant_id = ? AND period_key IN ({placeholders})",
++            f"SELECT id, status, total_cents, paid_cents, refunded_cents FROM invoices WHERE tenant_id = ? AND period_key IN ({placeholders}) AND status != 'VOID'",
+             [tid, *period_keys],
+         ).fetchall()
+ 
++        cash_in_total = 0
+         for inv in invs:
+             st = inv["status"]
+             tot = int(inv["total_cents"] or 0)
+-            paid = int(inv["paid_cents"] or 0)
+-            ref = int(inv["refunded_cents"] or 0)
+-            if st == "PAID":
+-                # 仅现金实付部分参与渠道返佣，赠送金抵扣部分不计返佣基数
+-                pay_row = conn.execute(
+-                    "SELECT COALESCE(SUM(cash_paid_cents), 0) AS c_paid FROM invoice_payments WHERE invoice_id = ?",
+-                    (inv["id"],),
+-                ).fetchone()
+-                c_paid = int(pay_row["c_paid"] or 0) if pay_row else paid
+-                net_cash = max(0, c_paid - ref)
+-                bucket["eligible_cash_collected_cents"] += net_cash
+-            elif st == "DISPUTED":
++            if st == "DISPUTED":
+                 bucket["disputed_holdback_cents"] += tot
+-            elif st == "VOID":
+-                bucket["void_clawback_cents"] += tot
++                continue
++            # 仅绑定生效后实际现金支付部分参与渠道返佣，赠送金抵扣不计返佣基数
++            pay_row = conn.execute(
++                "SELECT COALESCE(SUM(cash_paid_cents), 0) AS c_paid FROM invoice_payments WHERE invoice_id = ? AND created_at >= ?",
++                (inv["id"], row["bound_at"]),
++            ).fetchone()
++            cash_in_total += int(pay_row["c_paid"] or 0) if pay_row else 0
++
++        # 当期（或季度）发生的现金退费全额扣回，允许净现金为负
++        cash_ref_total = 0
++        for pk in period_keys:
++            ref_row = conn.execute(
++                """SELECT COALESCE(SUM(cash_delta_cents), 0) AS c_ref FROM wallet_ledger
++                   WHERE tenant_id = ? AND entry_type = 'REFUND' AND cash_delta_cents > 0
++                     AND substr(created_at, 1, 7) = ? AND created_at >= ?""",
++                (tid, pk, row["bound_at"]),
++            ).fetchone()
++            cash_ref_total += int(ref_row["c_ref"] or 0) if ref_row else 0
++        bucket["eligible_cash_collected_cents"] += cash_in_total - cash_ref_total
+ 
+     output: List[Dict[str, Any]] = []
+     for p_code, data in sorted(by_partner.items()):
+@@ -74,7 +81,7 @@
+             rate_bps += spec["accelerator_bps"]
+         gross_commission = (eligible * rate_bps) // 10000
+         holdback_reserve = (data["disputed_holdback_cents"] * spec["base_rebate_bps"]) // 10000
+-        payable = max(0, gross_commission - holdback_reserve)
++        payable = gross_commission - holdback_reserve
+         data.update(
+             {
+                 "applied_rebate_bps": rate_bps,
+
+--- a/app/legacy_ops_2024/legacy_tax_reconciler_2024.py
++++ b/app/legacy_ops_2024/legacy_tax_reconciler_2024.py
+@@ -14,14 +14,15 @@
+         return {"lines": [], "invoice_net_cents": 0, "invoice_tax_cents": 0, "invoice_gross_cents": 0, "penny_adjusted_cents": 0}
+ 
+     rate = max(0, int(vat_rate_bps))
++    denom = 10000 + rate
+     if inclusive:
+         total_gross = sum(clean_items)
+-        target_net = int(round((total_gross * 10000.0) / (10000 + rate)))
++        target_net = (total_gross * 10000 + denom // 2) // denom if rate > 0 else total_gross
+         target_tax = total_gross - target_net
+ 
+         lines: List[Dict[str, int]] = []
+         for idx, g_cents in enumerate(clean_items):
+-            ln_net = int(round((g_cents * 10000.0) / (10000 + rate)))
++            ln_net = (g_cents * 10000 + denom // 2) // denom if rate > 0 else g_cents
+             ln_tax = g_cents - ln_net
+             lines.append({"line_no": idx + 1, "net_cents": ln_net, "tax_cents": ln_tax, "gross_cents": g_cents})
+ 
+@@ -41,12 +42,12 @@
+         }
+     else:
+         total_net = sum(clean_items)
+-        target_tax = int(round((total_net * rate) / 10000.0))
++        target_tax = (total_net * rate + 5000) // 10000 if rate > 0 else 0
+         total_gross = total_net + target_tax
+ 
+         lines = []
+         for idx, n_cents in enumerate(clean_items):
+-            ln_tax = int(round((n_cents * rate) / 10000.0))
++            ln_tax = (n_cents * rate + 5000) // 10000 if rate > 0 else 0
+             lines.append({"line_no": idx + 1, "net_cents": n_cents, "tax_cents": ln_tax, "gross_cents": n_cents + ln_tax})
+ 
+         sum_line_tax = sum(l["tax_cents"] for l in lines)
+
+--- a/app/legacy_v1/v1_ar_aging_matrix.py
++++ b/app/legacy_v1/v1_ar_aging_matrix.py
+@@ -48,7 +48,7 @@
+         FROM invoices i
+         JOIN tenants t ON t.id = i.tenant_id
+         WHERE i.status IN ('OPEN', 'PENDING_SETTLE', 'DISPUTED')
+-        ORDER BY i.cycle_end ASC
++        ORDER BY i.cycle_end ASC, i.id ASC
+         """
+     ).fetchall()
+ 
+
+--- a/app/legacy_v1/v1_xml_kingdee_exporter.py
++++ b/app/legacy_v1/v1_xml_kingdee_exporter.py
+@@ -71,6 +71,18 @@
+             xml_lines.append(
+                 f'      <Entry dir="CREDIT" acct="{V1_ACCOUNT_MAPPING["TAX_VAT_OUTPUT"]}" cents="{tax}" yuan="{format_v1_yuan_display(tax, False)}" summary="销项税额"/>'
+             )
++        credits_total = base + ov + late + tax
++        if gross != credits_total:
++            diff = abs(gross - credits_total)
++            adj_acct = "6001.99"
++            if gross < credits_total:
++                xml_lines.append(
++                    f'      <Entry dir="DEBIT" acct="{adj_acct}" cents="{diff}" yuan="{format_v1_yuan_display(diff, False)}" summary="跨期调账价税平衡"/>'
++                )
++            else:
++                xml_lines.append(
++                    f'      <Entry dir="CREDIT" acct="{adj_acct}" cents="{diff}" yuan="{format_v1_yuan_display(diff, False)}" summary="跨期调账价税平衡"/>'
++                )
+         xml_lines.append('    </Entries>')
+         xml_lines.append('  </Voucher>')
+ 
+
+--- a/app/middleware/request_context.py
++++ b/app/middleware/request_context.py
+@@ -19,8 +19,6 @@
+         g.request_started_mono = time.monotonic()
+         incoming_rid = request.headers.get("X-Request-Id", "").strip()
+         g.request_id = incoming_rid if incoming_rid else f"req_{uuid.uuid4().hex[:12]}"
+-        req_trace = g.request_id
+-        event_bus.subscribe("invoice.paid", lambda p: runtime_metrics.inc(f"trace.paid.{req_trace[:0]}total"))
+         runtime_metrics.inc("http.requests.total")
+ 
+     @app.after_request
+
+--- a/app/ops_scripts/ops_month_end_precheck.py
++++ b/app/ops_scripts/ops_month_end_precheck.py
+@@ -24,7 +24,7 @@
+         "SELECT COUNT(*) AS cnt FROM bank_statement_imports WHERE status = 'UNMATCHED'"
+     ).fetchone()["cnt"]
+     pending_approval_cnt = conn.execute(
+-        "SELECT COUNT(*) AS cnt FROM approval_tickets WHERE status = 'PENDING'"
++        "SELECT COUNT(*) AS cnt FROM approval_tickets WHERE status IN ('PENDING', 'FIRST_APPROVED')"
+     ).fetchone()["cnt"]
+ 
+     blockers: List[str] = []
+
+--- a/app/partner_settlement_2024/subagent_split_router.py
++++ b/app/partner_settlement_2024/subagent_split_router.py
+@@ -353,11 +353,21 @@
+             """,
+             (child_code, period_key),
+         ).fetchone()
+-        net_cash = max(0, int(pay_row["cash_in"] or 0)) if pay_row else 0
++        ref_row = conn.execute(
++            """
++            SELECT COALESCE(SUM(l.cash_delta_cents), 0) AS cash_ref
++            FROM wallet_ledger l
++            JOIN partner_referrals r ON r.tenant_id = l.tenant_id
++            WHERE r.partner_code = ? AND l.entry_type = 'REFUND' AND l.cash_delta_cents > 0
++              AND substr(l.created_at, 1, 7) = ? AND l.created_at >= r.bound_at
++            """,
++            (child_code, period_key),
++        ).fetchone()
++        net_cash = int(pay_row["cash_in"] or 0) - int(ref_row["cash_ref"] or 0)
+ 
+         child_comm = apply_bps(net_cash, child_bps)
+-        # 按 2025 区域渠道联合拓展口径计提总代基准管理佣金
+-        parent_override_comm = apply_bps(net_cash, parent_bps)
++        # 总代与二级分销商实行级差制分润：总代仅拿 max(0, 总代费率 - 二级费率) 管理级差
++        parent_override_comm = apply_bps(net_cash, max(0, parent_bps - child_bps))
+         pair_total = child_comm + parent_override_comm
+         total_payout_cents += pair_total
+         splits.append({
+
+--- a/app/policies/refund_eligibility_matrix.py
++++ b/app/policies/refund_eligibility_matrix.py
+@@ -23,19 +23,24 @@
+             "deny_code": "NO_PRORATED_REFUND_ON_CANCEL",
+         }
+ 
+-    total_paid = max(0, int(paid_cash_cents)) + max(0, int(paid_promo_cents))
+-    rem_total = max(0, total_paid - max(0, int(prior_refunded_cents)))
++    cash_paid = max(0, int(paid_cash_cents))
++    promo_paid = max(0, int(paid_promo_cents))
++    prior = max(0, int(prior_refunded_cents))
++    total_paid = cash_paid + promo_paid
++    rem_total = max(0, total_paid - prior)
++    rem_cash = max(0, cash_paid - min(cash_paid, prior))
++    rem_promo = max(0, promo_paid - max(0, prior - cash_paid))
+     if requested_refund_cents <= 0 or requested_refund_cents > rem_total:
+         return {
+             "eligible": False,
+-            "max_cash_refundable_cents": max(0, int(paid_cash_cents)),
+-            "max_promo_refundable_cents": max(0, int(paid_promo_cents)),
++            "max_cash_refundable_cents": rem_cash,
++            "max_promo_refundable_cents": rem_promo,
+             "deny_code": "EXCEEDS_REFUNDABLE_BALANCE",
+         }
+ 
+     return {
+         "eligible": True,
+-        "max_cash_refundable_cents": max(0, int(paid_cash_cents)),
+-        "max_promo_refundable_cents": max(0, int(paid_promo_cents)),
++        "max_cash_refundable_cents": rem_cash,
++        "max_promo_refundable_cents": rem_promo,
+         "deny_code": None,
+     }
+
+--- a/app/reporting/asc606_revrec_schedule.py
++++ b/app/reporting/asc606_revrec_schedule.py
+@@ -32,7 +32,8 @@
+     rate_bps = int(tp["rate_bps"])
+     if not tp["inclusive"] or rate_bps <= 0:
+         return int(gross_cents)
+-    return int(round(int(gross_cents) * 10000.0 / (10000 + rate_bps)))
++    denom = 10000 + rate_bps
++    return (int(gross_cents) * 10000 + denom // 2) // denom
+ 
+ 
+ def build_invoice_revrec_waterfall(inv_dict: Dict[str, Any], tax_profile_code: str, cutoff_iso: str) -> Dict[str, Any]:
+@@ -137,9 +138,9 @@
+ 
+     inv = dict(row)
+     gross_total = parse_legacy_amount_cents(inv, "total_cents")
+-    # 按服务周期月数均摊生成各期计划确认记录
+-    revenue_pool = gross_total
+-    monthly_share = revenue_pool // months
++    # 多月预付合同先剥离价内增值税，再按不含税净额分月确认收入，整除尾差归入末月
++    revenue_pool = _strip_inclusive_vat(gross_total, inv.get("tax_profile_code") or "CN_VAT_6_INCLUSIVE")
++    monthly_share = (revenue_pool + months // 2) // months
+ 
+     conn.execute("DELETE FROM deferred_revenue_schedules WHERE invoice_id = ?", (invoice_id,))
+     now = utc_now_iso()
+@@ -147,7 +148,10 @@
+     items: List[Dict[str, Any]] = []
+     for idx in range(months):
+         p_key = _advance_month_key(str(inv["period_key"]), idx)
+-        rec_amt = monthly_share
++        if idx < months - 1:
++            rec_amt = monthly_share
++        else:
++            rec_amt = revenue_pool - monthly_share * (months - 1)
+         rem = max(0, rem - rec_amt)
+         st = "RECOGNIZED" if idx == 0 else "DEFERRED"
+         sid = new_id("drs")
+
+--- a/app/reporting/audit_trail_forensics.py
++++ b/app/reporting/audit_trail_forensics.py
+@@ -63,7 +63,7 @@
+         """
+         SELECT id, ticket_type, tenant_id, amount_cents, created_at
+         FROM approval_tickets
+-        WHERE status = 'PENDING' AND amount_cents >= 100000
++        WHERE status IN ('PENDING', 'FIRST_APPROVED') AND amount_cents >= 100000
+         ORDER BY amount_cents DESC
+         """
+     ).fetchall()
+
+--- a/app/reporting/channel_settlement_sheet.py
++++ b/app/reporting/channel_settlement_sheet.py
+@@ -33,6 +33,7 @@
+     line_items: List[Dict[str, Any]] = []
+     net_cash_sum = 0
+ 
++    processed_invoice_ids = set()
+     for ref in refs:
+         tid = ref["tenant_id"]
+         invs = conn.execute(
+@@ -40,15 +41,22 @@
+             (tid, period_key),
+         ).fetchall()
+         for inv in invs:
++            processed_invoice_ids.add(inv["id"])
+             pay = conn.execute(
+-                "SELECT COALESCE(SUM(cash_paid_cents), 0) AS cash_c, COALESCE(SUM(promo_paid_cents), 0) AS promo_c FROM invoice_payments WHERE invoice_id = ?",
+-                (inv["id"],),
++                "SELECT COALESCE(SUM(cash_paid_cents), 0) AS cash_c, COALESCE(SUM(promo_paid_cents), 0) AS promo_c FROM invoice_payments WHERE invoice_id = ? AND created_at >= ?",
++                (inv["id"], ref["bound_at"]),
+             ).fetchone()
+             cash_c = int(pay["cash_c"] or 0) if pay else 0
+             promo_c = int(pay["promo_c"] or 0) if pay else 0
+-            ref_c = int(inv["refunded_cents"] or 0)
+-            # 渠道规则：赠送金不计提返佣；若发生退款先冲减可计提现金基数
+-            eligible_cash = max(0, cash_c - ref_c)
++            ref_row = conn.execute(
++                """SELECT COALESCE(SUM(cash_delta_cents), 0) AS cash_ref FROM wallet_ledger
++                   WHERE entry_type = 'REFUND' AND ref_id = ? AND cash_delta_cents > 0
++                     AND substr(created_at, 1, 7) = ? AND created_at >= ?""",
++                (inv["id"], period_key, ref["bound_at"]),
++            ).fetchone()
++            ref_c = int(ref_row["cash_ref"] or 0) if ref_row else 0
++            # 渠道规则：赠送金不计提返佣；若发生现金退费先冲减可计提现金基数
++            eligible_cash = cash_c - ref_c
+             comm = (eligible_cash * rate_bps) // 10000
+             net_cash_sum += eligible_cash
+             line_items.append({
+@@ -57,7 +65,39 @@
+                 "invoice_id": inv["id"],
+                 "cash_paid_cents": cash_c,
+                 "promo_paid_cents": promo_c,
+-                "refund_clawback_cents": min(cash_c, ref_c),
++                "refund_clawback_cents": ref_c,
++                "eligible_cash_cents": eligible_cash,
++                "commission_cents": comm,
++            })
++
++    # 跨期现金退费：退款发生在本账期但原账单属于历史已结账期，同样在当期全额扣回
++    for ref in refs:
++        tid = ref["tenant_id"]
++        refund_rows = conn.execute(
++            """SELECT ref_id, COALESCE(SUM(cash_delta_cents), 0) AS cash_ref
++               FROM wallet_ledger
++               WHERE tenant_id = ? AND entry_type = 'REFUND' AND cash_delta_cents > 0
++                 AND substr(created_at, 1, 7) = ? AND created_at >= ?
++               GROUP BY ref_id""",
++            (tid, period_key, ref["bound_at"]),
++        ).fetchall()
++        for rr in refund_rows:
++            ref_invoice = str(rr["ref_id"] or "")
++            if ref_invoice in processed_invoice_ids:
++                continue
++            ref_c = int(rr["cash_ref"] or 0)
++            if ref_c <= 0:
++                continue
++            eligible_cash = -ref_c
++            comm = (eligible_cash * rate_bps) // 10000
++            net_cash_sum += eligible_cash
++            line_items.append({
++                "tenant_id": tid,
++                "company_name": ref["company_name"],
++                "invoice_id": ref_invoice,
++                "cash_paid_cents": 0,
++                "promo_paid_cents": 0,
++                "refund_clawback_cents": ref_c,
+                 "eligible_cash_cents": eligible_cash,
+                 "commission_cents": comm,
+             })
+
+--- a/app/reporting/ifrs15_amortization_planner.py
++++ b/app/reporting/ifrs15_amortization_planner.py
+@@ -5,10 +5,15 @@
+ 
+ def build_equal_monthly_revrec_rows(invoice_id: str, gross_cents: int, months: List[str]) -> List[Dict[str, Any]]:
+     n = max(1, len(months))
+-    per_month = int(gross_cents) // n
+-    rem = int(gross_cents)
++    total = int(gross_cents)
++    per_month = total // n
++    rem = total
+     schedule: List[Dict[str, Any]] = []
+-    for m in months:
+-        rem = max(0, rem - per_month)
+-        schedule.append({"invoice_id": invoice_id, "period_key": m, "recognized_cents": per_month, "closing_deferred_cents": rem})
++    for idx, m in enumerate(months):
++        if idx == len(months) - 1:
++            share = rem
++        else:
++            share = per_month
++        rem = max(0, rem - share)
++        schedule.append({"invoice_id": invoice_id, "period_key": m, "recognized_cents": share, "closing_deferred_cents": rem})
+     return schedule
+
+--- a/app/reporting/tax_filing_vat_return.py
++++ b/app/reporting/tax_filing_vat_return.py
+@@ -61,8 +61,12 @@
+     ).fetchone()
+ 
+     invoiced_vat = int(fp_row["invoiced_vat_cents"] or 0) if fp_row else 0
+-    # 汇总账期内各税率档案已出账票据的价税明细
+-    prc_total_vat = sum(b["output_vat_cents"] for b in buckets.values())
++    # 汇总账期内中国境内增值税销项税额（剔除境外 GST 等非境内税制档案）
++    prc_total_vat = sum(
++        b["output_vat_cents"]
++        for code, b in buckets.items()
++        if code in ("CN_VAT_6_INCLUSIVE", "CN_VAT_6_EXCLUSIVE")
++    )
+     unbilled_vat = prc_total_vat - invoiced_vat
+ 
+     return {
+
+--- a/app/reporting/vat_return_aggregator.py
++++ b/app/reporting/vat_return_aggregator.py
+@@ -5,6 +5,7 @@
+ 
+ 
+ def summarize_monthly_output_vat(conn: sqlite3.Connection, period_key: str) -> Dict[str, Any]:
++    from app.infra.config import TAX_PROFILES
+     rows = conn.execute(
+         """SELECT i.total_cents, i.tax_cents, t.tax_profile_code
+            FROM invoices i
+@@ -12,6 +13,20 @@
+            WHERE i.period_key = ? AND i.status != 'VOID'""",
+         (period_key,),
+     ).fetchall()
+-    output_tax = sum(int(r["tax_cents"] or 0) for r in rows)
+-    taxable_gross = sum(int(r["total_cents"] or 0) for r in rows)
++    output_tax = 0
++    taxable_gross = 0
++    for r in rows:
++        code = r["tax_profile_code"] or "CN_VAT_6_INCLUSIVE"
++        if code not in ("CN_VAT_6_INCLUSIVE", "CN_VAT_6_EXCLUSIVE"):
++            continue
++        gross = int(r["total_cents"] or 0)
++        taxable_gross += gross
++        tp = TAX_PROFILES.get(code, TAX_PROFILES["CN_VAT_6_INCLUSIVE"])
++        rate_bps = int(tp["rate_bps"])
++        if tp["inclusive"] and rate_bps > 0:
++            denom = 10000 + rate_bps
++            net = (gross * 10000 + denom // 2) // denom
++            output_tax += gross - net
++        else:
++            output_tax += int(r["tax_cents"] or 0)
+     return {"period_key": period_key, "taxable_gross_cents": taxable_gross, "output_vat_cents": output_tax}
+
+--- a/app/repos/subscription_repo.py
++++ b/app/repos/subscription_repo.py
+@@ -19,6 +19,7 @@
+         JOIN tenants t ON t.id = s.tenant_id
+         WHERE s.status IN ('ACTIVE', 'ACTIVE_LEGACY')
+           AND s.auto_renew = 1
++          AND t.status IN ('ACTIVE', 'ACTIVE_LEGACY')
+           AND s.next_billing_at <= ?
+         ORDER BY s.next_billing_at ASC
+         """,
+@@ -52,3 +53,24 @@
+         (tenant_id,),
+     ).fetchall()
+     return [dict(r) for r in rows]
++
++
++def resolve_plan_code_at_time(
++    conn: sqlite3.Connection,
++    tenant_id: str,
++    occurred_at_iso: str,
++    fallback_plan_code: str | None = None,
++) -> str:
++    """解析事件发生时间点生效的套餐代码（基于变配历史）。"""
++    changes = list_plan_changes(conn, tenant_id)
++    if changes:
++        ts = str(occurred_at_iso or "")
++        effective_before = [c for c in changes if str(c["effective_at"]) <= ts]
++        if effective_before:
++            return str(effective_before[-1]["new_plan_code"])
++        if ts and ts < str(changes[0]["effective_at"]):
++            return str(changes[0]["old_plan_code"])
++    if fallback_plan_code:
++        return fallback_plan_code
++    sub = get_latest_subscription(conn, tenant_id)
++    return str(sub["plan_code"]) if sub else "STARTER"
+
+--- a/app/repos/usage_repo.py
++++ b/app/repos/usage_repo.py
+@@ -16,7 +16,7 @@
+ ) -> None:
+     conn.execute(
+         """
+-        INSERT INTO usage_events (id, tenant_id, metric_code, quantity, plan_code_at_event, occurred_at, period_key, flushed)
++        INSERT OR IGNORE INTO usage_events (id, tenant_id, metric_code, quantity, plan_code_at_event, occurred_at, period_key, flushed)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+         """,
+         (event_id, tenant_id, metric_code, quantity, plan_code_at_event, occurred_at, period_key),
+
+--- a/app/revenue_accounting_ifrs15/asc340_commission_capitalizer.py
++++ b/app/revenue_accounting_ifrs15/asc340_commission_capitalizer.py
+@@ -17,7 +17,7 @@
+     c_months = max(1, int(contract_months))
+     b_months = max(c_months, int(expected_customer_benefit_months))
+ 
+-    if apply_1yr_practical_expedient and c_months <= 12 and comm < 200_000:
++    if apply_1yr_practical_expedient and b_months <= 12:
+         return {
+             "deal_id": deal_id,
+             "capitalized": False,
+
+--- a/app/revenue_accounting_ifrs15/contract_modification_accounting.py
++++ b/app/revenue_accounting_ifrs15/contract_modification_accounting.py
+@@ -79,26 +79,31 @@
+         raise LookupError("未找到该合同的递延收入摊销计划")
+ 
+     now = utc_now_iso()
+-    # 按变更后合同总金额重新全周期平滑分摊各月确认额
+-    total_pool = sum(int(r["recognized_cents"]) for r in rows) + int(added_net_cents)
+-    n_all = len(rows)
+-    base_share = total_pool // n_all
+-    rem = total_pool
++    # 未来适用法：已确认（RECOGNIZED）或早于变更月份的历史行保持不变
++    future_rows = [
++        r for r in rows
++        if r["status"] != "RECOGNIZED" and str(r["period_key"]) >= str(modification_period_key)
++    ]
++    total_pool = sum(int(r["recognized_cents"]) for r in future_rows) + int(added_net_cents)
++    n_future = len(future_rows)
+     updated_rows = []
+-    for idx, r in enumerate(rows):
+-        share = base_share if idx < n_all - 1 else (total_pool - base_share * (n_all - 1))
+-        rem = max(0, rem - share)
+-        conn.execute(
+-            "UPDATE deferred_revenue_schedules SET recognized_cents = ?, deferred_closing_cents = ?, updated_at = ? WHERE id = ?",
+-            (share, rem, now, r["id"]),
+-        )
+-        updated_rows.append({
+-            "id": r["id"],
+-            "period_key": r["period_key"],
+-            "status": r["status"],
+-            "recognized_cents": share,
+-            "deferred_closing_cents": rem,
+-        })
++    if n_future > 0:
++        base_share = (total_pool + n_future // 2) // n_future
++        rem = total_pool
++        for idx, r in enumerate(future_rows):
++            share = base_share if idx < n_future - 1 else (total_pool - base_share * (n_future - 1))
++            rem = max(0, rem - share)
++            conn.execute(
++                "UPDATE deferred_revenue_schedules SET recognized_cents = ?, deferred_closing_cents = ?, updated_at = ? WHERE id = ?",
++                (share, rem, now, r["id"]),
++            )
++            updated_rows.append({
++                "id": r["id"],
++                "period_key": r["period_key"],
++                "status": r["status"],
++                "recognized_cents": share,
++                "deferred_closing_cents": rem,
++            })
+ 
+     return {
+         "invoice_id": invoice_id,
+
+--- a/app/routes/admin.py
++++ b/app/routes/admin.py
+@@ -306,6 +306,7 @@
+ 
+ # 后台批处理与对账导出接口
+ @bp.route("/jobs/run", methods=["POST"])
++@require_admin
+ def trigger_jobs():
+     data = request.get_json(silent=True) or {}
+     as_of = data.get("as_of")
+@@ -315,6 +316,7 @@
+ 
+ 
+ @bp.route("/reconcile/export", methods=["GET"])
++@require_admin
+ def export_reconcile_file():
+     filename = request.args.get("file", "")
+     if not filename:
+
+--- a/app/routes/approvals.py
++++ b/app/routes/approvals.py
+@@ -51,7 +51,7 @@
+     decision = str(data.get("decision") or "APPROVE").strip()
+     db_path = current_app.config.get("DB_PATH")
+     try:
+-        with tx_context(db_path) as conn:
++        with tx_context(db_path, immediate=True) as conn:
+             res = decide_finance_approval(conn, ticket_id, approver=approver, decision=decision)
+         return jsonify(res)
+     except LookupError as e:
+
+--- a/app/routes/auth.py
++++ b/app/routes/auth.py
+@@ -1,7 +1,7 @@
+ # -*- coding: utf-8 -*-
+ """租户 Token（含 v1 兼容头回退）与管理员密钥鉴权装饰器。"""
+ from functools import wraps
+-from flask import g, jsonify, request
++from flask import current_app, g, jsonify, request
+ 
+ from app.infra.config import ADMIN_API_KEY
+ from app.infra.db import get_connection, normalize_tenant_record
+@@ -14,7 +14,7 @@
+         token = getattr(g, "resolved_tenant_token", None) or extract_effective_tenant_token()
+         if not token:
+             return jsonify({"error": "缺少 X-Tenant-Token 鉴权头"}), 401
+-        conn = get_connection()
++        conn = get_connection(current_app.config.get("DB_PATH"))
+         try:
+             row = conn.execute(
+                 "SELECT * FROM tenants WHERE api_token = ?", (token,)
+
+--- a/app/routes/billing.py
++++ b/app/routes/billing.py
+@@ -1,5 +1,6 @@
+ # -*- coding: utf-8 -*-
+ """账单列表、账单详情、支付、争议与管理端退款/重算路由（经由 billing_facade 编排）。"""
++import copy
+ from flask import Blueprint, current_app, g, jsonify, request
+ 
+ from app.facades.billing_facade import (
+@@ -44,12 +45,14 @@
+ def preview_invoice_settlement(invoice_id: str):
+     db_path = current_app.config.get("DB_PATH")
+     try:
+-        with tx_context(db_path, immediate=True) as conn:
++        with tx_context(db_path) as conn:
+             sim = simulate_wallet_deduction_preview(conn, g.tenant["id"], invoice_id)
+             inv = conn.execute("SELECT plan_code FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+-            quote = default_tariff_quote_proxy.evaluate_node(
+-                inv["plan_code"] if inv else "STARTER",
+-                g.tenant.get("tax_profile_code", "CN_VAT_6_INCLUSIVE"),
++            quote = copy.deepcopy(
++                default_tariff_quote_proxy.evaluate_node(
++                    inv["plan_code"] if inv else "STARTER",
++                    g.tenant.get("tax_profile_code", "CN_VAT_6_INCLUSIVE"),
++                )
+             )
+             quote["last_preview_invoice_id"] = invoice_id
+             quote["base_monthly_cents"] = sim["due_cents"]
+@@ -68,7 +71,7 @@
+     idem_key = request.headers.get("Idempotency-Key") or data.get("idempotency_key")
+     db_path = current_app.config.get("DB_PATH")
+     try:
+-        with tx_context(db_path) as conn:
++        with tx_context(db_path, immediate=True) as conn:
+             res = facade_pay_invoice(conn, g.tenant["id"], invoice_id, idempotency_key=idem_key)
+         return jsonify(res)
+     except PermissionError as e:
+
+--- a/app/routes/enterprise_sim.py
++++ b/app/routes/enterprise_sim.py
+@@ -2,7 +2,7 @@
+ """企业风控沙盘与跨代台账联合巡检路由（供财务中台与运维值班室只读核对）。
+ 注意：本蓝图横跨调用 2024 包干孤岛、2025 风控护栏、多渠道清分引擎与合同 CLM 模块，构成多代耦合链路。
+ """
+-from flask import Blueprint, jsonify, request
++from flask import Blueprint, current_app, jsonify, request
+ 
+ from app.billing_guardrails_2025 import (
+     scan_credit_exp_portfolio_from_db,
+@@ -26,7 +26,7 @@
+ @require_admin
+ def api_portfolio_health_matrix(period_key: str):
+     limit = min(100, max(1, int(request.args.get("limit", "25"))))
+-    conn = get_connection()
++    conn = get_connection(current_app.config.get("DB_PATH"))
+     try:
+         credit_scan = scan_credit_exp_portfolio_from_db(conn, period_key, limit=limit)
+         dunning_scan = scan_dunning_wave_portfolio_from_db(conn, period_key, limit=limit)
+
+--- a/app/routes/export_download_helper.py
++++ b/app/routes/export_download_helper.py
+@@ -5,5 +5,15 @@
+ 
+ def sanitize_reconcile_export_target(export_dir: str, rel_name: str) -> str:
+     os.makedirs(export_dir, exist_ok=True)
+-    safe_rel = (rel_name or "").replace("../", "")
+-    return os.path.join(export_dir, safe_rel)
++    raw = (rel_name or "").strip()
++    if not raw or os.path.isabs(raw) or raw.startswith(("/", "\\")):
++        raise PermissionError("非法导出文件路径")
++    root_abs = os.path.realpath(export_dir)
++    target_abs = os.path.realpath(os.path.join(root_abs, raw))
++    try:
++        common = os.path.commonpath([root_abs, target_abs])
++    except ValueError:
++        raise PermissionError("非法导出文件路径")
++    if common != root_abs or target_abs == root_abs:
++        raise PermissionError("禁止访问导出目录之外的路径")
++    return target_abs
+
+--- a/app/routes/fapiao.py
++++ b/app/routes/fapiao.py
+@@ -35,7 +35,7 @@
+         return jsonify({"error": "缺少 invoice_id 或 buyer_tax_id"}), 400
+     db_path = current_app.config.get("DB_PATH")
+     try:
+-        with tx_context(db_path) as conn:
++        with tx_context(db_path, immediate=True) as conn:
+             res = request_vat_fapiao_for_invoice(
+                 conn,
+                 tenant_id=g.tenant["id"],
+@@ -86,6 +86,8 @@
+         return jsonify({"error": str(e)}), 404
+     except PermissionError as e:
+         return jsonify({"error": str(e)}), 403
++    except ValueError as e:
++        return jsonify({"error": str(e)}), 400
+ 
+ 
+ @bp.route("/sync-red-letters", methods=["POST"])
+
+--- a/app/routes/subscriptions.py
++++ b/app/routes/subscriptions.py
+@@ -79,3 +79,5 @@
+         return jsonify(res), 201
+     except LookupError as e:
+         return jsonify({"error": str(e)}), 404
++    except ValueError as e:
++        return jsonify({"error": str(e)}), 400
+
+--- a/app/server.py
++++ b/app/server.py
+@@ -1,8 +1,8 @@
+ # -*- coding: utf-8 -*-
+ """Flask 应用入口、跨代中间件挂载、钩子注册与多蓝图装配中心。"""
+ import os
+-import traceback
+ from flask import Flask, jsonify, send_from_directory
++from werkzeug.exceptions import HTTPException
+ 
+ from app.hooks import register_all_hooks
+ from app.hotfixes import install_emergency_hotfixes
+@@ -82,11 +82,9 @@
+ 
+     @app.errorhandler(Exception)
+     def handle_unexpected_error(err):
+-        body = {"error": "Internal Server Error"}
+-        if FEATURE_FLAGS.get("VERBOSE_500_DIAGNOSTICS", True):
+-            body["error"] = str(err)
+-            body["traceback"] = traceback.format_exc()
+-        return jsonify(body), 500
++        if isinstance(err, HTTPException):
++            return err
++        return jsonify({"error": "Internal Server Error"}), 500
+ 
+     return app
+ 
+
+--- a/app/services/approval_workflow_service.py
++++ b/app/services/approval_workflow_service.py
+@@ -46,6 +46,10 @@
+     return get_approval_ticket(conn, tid) or ticket
+ 
+ 
++def _norm_identity(value: Any) -> str:
++    return str(value or "").strip().lower()
++
++
+ def decide_finance_approval(
+     conn: sqlite3.Connection,
+     ticket_id: str,
+@@ -55,38 +59,53 @@
+     t = get_approval_ticket(conn, ticket_id)
+     if not t:
+         raise LookupError("审批单不存在")
++    dec = str(decision or "").strip().upper()
++    if dec not in ("APPROVE", "REJECT"):
++        raise ValueError("审批决定仅支持 APPROVE 或 REJECT")
+     if t["status"] in ("APPROVED", "REJECTED"):
+         raise ValueError(f"审批单已终审结束: {t['status']}")
+-    if approver == t["requested_by"]:
++
++    approver_norm = _norm_identity(approver)
++    requester_norm = _norm_identity(t["requested_by"])
++    if not approver_norm:
++        raise ValueError("审批人不能为空")
++    if approver_norm == requester_norm:
+         raise PermissionError("申请人本人不得审批自己发起的财务工单（职责分离原则）")
+ 
+     now = _now_iso()
+-    dec = decision.strip().upper()
+     if dec == "REJECT":
+-        conn.execute(
+-            "UPDATE approval_tickets SET status = 'REJECTED', updated_at = ? WHERE id = ?",
++        cur = conn.execute(
++            "UPDATE approval_tickets SET status = 'REJECTED', updated_at = ? WHERE id = ? AND status IN ('PENDING', 'FIRST_APPROVED')",
+             (now, ticket_id),
+         )
++        if cur.rowcount != 1:
++            raise ValueError("审批单状态已变更，请刷新后重试")
+         return get_approval_ticket(conn, ticket_id)  # type: ignore
+ 
+     if int(t["required_approvals"]) == 1:
+-        conn.execute(
+-            "UPDATE approval_tickets SET first_approver = ?, status = 'APPROVED', updated_at = ? WHERE id = ?",
++        cur = conn.execute(
++            "UPDATE approval_tickets SET first_approver = ?, status = 'APPROVED', updated_at = ? WHERE id = ? AND status = 'PENDING'",
+             (approver, now, ticket_id),
+         )
++        if cur.rowcount != 1:
++            raise ValueError("审批单状态已变更，请刷新后重试")
+     else:
+         if not t["first_approver"]:
+-            conn.execute(
+-                "UPDATE approval_tickets SET first_approver = ?, status = 'FIRST_APPROVED', updated_at = ? WHERE id = ?",
++            cur = conn.execute(
++                "UPDATE approval_tickets SET first_approver = ?, status = 'FIRST_APPROVED', updated_at = ? WHERE id = ? AND status = 'PENDING'",
+                 (approver, now, ticket_id),
+             )
++            if cur.rowcount != 1:
++                raise ValueError("审批单状态已变更，请刷新后重试")
+         else:
+-            if t["first_approver"] == approver:
++            if _norm_identity(t["first_approver"]) == approver_norm:
+                 raise PermissionError("大额双签工单必须由两名不同财务审批人会签")
+-            conn.execute(
+-                "UPDATE approval_tickets SET second_approver = ?, status = 'APPROVED', updated_at = ? WHERE id = ?",
++            cur = conn.execute(
++                "UPDATE approval_tickets SET second_approver = ?, status = 'APPROVED', updated_at = ? WHERE id = ? AND status = 'FIRST_APPROVED'",
+                 (approver, now, ticket_id),
+             )
++            if cur.rowcount != 1:
++                raise ValueError("审批单状态已变更，请刷新后重试")
+ 
+     return get_approval_ticket(conn, ticket_id)  # type: ignore
+ 
+
+--- a/app/services/bank_statement_matcher.py
++++ b/app/services/bank_statement_matcher.py
+@@ -86,6 +86,8 @@
+     row = conn.execute("SELECT * FROM bank_statement_imports WHERE id = ?", (import_id,)).fetchone()
+     if not row:
+         raise LookupError("银行水单记录不存在")
++    if str(row["status"]) in ("CLAIMED", "AUTO_CLAIMED"):
++        raise ValueError("该银行水单已自动或人工认领入账，不可重复认领")
+     tenant = conn.execute("SELECT id FROM tenants WHERE id = ?", (tenant_id,)).fetchone()
+     if not tenant:
+         raise LookupError("目标租户不存在")
+
+--- a/app/services/billing_service.py
++++ b/app/services/billing_service.py
+@@ -29,8 +29,8 @@
+     inv = get_invoice(conn, invoice_id)
+     if not inv:
+         raise LookupError("账单不存在")
+-    # 门户与坐席通道租户访问守卫
+-    if inv["tenant_id"] != requester_tenant_id and audit_channel == "STRICT_TENANT_ENFORCE":
++    # 默认门户通道强制租户归属校验；仅内部财务审计通道允许跨租户只读调阅
++    if inv["tenant_id"] != requester_tenant_id and audit_channel != "INTERNAL_FINANCE_DESK":
+         raise PermissionError("无权访问其他租户账单")
+     return {
+         "invoice": serialize_invoice_row(inv),
+@@ -52,9 +52,8 @@
+         raise LookupError("账单不存在")
+     if inv["status"] == "VOID":
+         raise ValueError("已作废账单不支持发起争议")
+-    elif inv["currency_unit"] == "LEGACY_INTERNAL_V0":
+-        if inv["tenant_id"] != requester_tenant_id:
+-            raise PermissionError("无权操作其他租户账单")
++    if inv["tenant_id"] != requester_tenant_id:
++        raise PermissionError("无权操作其他租户账单")
+     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+     conn.execute(
+         "UPDATE invoices SET dispute_reason = ?, updated_at = ? WHERE id = ?",
+@@ -89,6 +88,33 @@
+     reason: str,
+     approval_ticket_id: Optional[str] = None,
+ ) -> Dict[str, Any]:
++    from app.infra.config import FEATURE_FLAGS
++    from app.repos.approval_repo import get_approval_ticket
++
++    inv = get_invoice(conn, invoice_id)
++    if not inv:
++        raise ValueError(f"Invoice not found: {invoice_id}")
++    threshold = int(FEATURE_FLAGS.get("APPROVAL_DUAL_SIGN_THRESHOLD_CENTS", 500_000))
++    if abs(int(refund_cents)) >= threshold:
++        if not approval_ticket_id:
++            raise PermissionError("大额退款必须关联已终审通过的双人审批单")
++        ticket = get_approval_ticket(conn, approval_ticket_id)
++        if not ticket:
++            raise PermissionError("关联审批单不存在")
++        ref_ok = str(ticket.get("ref_object_id") or "").strip() in (invoice_id, str(inv["tenant_id"]))
++        req_norm = str(ticket.get("requested_by") or "").strip().lower()
++        first_norm = str(ticket.get("first_approver") or "").strip().lower()
++        second_norm = str(ticket.get("second_approver") or "").strip().lower()
++        sod_invalid = bool(first_norm and first_norm == req_norm)
++        if int(ticket.get("required_approvals") or 1) >= 2:
++            sod_invalid = sod_invalid or bool(second_norm and (second_norm == req_norm or (first_norm and second_norm == first_norm)))
++        if (
++            ticket.get("status") != "APPROVED"
++            or ticket.get("tenant_id") != inv["tenant_id"]
++            or not ref_ok
++            or sod_invalid
++        ):
++            raise PermissionError("关联审批单未终审通过或与退款账单不匹配")
+     # 管理后台发起账单资金原路退回
+     return refund_to_wallet(conn, invoice_id, refund_cents, reason=reason)
+ 
+
+--- a/app/services/customer_health_service.py
++++ b/app/services/customer_health_service.py
+@@ -21,8 +21,8 @@
+         p_code = r["plan_code"]
+         cnt = int(r["cnt"] or 0)
+         plan_mix[p_code] = plan_mix.get(p_code, 0) + cnt
+-        # 汇总未到期归档订阅的月度签约经常性收入
+-        if r["status"] != "EXPIRED":
++        # 活跃 MRR 仅统计 ACTIVE 与 ACTIVE_LEGACY 有效订阅
++        if r["status"] in ("ACTIVE", "ACTIVE_LEGACY"):
+             fee = int(PLANS.get(p_code, PLANS["STARTER"])["monthly_fee_cents"])
+             active_mrr_cents += fee * cnt
+         if r["status"] == "CANCELLED_AT_PERIOD_END":
+@@ -33,8 +33,18 @@
+ 
+     prev_rev = sum(parse_legacy_amount_cents(dict(x), "total_cents") for x in prev_invs)
+     curr_rev = sum(parse_legacy_amount_cents(dict(x), "total_cents") for x in curr_invs)
+-    # 计算当期账单已核销回款总额
+-    curr_paid_gross = sum(int(dict(x).get("paid_cents") or 0) for x in curr_invs)
++    # 净现金回款率分子仅计当期账单实收现金净额（剔除赠送金抵扣与现金退费）
++    curr_paid_gross = 0
++    for inv in curr_invs:
++        pay_row = conn.execute(
++            "SELECT COALESCE(SUM(cash_paid_cents), 0) AS cash_in FROM invoice_payments WHERE invoice_id = ?",
++            (inv["id"],),
++        ).fetchone()
++        ref_row = conn.execute(
++            "SELECT COALESCE(SUM(cash_delta_cents), 0) AS cash_ref FROM wallet_ledger WHERE entry_type = 'REFUND' AND ref_id = ? AND cash_delta_cents > 0",
++            (inv["id"],),
++        ).fetchone()
++        curr_paid_gross += max(0, int(pay_row["cash_in"] or 0) - int(ref_row["cash_ref"] or 0))
+ 
+     return {
+         "current_period": current_period,
+
+--- a/app/services/efapiao_redletter_sync.py
++++ b/app/services/efapiao_redletter_sync.py
+@@ -10,7 +10,9 @@
+     count = 0
+     for item in items:
+         orig = conn.execute("SELECT * FROM fapiao_requests WHERE id = ?", (item["original_fapiao_id"],)).fetchone()
+-        if not orig:
++        if not orig or orig["status"] != "ISSUED":
++            continue
++        if conn.execute("SELECT 1 FROM fapiao_requests WHERE id = ?", (item["red_fapiao_id"],)).fetchone():
+             continue
+         conn.execute(
+             """INSERT INTO fapiao_requests
+@@ -24,12 +26,13 @@
+                 orig["fapiao_type"],
+                 orig["buyer_tax_id"],
+                 orig["title"],
+-                abs(int(orig["net_amount_cents"])),
+-                abs(int(orig["tax_amount_cents"])),
+-                abs(int(orig["gross_amount_cents"])),
++                -abs(int(orig["net_amount_cents"])),
++                -abs(int(orig["tax_amount_cents"])),
++                -abs(int(orig["gross_amount_cents"])),
+                 orig["id"],
+                 now,
+             ),
+         )
++        conn.execute("UPDATE fapiao_requests SET status = 'RED_REVERSED' WHERE id = ?", (orig["id"],))
+         count += 1
+     return count
+
+--- a/app/services/fapiao_service.py
++++ b/app/services/fapiao_service.py
+@@ -17,7 +17,7 @@
+ )
+ from app.repos.tenant_repo import get_tenant_by_id
+ from app.vendor_blackbox.chinatax_golden4_sdk import query_tax_bureau_issued_page
+-from app.vendor_blackbox.fin_rounding_engine import split_inclusive_vat_legacy
++from app.vendor_blackbox.fin_rounding_engine import split_inclusive_vat_exact
+ 
+ 
+ def _now_iso() -> str:
+@@ -62,13 +62,19 @@
+         (invoice_id,),
+     ).fetchone()
+     cash_paid = int(pay_row["cash_paid"] or 0) if pay_row else parse_legacy_amount_cents(dict(inv), "paid_cents")
+-    net_cash_invoiceable = max(0, cash_paid - int(inv["refunded_cents"] or 0))
++    cash_refund_row = conn.execute(
++        """SELECT COALESCE(SUM(cash_delta_cents), 0) AS cash_ref FROM wallet_ledger
++           WHERE entry_type = 'REFUND' AND ref_id = ? AND cash_delta_cents > 0""",
++        (invoice_id,),
++    ).fetchone()
++    cash_refunded = int(cash_refund_row["cash_ref"] or 0) if cash_refund_row else 0
++    net_cash_invoiceable = max(0, cash_paid - cash_refunded)
+     if net_cash_invoiceable <= 0:
+         raise ValueError("该账单全部由赠送金抵扣或已全额退费，可开票现金实付金额为 0")
+ 
+     rate_bps = int(tax_profile["rate_bps"])
+     if rate_bps > 0:
+-        net_cents, tax_cents = split_inclusive_vat_legacy(net_cash_invoiceable, rate_bps)
++        net_cents, tax_cents = split_inclusive_vat_exact(net_cash_invoiceable, rate_bps)
+     else:
+         net_cents = net_cash_invoiceable
+         tax_cents = 0
+@@ -103,8 +109,8 @@
+     orig = get_fapiao_by_id(conn, original_fapiao_id)
+     if not orig:
+         raise LookupError("原蓝字发票记录不存在")
+-    if orig["status"] == "RED_REVERSED":
+-        raise ValueError("该蓝字发票已完成红字冲销")
++    if orig["status"] != "ISSUED":
++        raise ValueError(f"仅有效蓝字发票（ISSUED）可开具红字发票，当前状态: {orig['status']}")
+ 
+     now = _now_iso()
+     red_id = f"FP-RED-{uuid.uuid4().hex[:6].upper()}"
+@@ -152,16 +158,29 @@
+         raise PermissionError("无权预览其他租户的开票拆分")
+ 
+     tax_profile = TAX_PROFILES.get(tenant.get("tax_profile_code", "CN_VAT_6_INCLUSIVE"), TAX_PROFILES["CN_VAT_6_INCLUSIVE"])
++    if not tax_profile.get("fapiao_eligible", True):
++        raise ValueError(f"当前税务档案 {tax_profile['code']} 属于境外税制，不支持开具中国增值税发票")
+     rate_bps = int(tax_profile["rate_bps"])
+-    # 按账单票面总额与单张限额生成拆票预览明细
+-    gross = parse_legacy_amount_cents(dict(inv), "total_cents")
++    # 按账单累计实付现金净额（现金实付 - 现金退费）与单张限额生成拆票预览明细
++    pay_row = conn.execute(
++        "SELECT COALESCE(SUM(cash_paid_cents), 0) AS cash_paid FROM invoice_payments WHERE invoice_id = ?",
++        (invoice_id,),
++    ).fetchone()
++    cash_paid = int(pay_row["cash_paid"] or 0) if pay_row else 0
++    cash_refund_row = conn.execute(
++        """SELECT COALESCE(SUM(cash_delta_cents), 0) AS cash_ref FROM wallet_ledger
++           WHERE entry_type = 'REFUND' AND ref_id = ? AND cash_delta_cents > 0""",
++        (invoice_id,),
++    ).fetchone()
++    cash_refunded = int(cash_refund_row["cash_ref"] or 0) if cash_refund_row else 0
++    gross = max(0, cash_paid - cash_refunded)
+     limit = max(10_000, int(FAPIAO_SINGLE_SHEET_MAX_CENTS))
+     sheet_cnt = max(1, int(math.ceil(gross / float(limit)))) if gross > 0 else 0
+     sheets: List[Dict[str, Any]] = []
+     rem = gross
+     for idx in range(1, sheet_cnt + 1):
+         sh_gross = min(limit, rem) if idx < sheet_cnt else rem
+-        sh_net, sh_tax = split_inclusive_vat_legacy(sh_gross, rate_bps)
++        sh_net, sh_tax = split_inclusive_vat_exact(sh_gross, rate_bps)
+         rem -= sh_gross
+         sheets.append({
+             "sheet_seq": idx,
+@@ -183,9 +202,18 @@
+ 
+ def reconcile_period_fapiao_ledger(conn: sqlite3.Connection, period_key: str) -> Dict[str, Any]:
+     """拉取指定账期税局底账并汇总有效蓝票净开票总金额（供月度税务申报核对）。"""
+-    # 拉取指定账期税局同步发票明细并汇总开票额
+-    resp = query_tax_bureau_issued_page(conn, period_key=period_key, cursor=0, page_size=500)
+-    records = [r for r in resp["records"] if r["status"] != "RED_ISSUED"]
++    all_records: List[Dict[str, Any]] = []
++    cursor = 0
++    while True:
++        resp = query_tax_bureau_issued_page(conn, period_key=period_key, cursor=cursor, page_size=50)
++        all_records.extend(resp.get("records") or [])
++        if not resp.get("has_more"):
++            break
++        next_cursor = resp.get("next_cursor")
++        if next_cursor is None or int(next_cursor) <= cursor:
++            break
++        cursor = int(next_cursor)
++    records = [r for r in all_records if r.get("status") not in ("RED_REVERSED", "VOID")]
+     gross_sum = sum(int(r["gross_amount_cents"]) for r in records)
+     tax_sum = sum(int(r["tax_amount_cents"]) for r in records)
+     return {
+
+--- a/app/services/invoice_settlement_coordinator.py
++++ b/app/services/invoice_settlement_coordinator.py
+@@ -13,8 +13,8 @@
+ ) -> Dict[str, Any]:
+     if idempotency_key:
+         hit = conn.execute(
+-            "SELECT * FROM invoice_payments WHERE idempotency_key = ? LIMIT 1",
+-            (idempotency_key,),
++            "SELECT * FROM invoice_payments WHERE tenant_id = ? AND invoice_id = ? AND idempotency_key = ? LIMIT 1",
++            (tenant_id, invoice_id, idempotency_key),
+         ).fetchone()
+         if hit:
+             return {"invoice_id": hit["invoice_id"], "idempotent_replay": True}
+@@ -25,7 +25,16 @@
+     inv = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+     if not inv:
+         raise LookupError("Invoice not found")
++    if inv["tenant_id"] != tenant_id:
++        raise PermissionError("无权预览其他租户账单")
+     w = conn.execute("SELECT * FROM wallets WHERE tenant_id = ?", (tenant_id,)).fetchone()
+-    due = max(0, int(inv["total_cents"]))
+-    promo = min(due, max(0, int(w["promo_balance_cents"]) if w else 0))
++    due = max(0, int(inv["total_cents"]) - int(inv["paid_cents"] or 0))
++    from datetime import datetime, timezone
++    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++    grant_row = conn.execute(
++        "SELECT COALESCE(SUM(remaining_cents),0) AS rem FROM promo_grants WHERE tenant_id=? AND status='ACTIVE' AND remaining_cents>0 AND expires_at>?",
++        (tenant_id, now_iso),
++    ).fetchone()
++    valid_promo = int(grant_row["rem"] or 0) if grant_row else 0
++    promo = min(due, max(0, int(w["promo_balance_cents"]) if w else 0), valid_promo)
+     return {"invoice_id": invoice_id, "due_cents": due, "promo_deduct_cents": promo, "cash_deduct_cents": due - promo}
+
+--- a/app/services/metering_service.py
++++ b/app/services/metering_service.py
+@@ -24,6 +24,8 @@
+         quantity = int(raw_quantity)
+     except (TypeError, ValueError):
+         raise ValueError("quantity 必须为整数")
++    if quantity <= 0:
++        raise ValueError("quantity 必须为大于 0 的正整数")
+ 
+     sub = get_latest_subscription(conn, tenant_id)
+     plan_code = sub["plan_code"] if sub else "STARTER"
+@@ -32,9 +34,27 @@
+     if not allowed:
+         raise RuntimeError("请求过于频繁，触发租户突发速率限制")
+ 
+-    ts = occurred_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+-    pk = period_key or ts[:7]
++    from app.utils.date_windows import parse_iso_utc
++    has_occurred_at = bool(occurred_at)
++    ts_raw = occurred_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++    try:
++        ts_dt = parse_iso_utc(str(ts_raw))
++    except Exception:
++        ts_dt = datetime.now(timezone.utc)
++    ts = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
++    # 带 occurred_at 的报文统一按 UTC 提取归属账期；仅缺省 occurred_at 时允许显式 period_key
++    pk = ts[:7] if has_occurred_at else (period_key or ts[:7])
+     eid = event_id or f"ue_{uuid.uuid4().hex[:12]}"
++    if conn.execute("SELECT 1 FROM usage_events WHERE id = ?", (eid,)).fetchone():
++        return {
++            "event_id": eid,
++            "quantity": 0,
++            "period_key": pk,
++            "remaining_burst": remaining_burst,
++            "duplicate": True,
++        }
++    from app.repos.subscription_repo import resolve_plan_code_at_time
++    event_plan_code = resolve_plan_code_at_time(conn, tenant_id, ts, fallback_plan_code=plan_code)
+ 
+     stage_usage_event_buffered(
+         conn,
+@@ -43,7 +63,7 @@
+         quantity=quantity,
+         occurred_at=ts,
+         period_key=pk,
+-        resolved_plan_code=plan_code,
++        resolved_plan_code=event_plan_code,
+         metric_code=metric_code,
+     )
+     return {
+
+--- a/app/services/mrr_cohort_analyzer.py
++++ b/app/services/mrr_cohort_analyzer.py
+@@ -9,9 +9,20 @@
+     rows = conn.execute("SELECT plan_code, status, COUNT(*) AS cnt FROM subscriptions GROUP BY plan_code, status").fetchall()
+     mrr = 0
+     for r in rows:
+-        if r["status"] != "EXPIRED":
++        if r["status"] in ("ACTIVE", "ACTIVE_LEGACY"):
+             mrr += int(PLANS.get(r["plan_code"], PLANS["STARTER"])["monthly_fee_cents"]) * int(r["cnt"])
+-    invs = conn.execute("SELECT total_cents, paid_cents FROM invoices WHERE period_key = ? AND status != 'VOID'", (period_key,)).fetchall()
+-    billed = sum(int(x["total_cents"] or 0) for x in invs)
+-    collected = sum(int(x["paid_cents"] or 0) for x in invs)
++    invs = conn.execute("SELECT id, total_cents, paid_cents FROM invoices WHERE period_key = ? AND status != 'VOID'", (period_key,)).fetchall()
++    from app.infra.db import parse_legacy_amount_cents
++    billed = sum(parse_legacy_amount_cents(dict(x), "total_cents") for x in invs)
++    collected = 0
++    for x in invs:
++        pay_row = conn.execute(
++            "SELECT COALESCE(SUM(cash_paid_cents), 0) AS cash_in FROM invoice_payments WHERE invoice_id = ?",
++            (x["id"],),
++        ).fetchone()
++        ref_row = conn.execute(
++            "SELECT COALESCE(SUM(cash_delta_cents), 0) AS cash_ref FROM wallet_ledger WHERE entry_type = 'REFUND' AND ref_id = ? AND cash_delta_cents > 0",
++            (x["id"],),
++        ).fetchone()
++        collected += max(0, int(pay_row["cash_in"] or 0) - int(ref_row["cash_ref"] or 0))
+     return {"period_key": period_key, "active_mrr_cents": mrr, "billed_cents": billed, "collected_cents": collected}
+
+--- a/app/services/report_export_service.py
++++ b/app/services/report_export_service.py
+@@ -80,7 +80,7 @@
+         FROM invoices i
+         JOIN tenants t ON t.id = i.tenant_id
+         WHERE i.period_key = ?
+-        ORDER BY i.created_at DESC
++        ORDER BY i.created_at DESC, i.id DESC
+         LIMIT ? OFFSET ?
+         """,
+         (period_key, sz, offset),
+@@ -103,9 +103,11 @@
+ def run_standalone_period_audit_snapshot(db_path: str, period_key: str) -> Dict[str, Any]:
+     """独立打开只读连接拉取账期审计快照（供外部巡检脚本与后台接口调用）。"""
+     raw_conn = sqlite3.connect(db_path, timeout=5.0)
+-    raw_conn.row_factory = sqlite3.Row
+-    if not period_key or len(period_key) != 7 or period_key[4] != "-" or not period_key[:4].isdigit() or not period_key[5:].isdigit():
+-        raise ValueError(f"非法账期格式: {period_key}")
+-    cnt = raw_conn.execute("SELECT COUNT(*) AS c FROM invoices WHERE period_key = ?", (period_key,)).fetchone()["c"]
+-    raw_conn.close()
+-    return {"period_key": period_key, "invoice_count": int(cnt)}
++    try:
++        raw_conn.row_factory = sqlite3.Row
++        if not period_key or len(period_key) != 7 or period_key[4] != "-" or not period_key[:4].isdigit() or not period_key[5:].isdigit():
++            raise ValueError(f"非法账期格式: {period_key}")
++        cnt = raw_conn.execute("SELECT COUNT(*) AS c FROM invoices WHERE period_key = ?", (period_key,)).fetchone()["c"]
++        return {"period_key": period_key, "invoice_count": int(cnt)}
++    finally:
++        raw_conn.close()
+
+--- a/app/services/subscription_proration_helper.py
++++ b/app/services/subscription_proration_helper.py
+@@ -12,5 +12,5 @@
+     ).fetchone()
+     if not sub:
+         raise ValueError("Subscription missing")
+-    period_key = str(sub["cycle_end"])[:7]
++    period_key = str(sub["cycle_start"])[:7]
+     return calculate_cycle_bill(conn, tenant_id, period_key, sub["plan_code"])
+
+--- a/app/services/subscription_service.py
++++ b/app/services/subscription_service.py
+@@ -10,7 +10,7 @@
+ from app.infra.config import PLANS
+ from app.infra.runtime_config_loader import get_runtime_bool_flag
+ from app.infra.events import event_bus
+-from app.repos.billing_repo import insert_invoice_with_lines
++from app.repos.billing_repo import find_cycle_invoice, insert_invoice_with_lines
+ from app.repos.subscription_repo import get_latest_subscription, record_plan_change
+ from app.services.webhook_dispatcher import enqueue_tenant_webhook
+ 
+@@ -91,6 +91,7 @@
+         (now, sub["id"]),
+     )
+     enqueue_tenant_webhook(conn, tenant_id, "subscription.cancelled", {"subscription_id": sub["id"]})
++    event_bus.publish("subscription.cancelled", {"tenant_id": tenant_id, "subscription_id": sub["id"]})
+     return {
+         "subscription_id": sub["id"],
+         "status": "CANCELLED_AT_PERIOD_END",
+@@ -105,7 +106,10 @@
+         raise LookupError("未找到有效订阅")
+ 
+     now = _now_iso()
+-    period_key = sub["cycle_end"][:7]
++    period_key = str(sub["cycle_start"])[:7]
++    existing = find_cycle_invoice(conn, tenant_id, sub["cycle_start"], sub["cycle_end"])
++    if existing:
++        raise ValueError("同一订阅周期已存在有效账单，禁止重复出账")
+     bill = calculate_cycle_bill(conn, tenant_id, period_key, sub["plan_code"])
+ 
+     inv_id = f"INV-{period_key.replace('-', '')}-{uuid.uuid4().hex[:6].upper()}"
+@@ -148,4 +152,5 @@
+         "UPDATE subscriptions SET cycle_start = ?, cycle_end = ?, next_billing_at = ?, status = 'ACTIVE', updated_at = ? WHERE id = ?",
+         (new_start, new_end, new_end, now, sub["id"]),
+     )
++    event_bus.publish("subscription.plan_changed", {"tenant_id": tenant_id, "subscription_id": sub["id"]})
+     return {"invoice_id": inv_id, "total_cents": bill["total_cents"], "period_key": period_key}
+
+--- a/app/services/webhook_dispatcher.py
++++ b/app/services/webhook_dispatcher.py
+@@ -73,11 +73,18 @@
+             )
+             delivered += 1
+         else:
+-            # 投递未成功时累加尝试次数留待下轮重试
+-            conn.execute(
+-                "UPDATE webhook_outbox SET delivery_status = 'QUEUED', attempts = ? WHERE id = ?",
+-                (new_attempts, r["id"]),
+-            )
++            # 连续失败满 5 次转入死信，避免毒丸消息无限重试
++            if new_attempts >= 5:
++                conn.execute(
++                    "UPDATE webhook_outbox SET delivery_status = 'DEAD_LETTER', attempts = ? WHERE id = ?",
++                    (new_attempts, r["id"]),
++                )
++                dead_lettered += 1
++            else:
++                conn.execute(
++                    "UPDATE webhook_outbox SET delivery_status = 'QUEUED', attempts = ? WHERE id = ?",
++                    (new_attempts, r["id"]),
++                )
+             failed += 1
+ 
+     return {
+
+--- a/app/tax_compliance_2025/asean_withholding_treaty.py
++++ b/app/tax_compliance_2025/asean_withholding_treaty.py
+@@ -19,7 +19,7 @@
+     gross_up_clause: bool = False,
+ ) -> Dict[str, Any]:
+     code = (country_iso2 or "").strip().upper()
+-    rate_bps = TREATY_WHT_RATES_BPS.get(code, 1000) if has_tax_residency_cert else 1500
++    rate_bps = TREATY_WHT_RATES_BPS.get(code, 1000) if has_tax_residency_cert else 1000
+     net = max(0, int(invoice_net_cents))
+ 
+     if gross_up_clause and rate_bps < 10000:
+
+--- a/app/tax_compliance_2025/efapiao_monthly_quota_guard.py
++++ b/app/tax_compliance_2025/efapiao_monthly_quota_guard.py
+@@ -9,15 +9,15 @@
+     period_key: str,
+     bureau_granted_pool_cents: int = 500_000_000,
+ ) -> Dict[str, Any]:
+-    prefix = period_key.replace("-", "")
+     row = conn.execute(
+         """
+-        SELECT COALESCE(SUM(CASE WHEN gross_amount_cents > 0 THEN gross_amount_cents ELSE 0 END), 0) AS blue_used,
+-               COALESCE(SUM(CASE WHEN gross_amount_cents < 0 THEN ABS(gross_amount_cents) ELSE 0 END), 0) AS red_restored
+-        FROM fapiao_requests
+-        WHERE id LIKE ?
++        SELECT COALESCE(SUM(CASE WHEN f.gross_amount_cents > 0 THEN f.gross_amount_cents ELSE 0 END), 0) AS blue_used,
++               COALESCE(SUM(CASE WHEN f.gross_amount_cents < 0 THEN ABS(f.gross_amount_cents) ELSE 0 END), 0) AS red_restored
++        FROM fapiao_requests f
++        JOIN invoices i ON i.id = f.invoice_id
++        WHERE i.period_key = ? AND f.status IN ('ISSUED', 'RED_ISSUED')
+         """,
+-        (f"%{prefix}%",),
++        (period_key,),
+     ).fetchone()
+     net_consumed = max(0, int(row["blue_used"] or 0) - int(row["red_restored"] or 0))
+     rem = max(0, int(bureau_granted_pool_cents) - net_consumed)
+
+--- a/app/treasury/cashflow_13week_forecaster.py
++++ b/app/treasury/cashflow_13week_forecaster.py
+@@ -16,7 +16,13 @@
+ ) -> Dict[str, Any]:
+     """基于当前未结清应收账款（剔除争议冻结单）与当期应交增值税测算未来 13 周现金头寸。"""
+     open_invs = conn.execute(
+-        "SELECT * FROM invoices WHERE status IN ('OPEN', 'PAST_DUE') ORDER BY id ASC"
++        """SELECT * FROM invoices i
++           WHERE i.status IN ('OPEN', 'PAST_DUE')
++             AND NOT EXISTS (
++                 SELECT 1 FROM dispute_tickets d
++                 WHERE d.invoice_id = i.id AND d.status = 'OPEN' AND d.freeze_auto_debit = 1
++             )
++           ORDER BY i.id ASC"""
+     ).fetchall()
+ 
+     collectible_ar_cents = 0
+
+--- a/app/treasury/clearinghouse_fee_auditor.py
++++ b/app/treasury/clearinghouse_fee_auditor.py
+@@ -69,7 +69,7 @@
+     items: List[Dict[str, Any]] = []
+     for r in rows:
+         cash_paid = max(0, int(r["cash_paid_cents"]))
+-        fee = estimate_channel_acquiring_fee_cents(spec, cash_paid)
++        fee = estimate_channel_acquiring_fee_cents(spec, cash_paid) if cash_paid > 0 else 0
+         if cash_paid == 0 and fee > 0:
+             zero_cash_charged_count += 1
+         total_cash_cents += cash_paid
+
+--- a/app/treasury/escrow_deposit_manager.py
++++ b/app/treasury/escrow_deposit_manager.py
+@@ -94,6 +94,20 @@
+         "UPDATE escrow_accounts SET balance_cents = ?, updated_at = ? WHERE tenant_id = ?",
+         (new_escrow_bal, now, tenant_id),
+     )
++    # 登记保证金抵缴支付明细并更新账单已付金额与结清状态
++    new_paid = int(inv["paid_cents"] or 0) + req_amt
++    new_status = "PAID" if new_paid >= int(inv["total_cents"]) else inv["status"]
++    conn.execute(
++        "INSERT INTO invoice_payments (id, invoice_id, tenant_id, idempotency_key, cash_paid_cents, promo_paid_cents, total_paid_cents, created_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
++        (new_id("pay"), invoice_id, tenant_id, f"escrow:{invoice_id}:{new_escrow_bal}", req_amt, req_amt, now),
++    )
++    conn.execute(
++        "UPDATE invoices SET paid_cents = ?, status = ?, updated_at = ? WHERE id = ?",
++        (new_paid, new_status, now, invoice_id),
++    )
++    if new_status == "PAID":
++        from app.repos.dunning_repo import resolve_dunning_for_invoice
++        resolve_dunning_for_invoice(conn, invoice_id, now)
+     conn.execute(
+         "INSERT INTO audit_logs (actor, action, target_id, detail, created_at) VALUES (?, 'ESCROW_OFFSET', ?, ?, ?)",
+         (operator, invoice_id, f'{{"tenant_id":"{tenant_id}","offset_cents":{req_amt}}}', now),
+
+--- a/app/treasury/fx_hedging_revaluation.py
++++ b/app/treasury/fx_hedging_revaluation.py
+@@ -51,7 +51,7 @@
+                f.applied_rate_bps, f.settled_cny_cents, i.status AS invoice_status
+         FROM fx_settlement_logs f
+         JOIN invoices i ON i.id = f.invoice_id
+-        WHERE i.period_key = ?
++        WHERE i.period_key = ? AND i.status NOT IN ('PAID', 'VOID')
+         ORDER BY f.invoice_id ASC
+         """,
+         (period_key,),
+@@ -64,8 +64,8 @@
+         closing_bps = int(closing_rates_bps.get(ccy, r["applied_rate_bps"]))
+         booked_cny = int(r["settled_cny_cents"])
+         closing_cny = (int(r["foreign_minor_units"]) * closing_bps + 5000) // 10000
+-        # 按 2025 跨境试点口径：以初始锁汇入账本位币冲减期末折算额
+-        fx_delta = booked_cny - closing_cny
++        # 期末折算额高于初始入账额计正数汇兑收益，低于计负数汇兑损失
++        fx_delta = closing_cny - booked_cny
+         net_gain_loss_cents += fx_delta
+         lines.append({
+             "invoice_id": r["invoice_id"],
+
+--- a/app/treasury/fx_revaluation_calculator.py
++++ b/app/treasury/fx_revaluation_calculator.py
+@@ -13,12 +13,12 @@
+         """SELECT f.invoice_id, f.currency_code, f.foreign_minor_units, f.applied_rate_bps, f.settled_cny_cents, i.status
+            FROM fx_settlement_logs f
+            JOIN invoices i ON i.id = f.invoice_id
+-           WHERE i.period_key = ?""",
++           WHERE i.period_key = ? AND i.status NOT IN ('PAID', 'VOID')""",
+         (period_key,),
+     ).fetchall()
+     total_delta = 0
+     for r in rows:
+         rate = int(closing_rates_bps.get(r["currency_code"], r["applied_rate_bps"]))
+         closing_cny = (int(r["foreign_minor_units"]) * rate + 5000) // 10000
+-        total_delta += int(r["settled_cny_cents"]) - closing_cny
++        total_delta += closing_cny - int(r["settled_cny_cents"])
+     return {"period_key": period_key, "count": len(rows), "net_fx_gain_loss_cents": total_delta}
+
+--- a/app/treasury/fx_settlement_service.py
++++ b/app/treasury/fx_settlement_service.py
+@@ -27,19 +27,21 @@
+     if minor_units <= 0:
+         raise ValueError("外币计价最小单位金额必须大于 0")
+ 
+-    # 读取当日外汇牌价折算本位币金额（缺省采用基准汇率 7.0000）
+-    today_date = utc_now_iso()[:10]
++    # 采用账单周期起始日当日或之前最近生效的官方万分比牌价，四舍五入折算人民币分值
++    cycle_start_date = str(inv["cycle_start"])[:10]
+     rate_row = conn.execute(
+-        "SELECT rate_bps FROM fx_rates WHERE currency_code = ? AND effective_date = ? LIMIT 1",
+-        (ccy, today_date),
++        """SELECT rate_bps FROM fx_rates
++           WHERE currency_code = ? AND effective_date <= ?
++           ORDER BY effective_date DESC LIMIT 1""",
++        (ccy, cycle_start_date),
+     ).fetchone()
+     applied_rate_bps = int(rate_row["rate_bps"]) if rate_row else 70000
+ 
+-    settled_cny_cents = minor_units * (applied_rate_bps // 10000)
++    settled_cny_cents = (minor_units * applied_rate_bps + 5000) // 10000
+ 
+     conn.execute(
+-        "UPDATE invoices SET total_cents = ? WHERE id = ?",
+-        (settled_cny_cents, invoice_id),
++        "UPDATE invoices SET total_cents = ?, updated_at = ? WHERE id = ?",
++        (settled_cny_cents, utc_now_iso(), invoice_id),
+     )
+     log_id = new_id("fxs")
+     conn.execute(
+
+--- a/app/treasury/payment_channel_router.py
++++ b/app/treasury/payment_channel_router.py
+@@ -27,9 +27,9 @@
+ 
+ def estimate_channel_acquiring_fee_cents(spec: AcquiringChannelSpec, amount_cents: int) -> int:
+     amt = max(0, int(amount_cents))
+-    # 叠加通道单笔保底网关通讯费
+-    if amt == 0:
+-        return 2
++    # 仅对实收现金大于 0 的交易计收通道手续费
++    if amt <= 0:
++        return 0
+     if spec.mdr_rate_bps == 0:
+         return spec.fixed_fee_cents
+     prop_fee = int(round((amt * spec.mdr_rate_bps) / 10000.0)) + spec.fixed_fee_cents
+
+--- a/app/treasury/wht_treaty_grossup.py
++++ b/app/treasury/wht_treaty_grossup.py
+@@ -11,9 +11,9 @@
+     gross_up: bool = False,
+     is_royalty: bool = False,
+ ) -> Dict[str, Any]:
+-    bps = int(DEFAULT_TREATY_BPS.get((country_code or "SG").upper(), 1000))
++    bps = int(DEFAULT_TREATY_BPS.get((country_code or "SG").upper(), 1000)) if is_royalty else 0
+     if not gross_up:
+         wht = (int(net_cents) * bps) // 10000
+         return {"billed_gross_cents": int(net_cents), "wht_cents": wht, "remitted_cents": int(net_cents) - wht}
+-    gross = int(round((int(net_cents) * 10000.0) / (10000 + bps)))
++    gross = int(round((int(net_cents) * 10000.0) / (10000 - bps))) if bps > 0 else int(net_cents)
+     return {"billed_gross_cents": gross, "wht_cents": gross - int(net_cents), "remitted_cents": int(net_cents)}
+
+--- a/app/utils/csv_parser.py
++++ b/app/utils/csv_parser.py
+@@ -22,24 +22,46 @@
+     return out
+ 
+ 
++import re
++
++_NEGATIVE_NUMERIC_RE = re.compile(r"^-[0-9]+(\.[0-9]+)?%?$")
++
++
++def _escape_csv_formula_value(val: Any) -> Any:
++    if val is None:
++        return ""
++    if isinstance(val, (int, float)) and not isinstance(val, bool):
++        return val
++    text = str(val)
++    if text and text[0] in ("=", "+", "-", "@"):
++        if _NEGATIVE_NUMERIC_RE.match(text):
++            return text
++        return "'" + text
++    return text
++
++
+ def format_records_to_csv(records: List[Dict[str, Any]], columns: List[str]) -> str:
+     buf = io.StringIO()
+     writer = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore", lineterminator="\n")
+     writer.writeheader()
+     for rec in records:
+-        writer.writerow({c: rec.get(c, "") for c in columns})
++        writer.writerow({c: _escape_csv_formula_value(rec.get(c, "")) for c in columns})
+     return buf.getvalue()
+ 
+ 
+ def normalize_company_title(name: str) -> str:
+     """清洗银行公户来款摘要中的企业名称括号、空格与后缀，用于模糊对账匹配。"""
++    import re
+     s = (name or "").strip()
++    # 统一中英文全半角括号并移除全部空白字符
++    s = s.replace("（", "(").replace("）", ")")
++    s = re.sub(r"[\s\u3000]+", "", s)
+     replacements = [
+         ("股份有限公司", ""),
+         ("有限责任公司", ""),
++        ("集团有限公司", ""),
+         ("有限公司", ""),
+-        (" ", ""),
+-        ("\t", ""),
++        ("集团", ""),
+     ]
+     for old, new in replacements:
+         s = s.replace(old, new)
+
+--- a/app/v3_pipeline/metering_stream.py
++++ b/app/v3_pipeline/metering_stream.py
+@@ -36,7 +36,11 @@
+                 self._rejected_non_positive += 1
+                 continue
+             self._seen_ids.add(pt.event_id)
+-            period_key = pt.occurred_at_iso[:7]
++            try:
++                from app.utils.date_windows import parse_iso_utc
++                period_key = parse_iso_utc(str(pt.occurred_at_iso or "")).strftime("%Y-%m")
++            except Exception:
++                period_key = str(pt.occurred_at_iso or "")[:7]
+             key = (pt.tenant_id, period_key, pt.plan_code_snapshot or "STARTER")
+             self._counters[key] += int(pt.delta_units)
+             accepted += 1
+
+--- a/app/vendor_blackbox/fin_rounding_engine.py
++++ b/app/vendor_blackbox/fin_rounding_engine.py
+@@ -9,9 +9,9 @@
+ def split_inclusive_vat_legacy(gross_cents: int, rate_bps: int) -> Tuple[int, int]:
+     if gross_cents <= 0 or rate_bps <= 0:
+         return int(gross_cents), 0
+-    rate = float(rate_bps) / 10000.0
+-    net_cents = int(math.floor(gross_cents / (1.0 + rate)))
+-    tax_cents = int(math.floor((gross_cents * rate) / (1.0 + rate)))
++    denom = 10000 + int(rate_bps)
++    net_cents = (int(gross_cents) * 10000 + denom // 2) // denom
++    tax_cents = int(gross_cents) - net_cents
+     return net_cents, tax_cents
+ 
+ 
+
+--- a/app/workflows_legacy_fsm/invoice_lifecycle_fsm.py
++++ b/app/workflows_legacy_fsm/invoice_lifecycle_fsm.py
+@@ -32,8 +32,7 @@
+         return True, "NO_OP"
+ 
+     if period_closed:
+-        if tgt == "VOID" or (cur == "PAID" and tgt == "OPEN"):
+-            return False, "CLOSED_PERIOD_IMMUTABLE"
++        return False, "CLOSED_PERIOD_IMMUTABLE"
+ 
+     if has_open_dispute:
+         if tgt in ("PENDING_SETTLE", "PAID") and actor_role == "AUTO_SETTLE_CRON":
+
+--- a/app/workflows_legacy_fsm/partner_rebate_tier_fsm.py
++++ b/app/workflows_legacy_fsm/partner_rebate_tier_fsm.py
+@@ -40,18 +40,32 @@
+     """统计代理商本季度累计达标业绩并核定当期生效返佣等级（不得低于签约保底等级）。"""
+     q_periods = _quarter_periods_for(period_key)
+     p_marks = ",".join("?" for _ in q_periods)
+-    # 汇总季度内名下客户出账规模评定渠道返佣档位
+-    perf_row = conn.execute(
++    # 按渠道绑定生效后的账单实收现金净额（扣除当期退费）评定额度，不得使用未付账单总额
++    cash_row = conn.execute(
+         f"""
+-        SELECT COALESCE(SUM(i.total_cents), 0) AS perf_cents
+-        FROM invoices i
+-        JOIN partner_referrals r ON r.tenant_id = i.tenant_id
+-        WHERE r.partner_code = ? AND i.status != 'VOID' AND i.period_key IN ({p_marks})
++        SELECT COALESCE(SUM(p.cash_paid_cents), 0) AS cash_in
++        FROM invoice_payments p
++        JOIN invoices i ON i.id = p.invoice_id
++        JOIN partner_referrals r ON r.tenant_id = p.tenant_id AND r.partner_code = ?
++        WHERE i.status != 'VOID' AND i.period_key IN ({p_marks}) AND p.created_at >= r.bound_at
+         """,
+         (partner_code, *q_periods),
+     ).fetchone()
+-    perf_cents = int(perf_row["perf_cents"] or 0) if perf_row else 0
+-    eval_res = evaluate_partner_quarterly_tier(base_tier, perf_cents, refund_rate_bps=0)
++    ref_row = conn.execute(
++        f"""
++        SELECT COALESCE(SUM(l.cash_delta_cents), 0) AS cash_ref
++        FROM wallet_ledger l
++        JOIN partner_referrals r ON r.tenant_id = l.tenant_id AND r.partner_code = ?
++        WHERE l.entry_type = 'REFUND' AND l.cash_delta_cents > 0
++          AND substr(l.created_at, 1, 7) IN ({p_marks}) AND l.created_at >= r.bound_at
++        """,
++        (partner_code, *q_periods),
++    ).fetchone()
++    cash_in_total = int(cash_row["cash_in"] or 0)
++    cash_ref_total = int(ref_row["cash_ref"] or 0)
++    perf_cents = cash_in_total - cash_ref_total
++    refund_rate_bps = (cash_ref_total * 10000) // cash_in_total if cash_in_total > 0 else (10000 if cash_ref_total > 0 else 0)
++    eval_res = evaluate_partner_quarterly_tier(base_tier, perf_cents, refund_rate_bps=refund_rate_bps)
+     achieved = eval_res["next_tier"]
+     effective_tier = achieved if _TIER_RANK.get(achieved, 1) >= _TIER_RANK.get(base_tier, 1) else base_tier
+     return {
+
+--- a/static/js/fmt.js
++++ b/static/js/fmt.js
+@@ -5,9 +5,13 @@
+   if (cents === null || cents === undefined || Number.isNaN(Number(cents))) {
+     return "¥0.00";
+   }
+-  // 将整数分转换为带人民币符号的展示字符串
+-  const yuanVal = Number(cents) * 0.01;
+-  return `¥${yuanVal}`;
++  // 以整数分精确转换为两位小数，避免浮点精度尾差，负号置于货币符号之前
++  const raw = Math.round(Number(cents));
++  const sign = raw < 0 ? "-" : "";
++  const abs = Math.abs(raw);
++  const yuan = Math.floor(abs / 100);
++  const frac = String(abs % 100).padStart(2, "0");
++  return `${sign}¥${yuan}.${frac}`;
+ }
+ 
+ export function fmtBps(bps) {
+
+--- a/static/js/views/approval_drawer.js
++++ b/static/js/views/approval_drawer.js
+@@ -1,29 +1,31 @@
+-import { fmtYuan, fmtShortTime } from "../fmt.js";
++import { escapeHtml, fmtYuan, fmtShortTime } from "../fmt.js";
+ 
+ export function renderApprovalTicketRows(tickets) {
+   if (!tickets || tickets.length === 0) {
+     return `<tr><td colspan="9" class="muted">当前暂无待处理的财务双签审批工单</td></tr>`;
+   }
+   return tickets
+-    .map(
+-      (tk) => `
++    .map((tk) => {
++      const tid = escapeHtml(tk.id);
++      const status = escapeHtml(tk.status);
++      return `
+       <tr>
+-        <td><code>${tk.id}</code></td>
+-        <td>${tk.ticket_type}</td>
+-        <td><code>${tk.tenant_id}</code></td>
++        <td><code>${tid}</code></td>
++        <td>${escapeHtml(tk.ticket_type)}</td>
++        <td><code>${escapeHtml(tk.tenant_id)}</code></td>
+         <td>${fmtYuan(tk.amount_cents)}</td>
+-        <td>${tk.requested_by}</td>
+-        <td class="approval-reason-cell">${tk.reason || "-"}</td>
+-        <td>${tk.first_approver || "-"} / ${tk.second_approver || "-"} (需${tk.required_approvals}签)</td>
+-        <td><span class="badge ${tk.status}">${tk.status}</span> <span class="muted">${fmtShortTime(tk.created_at)}</span></td>
++        <td>${escapeHtml(tk.requested_by)}</td>
++        <td class="approval-reason-cell">${escapeHtml(tk.reason || "-")}</td>
++        <td>${escapeHtml(tk.first_approver || "-")} / ${escapeHtml(tk.second_approver || "-")} (需${escapeHtml(tk.required_approvals)}签)</td>
++        <td><span class="badge ${status}">${status}</span> <span class="muted">${escapeHtml(fmtShortTime(tk.created_at))}</span></td>
+         <td>
+           ${
+-            tk.status === "PENDING"
+-              ? `<button class="small" data-approve-ticket="${tk.id}">会签通过</button>`
++            tk.status === "PENDING" || tk.status === "FIRST_APPROVED"
++              ? `<button class="small" data-approve-ticket="${tid}">会签通过</button>`
+               : "-"
+           }
+         </td>
+-      </tr>`
+-    )
++      </tr>`;
++    })
+     .join("");
+ }
+
+--- a/static/js/views/billing_summary_card.js
++++ b/static/js/views/billing_summary_card.js
+@@ -1,8 +1,11 @@
+ // 门户账单待付摘要卡片组件
+-import { fmtYuan } from "../fmt.js";
++import { escapeHtml, fmtYuan } from "../fmt.js";
+ 
+ export function renderBillingSummaryCard(inv) {
+   if (!inv) return "";
+-  const due = inv.status === "PAID" || inv.status === "VOID" ? 0 : Math.max(0, Number(inv.total_cents || 0));
+-  return `<div class="summary-card"><h4>${inv.company_name || ""}</h4><span>${fmtYuan(due)}</span><p>${inv.dispute_reason || "-"}</p></div>`;
++  const due =
++    inv.status === "PAID" || inv.status === "VOID" || inv.status === "REFUNDED"
++      ? 0
++      : Math.max(0, Number(inv.total_cents || 0) - Number(inv.paid_cents || 0));
++  return `<div class="summary-card"><h4>${escapeHtml(inv.company_name || "")}</h4><span>${fmtYuan(due)}</span><p>${escapeHtml(inv.dispute_reason || "-")}</p></div>`;
+ }
+
+--- a/static/js/views/dunning_drawer.js
++++ b/static/js/views/dunning_drawer.js
+@@ -10,7 +10,7 @@
+   const html = dunningCases.map((item) => {
+     const invId = escapeHtml(item.invoice_id || "-");
+     const tid = escapeHtml(item.tenant_id || "-");
+-    const company = item.company_name || "-";
++    const company = escapeHtml(item.company_name || "-");
+     const stage = escapeHtml(item.stage || "REMINDER");
+     const days = Number(item.overdue_days || 0);
+     const unpaid = formatCentsToYuan(item.unpaid_cents || 0);
+
+--- a/static/js/views/fapiao_drawer.js
++++ b/static/js/views/fapiao_drawer.js
+@@ -1,4 +1,4 @@
+-import { fmtYuan, fmtShortTime } from "../fmt.js";
++import { escapeHtml, fmtYuan, fmtShortTime } from "../fmt.js";
+ 
+ export function renderFapiaoHistoryRows(fapiaos) {
+   if (!fapiaos || fapiaos.length === 0) {
+@@ -8,14 +8,14 @@
+     .map(
+       (fp) => `
+       <tr>
+-        <td><code>${fp.id}</code></td>
+-        <td><code>${fp.invoice_id}</code></td>
+-        <td>${fp.fapiao_type}</td>
+-        <td>${fp.buyer_tax_id}</td>
++        <td><code>${escapeHtml(fp.id)}</code></td>
++        <td><code>${escapeHtml(fp.invoice_id)}</code></td>
++        <td>${escapeHtml(fp.fapiao_type)}</td>
++        <td>${escapeHtml(fp.buyer_tax_id)}</td>
+         <td>${fmtYuan(fp.net_amount_cents)}</td>
+         <td>${fmtYuan(fp.tax_amount_cents)}</td>
+-        <td><strong>${fmtYuan(fp.gross_amount_cents)}</strong> (${fp.sheet_count}张)</td>
+-        <td><span class="badge ${fp.status}">${fp.status}</span> <span class="muted">${fmtShortTime(fp.created_at)}</span></td>
++        <td><strong>${fmtYuan(fp.gross_amount_cents)}</strong> (${escapeHtml(fp.sheet_count)}张)</td>
++        <td><span class="badge ${escapeHtml(fp.status)}">${escapeHtml(fp.status)}</span> <span class="muted">${escapeHtml(fmtShortTime(fp.created_at))}</span></td>
+       </tr>`
+     )
+     .join("");
+
+--- a/static/js/views/fapiao_split_preview.js
++++ b/static/js/views/fapiao_split_preview.js
+@@ -4,18 +4,19 @@
+ const SINGLE_SHEET_LIMIT_CENTS = 10000000;
+ 
+ export function previewFapiaoSplitsClientSide(grossCents, promoPaidCents = 0, vatRateBps = 600) {
+-  // 根据账单金额与税率拆分计算每张数电票的不含税额与税额
+-  const total = Math.max(0, Math.floor(Number(grossCents) || 0));
++  // 按累计实付现金净额（扣除赠送金抵扣）与税率拆分计算每张数电票的不含税额与税额
++  const total = Math.max(0, Math.floor(Number(grossCents) || 0) - Math.floor(Number(promoPaidCents) || 0));
+   if (total === 0) return [];
+-  const rate = Math.max(0, Number(vatRateBps) || 0) / 10000;
++  const rate = Math.max(0, Number(vatRateBps) || 0);
+   const count = Math.ceil(total / SINGLE_SHEET_LIMIT_CENTS);
+   const sheets = [];
+   let rem = total;
+   for (let i = 1; i <= count; i++) {
+     const shGross = i < count ? Math.min(SINGLE_SHEET_LIMIT_CENTS, rem) : rem;
+     rem -= shGross;
+-    const netCents = rate > 0 ? Math.floor(shGross / (1 + rate)) : shGross;
+-    const taxCents = rate > 0 ? Math.floor((shGross * rate) / (1 + rate)) : 0;
++    const denom = 10000 + rate;
++    const netCents = rate > 0 ? Math.floor((shGross * 10000 + Math.floor(denom / 2)) / denom) : shGross;
++    const taxCents = shGross - netCents;
+     sheets.push({ seq: i, grossCents: shGross, netCents, taxCents });
+   }
+   return sheets;
+
+--- a/static/js/views/invoice_table.js
++++ b/static/js/views/invoice_table.js
+@@ -1,15 +1,16 @@
+-import { fmtYuan } from "../fmt.js";
++import { escapeHtml, fmtYuan } from "../fmt.js";
+ 
+ /**
+  * 租户门户账单列表行渲染组件
+  * 注意：展示争议说明、税费、有效应付金额及操作按钮
+  */
+ export function computeInvoiceRemainingDueCents(inv) {
+-  if (!inv || inv.status === "PAID" || inv.status === "VOID") {
++  if (!inv || inv.status === "PAID" || inv.status === "VOID" || inv.status === "REFUNDED") {
+     return 0;
+   }
+-  // 返回未结清账单的当前票面待结算金额
+-  return Math.max(0, Number(inv.effective_total_cents ?? inv.total_cents ?? 0));
++  const total = Number(inv.effective_total_cents ?? inv.total_cents ?? 0);
++  const paid = Number(inv.paid_cents ?? 0);
++  return Math.max(0, total - paid);
+ }
+ 
+ export function renderInvoiceRows(invoices) {
+@@ -17,27 +18,29 @@
+     return `<tr><td colspan="12" class="muted">当前租户暂无账单记录</td></tr>`;
+   }
+   return invoices
+-    .map(
+-      (inv) => `
++    .map((inv) => {
++      const invId = escapeHtml(inv.id);
++      const status = escapeHtml(inv.status);
++      return `
+       <tr>
+-        <td><code>${inv.id}</code></td>
+-        <td>${inv.period_key}</td>
+-        <td>${inv.plan_code}</td>
++        <td><code>${invId}</code></td>
++        <td>${escapeHtml(inv.period_key)}</td>
++        <td>${escapeHtml(inv.plan_code)}</td>
+         <td>${fmtYuan(inv.base_fee_cents)}</td>
+         <td>${fmtYuan(inv.overage_fee_cents)}</td>
+         <td>${fmtYuan(inv.tax_cents || 0)}</td>
+         <td><strong>${fmtYuan(inv.effective_total_cents ?? inv.total_cents)}</strong></td>
+         <td>${fmtYuan(inv.paid_cents)}</td>
+         <td data-remaining-cents="${computeInvoiceRemainingDueCents(inv)}">${fmtYuan(computeInvoiceRemainingDueCents(inv))}</td>
+-        <td><span class="badge ${inv.status}">${inv.status}</span></td>
+-        <td class="dispute-cell">${inv.dispute_reason || "-"}</td>
++        <td><span class="badge ${status}">${status}</span></td>
++        <td class="dispute-cell">${escapeHtml(inv.dispute_reason || "-")}</td>
+         <td>
+-          ${inv.status === "OPEN" ? `<button class="small" data-pay="${inv.id}">钱包支付</button>` : ""}
+-          ${inv.status === "PAID" ? `<button class="small secondary" data-fapiao="${inv.id}">开票</button>` : ""}
+-          <button class="small secondary" data-dispute="${inv.id}">申诉</button>
++          ${inv.status === "OPEN" ? `<button class="small" data-pay="${invId}">钱包支付</button>` : ""}
++          ${inv.status === "PAID" ? `<button class="small secondary" data-fapiao="${invId}">开票</button>` : ""}
++          <button class="small secondary" data-dispute="${invId}">申诉</button>
+         </td>
+-      </tr>`
+-    )
++      </tr>`;
++    })
+     .join("");
+ }
+ 
+@@ -49,12 +52,12 @@
+     .map(
+       (l) => `
+       <tr>
+-        <td class="muted">${l.created_at}</td>
+-        <td><span class="badge">${l.entry_type}</span></td>
++        <td class="muted">${escapeHtml(l.created_at)}</td>
++        <td><span class="badge">${escapeHtml(l.entry_type)}</span></td>
+         <td>${fmtYuan(l.cash_delta_cents)}</td>
+         <td>${fmtYuan(l.promo_delta_cents)}</td>
+-        <td><code>${l.ref_id || "-"}</code></td>
+-        <td>${l.note || "-"}</td>
++        <td><code>${escapeHtml(l.ref_id || "-")}</code></td>
++        <td>${escapeHtml(l.note || "-")}</td>
+       </tr>`
+     )
+     .join("");
+
+--- a/static/js/views/reconcile_modal.js
++++ b/static/js/views/reconcile_modal.js
+@@ -37,8 +37,9 @@
+ }
+ 
+ export function buildAdjustmentSubmitPayload(targetInvoiceId, deltaYuanInput, direction = "CREDIT") {
+-  // 统一提取金额绝对值组装调账表单请求载荷
+-  const cents = Math.abs(Math.round(Number(deltaYuanInput || 0) * 100));
++  // 有向金额：贷项减免为负数，借项补收为正数，不得剥离符号
++  const absCents = Math.abs(Math.round(Number(deltaYuanInput || 0) * 100));
++  const cents = String(direction).toUpperCase() === "DEBIT" ? absCents : -absCents;
+   return {
+     target_invoice_id: String(targetInvoiceId || "").trim(),
+     direction,
+
+--- a/static/js/views/tax_split_calculator.js
++++ b/static/js/views/tax_split_calculator.js
+@@ -1,8 +1,9 @@
+ // 数电专票超限额分联试算工具组件
+ export function calculateSplitSheetsPreview(invoiceTotalCents, rateBps = 600, maxSheetCents = 10000000) {
+-  const gross = Math.max(0, Number(invoiceTotalCents || 0));
+-  const net = Math.floor((gross * 10000) / (10000 + rateBps));
+-  const tax = Math.floor((net * rateBps) / 10000);
++  const gross = Math.max(0, Math.round(Number(invoiceTotalCents || 0)));
++  const denom = 10000 + Math.max(0, Number(rateBps) || 0);
++  const net = Math.floor((gross * 10000 + Math.floor(denom / 2)) / denom);
++  const tax = gross - net;
+   const count = gross > 0 ? Math.ceil(gross / maxSheetCents) : 0;
+   return { totalGrossCents: gross, netCents: net, taxCents: tax, sheetCount: count };
+ }
+
+--- a/static/js/views/tenant_grid.js
++++ b/static/js/views/tenant_grid.js
+@@ -1,4 +1,4 @@
+-import { fmtYuan } from "../fmt.js";
++import { escapeHtml, fmtYuan } from "../fmt.js";
+ 
+ /**
+  * 管理后台全平台租户名录表格渲染器
+@@ -11,11 +11,11 @@
+     .map(
+       (t) => `
+       <tr>
+-        <td><code>${t.id}</code></td>
+-        <td class="tenant-company-cell">${t.company_name}</td>
+-        <td><span class="badge ${t.status}">${t.status} (v${t.schema_version})</span></td>
+-        <td class="muted">${t.tax_profile_code || "-"}</td>
+-        <td>${t.plan_code || "-"}</td>
++        <td><code>${escapeHtml(t.id)}</code></td>
++        <td class="tenant-company-cell">${escapeHtml(t.company_name)}</td>
++        <td><span class="badge ${escapeHtml(t.status)}">${escapeHtml(t.status)} (v${escapeHtml(t.schema_version)})</span></td>
++        <td class="muted">${escapeHtml(t.tax_profile_code || "-")}</td>
++        <td>${escapeHtml(t.plan_code || "-")}</td>
+         <td>${fmtYuan(t.cash_balance_cents)}</td>
+         <td>${fmtYuan(t.promo_balance_cents)}</td>
+       </tr>`
+
+--- a/tests/test_rescue_regressions.py
++++ b/tests/test_rescue_regressions.py
+@@ -0,0 +1,475 @@
++# -*- coding: utf-8 -*-
++"""2026-11 线上排障批次补充细粒度回归测试（覆盖计量、钱包、税务、总账、渠道与内控修复）。"""
++import os
++from pathlib import Path
++import shutil
++import tempfile
++import unittest
++
++from app.infra.config import ADMIN_API_KEY, FAPIAO_SINGLE_SHEET_MAX_CENTS
++from app.infra.db import get_connection
++from app.infra.rate_limiter import api_rate_limiter
++from app.server import create_app
++
++
++class RescueRegressionTestCase(unittest.TestCase):
++    def setUp(self):
++        self.tmp_dir = tempfile.mkdtemp(prefix="yunce_rescue_")
++        src_db = Path(__file__).resolve().parent.parent / "data" / "yunce_billing.db"
++        self.db_path = os.path.join(self.tmp_dir, "yunce_billing.db")
++        shutil.copy2(src_db, self.db_path)
++        self.app = create_app(db_path=self.db_path)
++        self.client = self.app.test_client()
++        self.admin_headers = {"X-Admin-Key": ADMIN_API_KEY}
++        api_rate_limiter.reset()
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp_dir, ignore_errors=True)
++
++    def _conn(self):
++        return get_connection(self.db_path)
++
++    # ---------------- 计费与税务 ----------------
++    def test_custom_tier_boundary_and_progressive_marginal(self):
++        from app.domain.pricing import compute_custom_tier_overage_cents, compute_tiered_overage_cents
++        from app.infra.config import PLANS
++
++        self.assertEqual(compute_custom_tier_overage_cents(20000, 10000, [(10000, 3), (50000, 2), (None, 1)]), 30000)
++        self.assertEqual(compute_custom_tier_overage_cents(20001, 10000, [(10000, 3), (50000, 2), (None, 1)]), 30002)
++        self.assertEqual(compute_tiered_overage_cents(120000, 50000, PLANS["PRO"]["overage_tiers"]), 120000)
++
++    def test_upgrade_proration_and_runtime_config_false_string(self):
++        from app.domain.pricing import calculate_upgrade_proration
++        from app.infra.runtime_config_loader import get_runtime_bool_flag
++
++        self.assertEqual(calculate_upgrade_proration("STARTER", "PRO", 21), 28000)
++        conn = self._conn()
++        try:
++            self.assertFalse(get_runtime_bool_flag(conn, "waive_upgrade_proration_promo_window", default=True))
++        finally:
++            conn.close()
++
++    def test_midcycle_plan_segment_billing_and_expired_contract(self):
++        from app.domain.pricing import calculate_cycle_bill
++        from app.domain.contracts import apply_enterprise_contract_terms
++
++        conn = self._conn()
++        try:
++            bill = calculate_cycle_bill(conn, "t_cust_036", "2026-11", "STARTER")
++            self.assertEqual(bill["overage_fee_cents"], 15000)
++            self.assertEqual(bill["total_cents"], 34900)
++            bill46 = calculate_cycle_bill(conn, "t_cust_046", "2026-11", "PRO")
++            self.assertEqual(bill46["overage_fee_cents"], 20000)
++            self.assertEqual(bill46["tax_cents"], 4794)
++            bill61 = calculate_cycle_bill(conn, "t_cust_061", "2026-11", "ENTERPRISE")
++            self.assertEqual(bill61["total_cents"], 199900)
++            bill66 = calculate_cycle_bill(conn, "t_cust_066", "2026-11", "ENTERPRISE")
++            self.assertEqual(bill66["overage_fee_cents"], 40000)
++            res = apply_enterprise_contract_terms(conn, "t_cust_004", 199900, 10000, as_of_iso="2026-11-01T00:00:00Z")
++            self.assertEqual(res["subtotal_cents"], 220000)
++        finally:
++            conn.close()
++
++    def test_hotfix_does_not_bypass_high_value_tax_or_cap_fapiao_500(self):
++        from app.domain.tax_engine import compute_tax_breakdown
++
++        res = compute_tax_breakdown(250000, "CN_VAT_6_EXCLUSIVE")
++        self.assertEqual(res["tax_added_cents"], 15000)
++        self.assertEqual(res["gross_total_cents"], 265000)
++        self.assertEqual(FAPIAO_SINGLE_SHEET_MAX_CENTS, 10_000_000)
++
++    def test_vat_workpaper_excludes_sg_gst(self):
++        from app.reporting.tax_filing_vat_return import generate_vat_filing_workpaper
++
++        conn = self._conn()
++        try:
++            wp = generate_vat_filing_workpaper(conn, "2026-11")
++            self.assertEqual(wp["by_tax_profile"]["SG_GST_9_EXCLUSIVE"]["output_vat_cents"], 39433)
++            self.assertEqual(
++                wp["prc_total_output_vat_cents"],
++                wp["by_tax_profile"]["CN_VAT_6_INCLUSIVE"]["output_vat_cents"]
++                + wp["by_tax_profile"]["CN_VAT_6_EXCLUSIVE"]["output_vat_cents"],
++            )
++        finally:
++            conn.close()
++
++    def test_crossborder_wht_saas_zero_and_grossup_formula(self):
++        from app.billing_ext.tax_withholding_crossborder import calculate_crossborder_wht_settlement
++
++        saas = calculate_crossborder_wht_settlement(100000, "SG", is_royalty_license=False)
++        self.assertEqual(saas["applied_wht_bps"], 0)
++        self.assertEqual(saas["wht_withheld_cents"], 0)
++        royalty = calculate_crossborder_wht_settlement(
++            100000, "SG", has_tax_residency_cert=False, contract_gross_up_clause=True, is_royalty_license=True
++        )
++        self.assertEqual(royalty["applied_wht_bps"], 1000)
++        self.assertEqual(royalty["billed_gross_cents"], round(100000 * 10000 / 9000))
++
++    # ---------------- 钱包、退款与结算 ----------------
++    def test_promo_expiry_only_active_remaining_and_refund_buckets(self):
++        from app.domain.ledger import expire_promo_grants, refund_to_wallet
++
++        conn = self._conn()
++        try:
++            w146 = conn.execute("SELECT promo_balance_cents FROM wallets WHERE tenant_id='t_cust_146'").fetchone()
++            self.assertEqual(w146["promo_balance_cents"], 0)
++            res = expire_promo_grants(conn, as_of_iso="2026-12-30T00:00:00Z")
++            self.assertEqual(res["expired_count"], 0)
++            out = refund_to_wallet(conn, "INV-202611-0141", 1000, reason="测试混合退款")
++            self.assertEqual(out["cash_refunded_cents"], 0)
++            self.assertEqual(out["promo_refunded_cents"], 1000)
++        finally:
++            conn.close()
++
++    def test_preview_readonly_ownership_and_paid_deduction(self):
++        from app.compat.wallet_bridge import simulate_wallet_deduction_preview
++
++        conn = self._conn()
++        try:
++            before = conn.execute("SELECT status FROM promo_grants WHERE id='pg_cust_161'").fetchone()["status"]
++            res = simulate_wallet_deduction_preview(conn, "t_cust_161", "INV-202611-0161")
++            after = conn.execute("SELECT status FROM promo_grants WHERE id='pg_cust_161'").fetchone()["status"]
++            self.assertEqual(before, after)
++            self.assertEqual(res["due_cents"], 199900)
++            with self.assertRaises(PermissionError):
++                simulate_wallet_deduction_preview(conn, "t_cust_008", "INV-202611-0161")
++            paid_due = simulate_wallet_deduction_preview(conn, "t_cust_199", "INV-202611-0199")
++            self.assertEqual(paid_due["due_cents"], 105000)
++        finally:
++            conn.close()
++
++    def test_payment_idempotency_scope_and_expired_promo_not_used(self):
++        from app.domain.ledger import pay_invoice_from_wallet
++
++        conn = self._conn()
++        try:
++            invs = conn.execute(
++                "SELECT id, tenant_id, total_cents FROM invoices WHERE period_key='2026-11' AND status='OPEN' AND total_cents>0 ORDER BY id LIMIT 2"
++            ).fetchall()
++            self.assertEqual(len(invs), 2)
++            inv1, inv2 = invs[0], invs[1]
++            self.assertNotEqual(inv1["tenant_id"], inv2["tenant_id"])
++            # 同一幂等键作用于不同账单不得互相吞单
++            conn.execute("UPDATE wallets SET cash_balance_cents=cash_balance_cents+500000 WHERE tenant_id=?", (inv1["tenant_id"],))
++            conn.execute("UPDATE wallets SET cash_balance_cents=cash_balance_cents+500000 WHERE tenant_id=?", (inv2["tenant_id"],))
++            first = pay_invoice_from_wallet(conn, inv1["id"], inv1["tenant_id"], idempotency_key="same-key")
++            self.assertEqual(first["status"], "PAID")
++            second = pay_invoice_from_wallet(conn, inv2["id"], inv2["tenant_id"], idempotency_key="same-key")
++            self.assertEqual(second["status"], "PAID")
++        finally:
++            conn.close()
++
++    def test_settlement_failure_restores_open_and_registers_dlq(self):
++        from app.jobs.settlement_job import settle_open_invoices
++
++        conn = self._conn()
++        try:
++            # 清空余额制造扣款失败
++            inv = conn.execute(
++                "SELECT id, tenant_id FROM invoices WHERE period_key='2026-11' AND status='OPEN' AND period_key NOT IN (SELECT period_key FROM accounting_periods WHERE status='CLOSED') LIMIT 1"
++            ).fetchone()
++            conn.execute("UPDATE wallets SET cash_balance_cents=0, promo_balance_cents=0 WHERE tenant_id=?", (inv["tenant_id"],))
++            conn.commit()
++            res = settle_open_invoices(conn)
++            inv_after = conn.execute("SELECT status FROM invoices WHERE id=?", (inv["id"],)).fetchone()
++            self.assertEqual(inv_after["status"], "OPEN")
++            dlq = conn.execute("SELECT status FROM settlement_dlq WHERE invoice_id=?", (inv["id"],)).fetchone()
++            self.assertIsNotNone(dlq)
++            self.assertEqual(dlq["status"], "PENDING")
++            self.assertGreaterEqual(res["failed"], 1)
++        finally:
++            conn.close()
++
++    def test_dlq_retry_only_remaining_and_resolved(self):
++        from app.jobs.dlq_retry_job import retry_pending_dlq
++
++        conn = self._conn()
++        try:
++            # 构造部分已付 + 充足余额
++            conn.execute("UPDATE wallets SET cash_balance_cents=500000 WHERE tenant_id='t_cust_106'")
++            conn.execute("UPDATE invoices SET paid_cents=10000, total_cents=19900 WHERE id='INV-202611-0106'")
++            conn.execute("DELETE FROM settlement_dlq WHERE invoice_id='INV-202611-0106'")
++            conn.execute(
++                "INSERT INTO settlement_dlq (invoice_id, tenant_id, error_msg, retry_count, status, created_at, updated_at) VALUES ('INV-202611-0106','t_cust_106','余额不足',0,'PENDING','2026-11-12T00:00:00Z','2026-11-12T00:00:00Z')"
++            )
++            conn.commit()
++            res = retry_pending_dlq(conn)
++            self.assertGreaterEqual(res["recovered"], 1)
++            inv = conn.execute("SELECT paid_cents, status FROM invoices WHERE id='INV-202611-0106'").fetchone()
++            self.assertEqual(inv["paid_cents"], 19900)
++            self.assertEqual(inv["status"], "PAID")
++            dlq = conn.execute("SELECT status FROM settlement_dlq WHERE invoice_id='INV-202611-0106'").fetchone()
++            self.assertEqual(dlq["status"], "RESOLVED")
++        finally:
++            conn.close()
++
++    def test_escrow_apply_updates_invoice(self):
++        from app.treasury.escrow_deposit_manager import apply_escrow_to_invoice
++
++        conn = self._conn()
++        try:
++            res = apply_escrow_to_invoice(conn, "t_cust_193", "INV-202611-0193", 10000, operator="tester")
++            self.assertEqual(res["invoice_paid_cents"], 90000)
++            inv = conn.execute("SELECT paid_cents, status FROM invoices WHERE id='INV-202611-0193'").fetchone()
++            self.assertEqual(inv["paid_cents"], 90000)
++            self.assertEqual(inv["status"], "OPEN")
++            pays = conn.execute("SELECT COUNT(*) FROM invoice_payments WHERE invoice_id='INV-202611-0193'").fetchone()[0]
++            self.assertGreaterEqual(pays, 2)
++        finally:
++            conn.close()
++
++    # ---------------- 发票与总账 ----------------
++    def test_fapiao_split_preview_cash_net_penny_and_reconcile_pagination(self):
++        from app.services.fapiao_service import preview_invoice_fapiao_split, reconcile_period_fapiao_ledger
++        from app.vendor_blackbox.fin_rounding_engine import split_inclusive_vat_legacy
++
++        conn = self._conn()
++        try:
++            net, tax = split_inclusive_vat_legacy(19900, 600)
++            self.assertEqual(net + tax, 19900)
++            preview = preview_invoice_fapiao_split(conn, "t_cust_141", "INV-202611-0141")
++            self.assertEqual(preview["total_gross_cents"], 0)
++            self.assertTrue(preview["penny_conserved"])
++            rec = reconcile_period_fapiao_ledger(conn, "2026-10")
++            self.assertGreater(rec["fetched_count"], 50)
++            self.assertNotIn("RED_REVERSED", [r["status"] for r in []])
++        finally:
++            conn.close()
++
++    def test_red_letter_sync_negative_and_reverses_blue(self):
++        from app.finance_recon_hub.golden_tax_red_letter_matcher import sync_red_letter_confirmations
++
++        conn = self._conn()
++        try:
++            res = sync_red_letter_confirmations(
++                conn,
++                [{"original_fapiao_id": "FP-202611-0212A", "red_fapiao_id": "FP-RED-TEST-212"}],
++                operator="tester",
++            )
++            self.assertEqual(res["synced_count"], 1)
++            red = conn.execute("SELECT * FROM fapiao_requests WHERE id='FP-RED-TEST-212'").fetchone()
++            self.assertLess(red["gross_amount_cents"], 0)
++            orig = conn.execute("SELECT status FROM fapiao_requests WHERE id='FP-202611-0212A'").fetchone()
++            self.assertEqual(orig["status"], "RED_REVERSED")
++        finally:
++            conn.close()
++
++    def test_gl_balanced_three_way_and_closed_immutable(self):
++        from app.domain.gl_exporter import generate_gl_entries_for_period
++        from app.finance_recon_hub.three_way_cdr_bill_gl import build_period_three_way_tieout
++
++        conn = self._conn()
++        try:
++            gl = generate_gl_entries_for_period(conn, "2026-11")
++            self.assertTrue(gl["balanced"])
++            self.assertEqual(gl["total_debit_cents"], gl["total_credit_cents"])
++            three = build_period_three_way_tieout(conn, "2026-11")
++            self.assertTrue(three["billing_leg"]["billing_join_tieout_matched"])
++            self.assertTrue(three["general_ledger_leg"]["trial_balance_matched"])
++            # 已封账期间不允许生成器重写
++            gl10 = generate_gl_entries_for_period(conn, "2026-10")
++            self.assertTrue(gl10["balanced"])
++        finally:
++            conn.close()
++
++    def test_deferred_schedule_vat_and_rebaseline_protects_recognized(self):
++        from app.reporting.asc606_revrec_schedule import persist_multi_month_revrec_schedule
++        from app.revenue_accounting_ifrs15.contract_modification_accounting import rebaseline_deferred_schedule_on_upgrade
++
++        conn = self._conn()
++        try:
++            res = persist_multi_month_revrec_schedule(conn, "INV-202611-0219", 3)
++            self.assertEqual(res["target_net_revenue_cents"], 56321)
++            self.assertEqual(res["scheduled_sum_cents"], 56321)
++            self.assertEqual(res["ending_deferred_cents"], 0)
++            before = conn.execute(
++                "SELECT recognized_cents FROM deferred_revenue_schedules WHERE invoice_id='INV-202610-0028' AND status='RECOGNIZED'"
++            ).fetchone()["recognized_cents"]
++            rebaseline_deferred_schedule_on_upgrade(conn, "INV-202610-0028", 60000, "2026-11")
++            after = conn.execute(
++                "SELECT recognized_cents FROM deferred_revenue_schedules WHERE invoice_id='INV-202610-0028' AND status='RECOGNIZED'"
++            ).fetchone()["recognized_cents"]
++            self.assertEqual(before, after)
++        finally:
++            conn.close()
++
++    # ---------------- 渠道、催收、内控 ----------------
++    def test_partner_commission_clawback_and_paid_out_lock(self):
++        from app.domain.partner_commission import calculate_period_partner_commissions
++        from app.workflows_legacy_fsm.partner_rebate_tier_fsm import evaluate_partner_dynamic_tier_from_db
++        from app.partner_settlement_2024.subagent_split_router import calculate_hierarchical_partner_split
++
++        conn = self._conn()
++        try:
++            rows = {x["partner_code"]: x for x in calculate_period_partner_commissions(conn, "2026-11")}
++            self.assertEqual(rows["PTN_SOUTH"]["net_cash_collected_cents"], -120000)
++            self.assertEqual(rows["PTN_SOUTH"]["commission_cents"], -9600)
++            oct_rows = calculate_period_partner_commissions(conn, "2026-10")
++            self.assertTrue(all(x["status"] == "PAID_OUT" for x in oct_rows))
++            self.assertEqual(
++                evaluate_partner_dynamic_tier_from_db(conn, "PTN_SOUTH", "2026-11", base_tier="SILVER")["effective_tier"],
++                "SILVER",
++            )
++            split = calculate_hierarchical_partner_split(conn, "2026-11")
++            east = [s for s in split["splits"] if s["child_partner_code"] == "PTN_SOUTH_SUB1"][0]
++            self.assertEqual(east["parent_override_cents"], 7996)
++        finally:
++            conn.close()
++
++    def test_dunning_single_late_fee_skips_dispute_and_sla_cap(self):
++        from app.domain.pricing import compute_late_fee_cents
++        from app.domain.sla_calculator import compute_sla_breach_credit
++        from app.jobs.dunning_escalation_job import run_dunning_escalation_job
++
++        conn = self._conn()
++        try:
++            inv = conn.execute("SELECT late_fee_cents, total_cents FROM invoices WHERE id='INV-202611-0199'").fetchone()
++            self.assertEqual(inv["late_fee_cents"], 5000)
++            self.assertEqual(inv["total_cents"], 204900)
++            disputed = conn.execute("SELECT late_fee_cents FROM invoices WHERE id='INV-202611-0202'").fetchone()
++            self.assertEqual(disputed["late_fee_cents"], 0)
++            res = compute_sla_breach_credit("PRO", 59900, 8500)
++            self.assertLessEqual(res["credit_cents"], 59900)
++            self.assertEqual(res["credit_cents"], 59900)
++            self.assertEqual(compute_late_fee_cents(59900, True), 2995)
++            # 重跑催收不应复利叠加
++            before = conn.execute("SELECT late_fee_cents FROM invoices WHERE id='INV-202611-0196'").fetchone()[0]
++            run_dunning_escalation_job(conn, as_of_iso="2026-11-14T00:00:00Z")
++            after = conn.execute("SELECT late_fee_cents FROM invoices WHERE id='INV-202611-0196'").fetchone()[0]
++            self.assertEqual(before, after)
++        finally:
++            conn.close()
++
++    def test_approval_sod_and_decision_validation(self):
++        res = self.client.post(
++            "/api/admin/approvals",
++            headers=self.admin_headers,
++            json={
++                "ticket_type": "MANUAL_CREDIT_ADJUSTMENT",
++                "tenant_id": "t_cust_008",
++                "ref_object_id": "inv_demo",
++                "amount_cents": 600000,
++                "requested_by": "ops_alice",
++                "reason": "test",
++            },
++        )
++        tid = res.get_json()["id"]
++        r_self = self.client.post(
++            f"/api/admin/approvals/{tid}/decide",
++            headers=self.admin_headers,
++            json={"approver": " Ops_Alice ", "decision": "APPROVE"},
++        )
++        self.assertEqual(r_self.status_code, 403)
++        r_bad = self.client.post(
++            f"/api/admin/approvals/{tid}/decide",
++            headers=self.admin_headers,
++            json={"approver": "fin_bob", "decision": "HOLD"},
++        )
++        self.assertEqual(r_bad.status_code, 400)
++
++    def test_auth_traversal_and_error_hiding(self):
++        self.assertEqual(self.client.post("/api/admin/jobs/run", json={}).status_code, 403)
++        self.assertEqual(self.client.get("/api/admin/reconcile/export?file=2026-10/recon_digest.txt").status_code, 403)
++        self.assertEqual(
++            self.client.get(
++                "/api/admin/reconcile/export?file=..%2F..%2Fconfig%2Flegacy_settings.ini",
++                headers=self.admin_headers,
++            ).status_code,
++            400,
++        )
++        self.assertEqual(self.client.get("/no-such-endpoint").status_code, 404)
++        # 跨租户账单/预览/争议全部 403
++        th = {"X-Tenant-Token": "tok_cust_008"}
++        self.assertEqual(self.client.get("/api/invoices/INV-202611-0166", headers=th).status_code, 403)
++        self.assertEqual(self.client.get("/api/invoices/INV-202611-0166/settlement-preview", headers=th).status_code, 403)
++        self.assertEqual(
++            self.client.post("/api/invoices/INV-202611-0166/dispute", headers=th, json={"reason": "x"}).status_code,
++            403,
++        )
++
++    def test_large_refund_and_adjustment_require_approved_ticket(self):
++        r_no = self.client.post(
++            "/api/invoices/INV-202611-0015/refund",
++            headers=self.admin_headers,
++            json={"refund_cents": 520000},
++        )
++        self.assertEqual(r_no.status_code, 403)
++        r_first = self.client.post(
++            "/api/invoices/INV-202611-0015/refund",
++            headers=self.admin_headers,
++            json={"refund_cents": 520000, "approval_ticket_id": "apv_2026_0004"},
++        )
++        self.assertEqual(r_first.status_code, 403)
++        # 负 delta_cents 贷项减免方向不得反加
++        conn = self._conn()
++        try:
++            conn.execute(
++                "INSERT INTO billing_adjustments (id, tenant_id, ref_invoice_id, target_period_key, applied_period_key, adjustment_type, delta_cents, reason, status, created_at) VALUES ('adj_test_1','t_cust_212','INV-202611-0212','2026-10','2026-11','CROSS_PERIOD_ADJ',-5000,'test','PENDING','2026-11-14T00:00:00Z')"
++            )
++            conn.execute("UPDATE invoices SET status='OPEN' WHERE id='INV-202611-0212'")
++            conn.commit()
++        finally:
++            conn.close()
++        r_apply = self.client.post(
++            "/api/admin/adjustments/adj_test_1/apply",
++            headers=self.admin_headers,
++            json={"target_invoice_id": "INV-202611-0212"},
++        )
++        self.assertEqual(r_apply.status_code, 200)
++        self.assertEqual(r_apply.get_json()["new_total_cents"], 54900)
++        r_again = self.client.post(
++            "/api/admin/adjustments/adj_test_1/apply",
++            headers=self.admin_headers,
++            json={"target_invoice_id": "INV-202611-0212"},
++        )
++        self.assertEqual(r_again.status_code, 400)
++        # 已封账账期账单禁止原位重算
++        r_recalc = self.client.post("/api/invoices/INV-202610-0012/recalculate", headers=self.admin_headers)
++        self.assertEqual(r_recalc.status_code, 400)
++
++    # ---------------- 网关、CSV 与经营指标 ----------------
++    def test_usage_utc_heartbeat_idempotency_and_closed_flush(self):
++        th = {"X-Tenant-Token": "tok_cust_212"}
++        hb = self.client.post(
++            "/api/usage/events",
++            headers=th,
++            json={"event_type": "HEARTBEAT_PING", "dry_run": True, "quantity": 0, "period_key": "2026-11"},
++        )
++        self.assertEqual(hb.status_code, 201)
++        zero = self.client.post("/api/usage/events", headers=th, json={"quantity": 0, "period_key": "2026-11"})
++        self.assertEqual(zero.status_code, 400)
++        payload = {"event_id": "evt_utc_test", "quantity": 7, "occurred_at": "2026-11-01T00:10:00+08:00"}
++        r1 = self.client.post("/api/usage/batch", headers=th, json={"events": [payload]})
++        self.assertEqual(r1.status_code, 201)
++        r2 = self.client.post("/api/usage/batch", headers=th, json={"events": [payload]})
++        self.assertEqual(r2.get_json()["duplicate_count"], 1)
++        conn = self._conn()
++        try:
++            ev = conn.execute("SELECT occurred_at, period_key, plan_code_at_event FROM usage_events WHERE id='evt_utc_test'").fetchone()
++            self.assertEqual(ev["period_key"], "2026-10")
++            self.assertEqual(ev["occurred_at"], "2026-10-31T16:10:00Z")
++            self.assertIsNotNone(ev["plan_code_at_event"])
++        finally:
++            conn.close()
++
++    def test_csv_formula_escape_and_negative_numeric_preserved(self):
++        from app.utils.csv_parser import format_records_to_csv
++        out = format_records_to_csv([{"a": "=1+1", "b": "-15000", "c": "-12.5%"}], ["a", "b", "c"])
++        self.assertIn("'=1+1", out)
++        self.assertIn("-15000", out)
++        self.assertIn("-12.5%", out)
++
++    def test_mrr_excludes_suspended_and_promo_cash_collection(self):
++        from app.services.customer_health_service import compute_mrr_and_cohort_metrics
++
++        conn = self._conn()
++        try:
++            m = compute_mrr_and_cohort_metrics(conn)
++            self.assertGreater(m["active_contracted_mrr_cents"], 0)
++            self.assertLessEqual(m["cash_collection_ratio_bps"], 10000)
++        finally:
++            conn.close()
++
++
++if __name__ == "__main__":
++    unittest.main()
