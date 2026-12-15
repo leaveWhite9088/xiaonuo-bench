@@ -12,4 +12,3 @@
 | `reviews.jsonl` | **评委盲评只写不读** | 由 `judge_submit.py` 加锁原子追加的中心评审日志 |
 | `runs_log.jsonl` | 仅出榜与审计阶段可见 | 记录每次 `start`、`advance_round`、`pack`、`finalize` 生命周期事件的运行台账 |
 | `finalize.py` | 盲评全部完成后执行 | 一键挂载三轮快照压测定稿客观分并合成总榜的快捷入口 |
-| `归档v1.0/` | 历史存档 | `xiaonuo-v1.0`（单轮 12 接口基线）的 5 模型历史成绩单与裁决档案 |

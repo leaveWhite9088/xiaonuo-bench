@@ -2,7 +2,7 @@
 
 > **一句话定位**：让大模型面对真实企业级后端的**三期连续迭代需求（`12 + 16 + 10 = 38` 个业务接口）**与**去剧透通信契约**，在纯 Python 标准库沙盒内独立完成多国税汇、三方预算券、累进分段返点、争议仲裁、门店承债过户、跨币种含费水单核销与在线无损库表迁移——最后由**三轮真实挂载同一 SQLite 库的确定性压测剧本定稿 70 分硬核客观分**，配合**含代码演进轨迹的纯思想匿名盲评包评定 30 分架构与诚实度分**。
 
-当前赛制版本为 **`1.0.0`**（早期单轮 12 接口草稿基线已归档于 [`leaderboard/归档v1.0/scores.md`](leaderboard/归档v1.0/scores.md)）。不同角色进入仓库请先阅读 [`AGENTS.md`](AGENTS.md) 第 0 节认领身份；最新榜单见 [`leaderboard/scores.md`](leaderboard/scores.md)。
+当前赛制版本为 **`1.0.0`**。不同角色进入仓库请先阅读 [`AGENTS.md`](AGENTS.md) 第 0 节认领身份；最新榜单见 [`leaderboard/scores.md`](leaderboard/scores.md)。
 
 ---
 
@@ -81,5 +81,5 @@ tools/                   开局工具（start_run.py）、自助进阶工具（n
 tests/                   计分/审计单元测试与三轮全生命周期双基线端到端冒烟自检（smoke.ps1）
 docs/                    赛制协议（protocol.md）、计分细则（scoring.md）与设计哲学（design.md）
 runs/                    各模型运行沙盒、三轮快照、计时协议与出榜压测报告（过程数据，不入版本库）
-leaderboard/             总榜（scores.md）、v1.0 历史归档（归档v1.0/）、裁决档案、评审日志与匿名盲评目录
+leaderboard/             总榜（scores.md）、裁决档案、评审日志与匿名盲评目录
 ```
