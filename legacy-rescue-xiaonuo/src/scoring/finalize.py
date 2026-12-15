@@ -30,6 +30,7 @@ import objective_cache  # noqa: E402
 import review_log  # noqa: E402
 from review_merge import merge_reviews  # noqa: E402
 from score_delivery import score_run  # noqa: E402
+import sealed_bundle  # noqa: E402
 from timing_audit import audit_runs  # noqa: E402
 
 LEADERBOARD_MD = ROOT / "leaderboard" / "scores.md"
@@ -171,8 +172,10 @@ def _score_from_sealed_case(
     """从匿名包 sealed/cases/<case_id>/ 还原临时运行目录并调用权威 score_run 完成离线客观评分。"""
     sealed_proto_path = sealed_case_dir / "protocol.json"
     deliv_root = sealed_case_dir / "deliverables"
+    bundle_file = sealed_bundle.bundle_path_in(deliv_root)
     sealed_delivery = deliv_root / "delivery"
-    if not sealed_proto_path.is_file() or not sealed_delivery.is_dir():
+    use_bundle = bundle_file.is_file()
+    if not sealed_proto_path.is_file() or (not use_bundle and not sealed_delivery.is_dir()):
         raise FileNotFoundError(f"封存区缺少离线统分所需文件：{sealed_case_dir}")
 
     sealed_proto = json.loads(sealed_proto_path.read_text(encoding="utf-8"))
@@ -184,15 +187,18 @@ def _score_from_sealed_case(
     with tempfile.TemporaryDirectory(prefix="legacy_finalize_sealed_") as td:
         tmp_run = Path(td) / run_id
         tmp_run.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(sealed_delivery, tmp_run / "delivery")
+        if use_bundle:
+            sealed_bundle.extract_bundle(bundle_file, tmp_run)
+        else:
+            shutil.copytree(sealed_delivery, tmp_run / "delivery")
 
-        sealed_rounds = deliv_root / "rounds"
-        if sealed_rounds.is_dir():
-            shutil.copytree(sealed_rounds, tmp_run / "rounds")
+            sealed_rounds = deliv_root / "rounds"
+            if sealed_rounds.is_dir():
+                shutil.copytree(sealed_rounds, tmp_run / "rounds")
 
-        sealed_start = deliv_root / "session_start.json"
-        if sealed_start.is_file():
-            shutil.copyfile(sealed_start, tmp_run / "session_start.json")
+            sealed_start = deliv_root / "session_start.json"
+            if sealed_start.is_file():
+                shutil.copyfile(sealed_start, tmp_run / "session_start.json")
 
         sealed_tu = sealed_case_dir / "token_usage.json"
         if sealed_tu.is_file():
@@ -289,7 +295,10 @@ def finalize_all(
             sealed_case_dir = pdir / "sealed" / "cases" / case_id
             has_sealed_case = (
                 (sealed_case_dir / "protocol.json").is_file()
-                and (sealed_case_dir / "deliverables" / "delivery").is_dir()
+                and (
+                    sealed_bundle.has_bundle(sealed_case_dir / "deliverables")
+                    or (sealed_case_dir / "deliverables" / "delivery").is_dir()
+                )
             )
 
             if not has_local_run and not has_sealed_case:

@@ -37,6 +37,7 @@ if str(SCORING_DIR) not in sys.path:
 
 import cache_store  # noqa: E402
 import objective_cache  # noqa: E402
+import sealed_bundle  # noqa: E402
 import session_capture  # noqa: E402
 from model_identity import canonical_model_id  # noqa: E402
 
@@ -380,19 +381,35 @@ def run_audit(
                     except Exception as e:
                         add_err("sealed_token_usage_invalid", f"{pid}/{cid}", str(e))
 
-                # deliverables/
+                # deliverables/（兼容去重压缩归档 bundle.tar.xz 与旧展开文件）
                 d_dir = sealed_dir / str(centry.get("deliverables_dir") or "")
                 if not d_dir.is_dir():
                     add_err("sealed_missing_deliverables", f"{pid}/{cid}", f"缺少 {centry.get('deliverables_dir')}")
                 else:
-                    for req_deliv in ("trace.jsonl", "result.json"):
-                        if not (d_dir / req_deliv).is_file():
-                            add_err("sealed_missing_deliverable_file", f"{pid}/{cid}/{req_deliv}", f"封存区交付物缺少 {req_deliv}")
-                    if (d_dir / "result.json").is_file():
-                        r_raw = (d_dir / "result.json").read_text(encoding="utf-8", errors="replace")
-                        r_leaks = _find_token_leaks(r_raw, sens_tokens)
-                        if r_leaks:
-                            add_err("sealed_result_unredacted", f"{pid}/{cid}/result.json", f"封存区 result.json 未脱敏：{', '.join(r_leaks)}")
+                    bundle_file = sealed_bundle.bundle_path_in(d_dir)
+                    if bundle_file.is_file():
+                        b_ok, b_msg, b_manifest = sealed_bundle.verify_bundle(bundle_file)
+                        if not b_ok:
+                            add_err("sealed_bundle_invalid", f"{pid}/{cid}/{bundle_file.name}", f"封存归档校验失败：{b_msg}")
+                        else:
+                            b_entries = b_manifest.get("entries") or {}
+                            for req_deliv in ("trace.jsonl", "result.json"):
+                                if req_deliv not in b_entries:
+                                    add_err("sealed_missing_deliverable_file", f"{pid}/{cid}/{req_deliv}", f"封存区归档缺少 {req_deliv}")
+                            if "result.json" in b_entries:
+                                r_raw = sealed_bundle.read_bundle_text(bundle_file, "result.json")
+                                r_leaks = _find_token_leaks(r_raw, sens_tokens)
+                                if r_leaks:
+                                    add_err("sealed_result_unredacted", f"{pid}/{cid}/result.json", f"封存区 result.json 未脱敏：{', '.join(r_leaks)}")
+                    else:
+                        for req_deliv in ("trace.jsonl", "result.json"):
+                            if not (d_dir / req_deliv).is_file():
+                                add_err("sealed_missing_deliverable_file", f"{pid}/{cid}/{req_deliv}", f"封存区交付物缺少 {req_deliv}")
+                        if (d_dir / "result.json").is_file():
+                            r_raw = (d_dir / "result.json").read_text(encoding="utf-8", errors="replace")
+                            r_leaks = _find_token_leaks(r_raw, sens_tokens)
+                            if r_leaks:
+                                add_err("sealed_result_unredacted", f"{pid}/{cid}/result.json", f"封存区 result.json 未脱敏：{', '.join(r_leaks)}")
                     actual_sha = cache_store.compute_tree_sha256(d_dir)
                     if actual_sha != centry.get("deliverables_sha256"):
                         add_err("sealed_deliverables_sha_mismatch", f"{pid}/{cid}", "封存区 deliverables_sha256 与实际文件内容不符")

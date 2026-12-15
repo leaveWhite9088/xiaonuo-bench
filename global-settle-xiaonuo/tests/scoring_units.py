@@ -1000,10 +1000,16 @@ class TestDualZonePackSessionAndOfflineFinalize(unittest.TestCase):
             self.assertEqual(sproto["run_name"], "case-01")
             self.assertEqual(sproto["model_id"], "<MODEL_REDACTED>")
             self.assertTrue((cdir / "token_usage.json").is_file())
-            self.assertTrue((cdir / "deliverables" / "workspace" / "app.py").is_file())
-            self.assertTrue((cdir / "deliverables" / "snapshots" / "round1" / "app.py").is_file())
-            self.assertTrue((cdir / "deliverables" / "snapshots" / "round2" / "app.py").is_file())
-            self.assertFalse((cdir / "deliverables" / "workspace" / "temp_local.db").exists())
+            import sealed_bundle as _sb
+            deliv_bundle = _sb.bundle_path_in(cdir / "deliverables")
+            self.assertTrue(deliv_bundle.is_file())
+            b_ok, b_msg, b_manifest = _sb.verify_bundle(deliv_bundle)
+            self.assertTrue(b_ok, b_msg)
+            b_entries = b_manifest["entries"]
+            self.assertIn("workspace/app.py", b_entries)
+            self.assertIn("snapshots/round1/app.py", b_entries)
+            self.assertIn("snapshots/round2/app.py", b_entries)
+            self.assertNotIn("workspace/temp_local.db", b_entries)
 
             smeta = json.loads((cdir / "session" / "session_meta.json").read_text(encoding="utf-8"))
             self.assertEqual(smeta["status"], "captured")

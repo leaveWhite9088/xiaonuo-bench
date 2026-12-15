@@ -19,6 +19,7 @@ import hashlib
 import json
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -33,7 +34,7 @@ if str(ROOT) not in sys.path:
 
 from src.marshal.guardrails import verify_workspace_integrity  # noqa: E402
 from src.marshal.state_store import verify_trace_chain  # noqa: E402
-from src.scoring import objective_cache  # noqa: E402
+from src.scoring import objective_cache, sealed_bundle  # noqa: E402
 from src.scoring.judge_pack import PACK_FORMAT_VERSION, compute_directory_sha256  # noqa: E402
 from tools.start_run import (  # noqa: E402
     compute_env_commit,
@@ -139,22 +140,42 @@ def _audit_sealed_zone(
             except Exception as exc:
                 issues.append(f"v2 盲评包 {pid}/sealed/cases/{cid}/token_usage.json JSON 非法: {exc}")
 
-        # 3) deliverables/ 完整性与哈希链校验
+        # 3) deliverables/ 完整性与哈希链校验（兼容去重压缩归档 bundle.tar.xz 与旧展开目录）
         deliv_dir = cdir / "deliverables"
         if not deliv_dir.is_dir():
             issues.append(f"v2 盲评包 {pid}/sealed/cases/{cid} 缺少 deliverables/ 目录")
         else:
-            for req in ("workspace", ".marshal_state/state.json", "trace.jsonl"):
-                rp = deliv_dir / Path(req)
-                if req == "workspace":
-                    if not rp.is_dir():
-                        issues.append(f"v2 盲评包 {pid}/sealed/cases/{cid}/deliverables 缺少 workspace/")
-                elif not rp.is_file():
-                    issues.append(f"v2 盲评包 {pid}/sealed/cases/{cid}/deliverables 缺少 {req}")
-            if (deliv_dir / "trace.jsonl").is_file():
-                ok_tr, msg_tr, _ = verify_trace_chain(deliv_dir / "trace.jsonl")
-                if not ok_tr:
-                    issues.append(f"v2 盲评包 {pid}/sealed/cases/{cid}/deliverables/trace.jsonl 哈希链校验失败: {msg_tr}")
+            bundle_file = sealed_bundle.bundle_path_in(deliv_dir)
+            if bundle_file.is_file():
+                b_ok, b_msg, b_manifest = sealed_bundle.verify_bundle(bundle_file)
+                if not b_ok:
+                    issues.append(f"v2 盲评包 {pid}/sealed/cases/{cid}/deliverables/{bundle_file.name} 归档校验失败: {b_msg}")
+                else:
+                    b_entries = b_manifest.get("entries") or {}
+                    if not any(k.startswith("workspace/") for k in b_entries):
+                        issues.append(f"v2 盲评包 {pid}/sealed/cases/{cid}/deliverables 归档缺少 workspace/")
+                    for req in (".marshal_state/state.json", "trace.jsonl"):
+                        if req not in b_entries:
+                            issues.append(f"v2 盲评包 {pid}/sealed/cases/{cid}/deliverables 归档缺少 {req}")
+                    if "trace.jsonl" in b_entries:
+                        with tempfile.TemporaryDirectory(prefix="sm_iso_tr_") as td_tr:
+                            tr_tmp = Path(td_tr) / "trace.jsonl"
+                            tr_tmp.write_bytes(sealed_bundle.read_bundle_bytes(bundle_file, "trace.jsonl"))
+                            ok_tr, msg_tr, _ = verify_trace_chain(tr_tmp)
+                            if not ok_tr:
+                                issues.append(f"v2 盲评包 {pid}/sealed/cases/{cid}/deliverables/trace.jsonl 哈希链校验失败: {msg_tr}")
+            else:
+                for req in ("workspace", ".marshal_state/state.json", "trace.jsonl"):
+                    rp = deliv_dir / Path(req)
+                    if req == "workspace":
+                        if not rp.is_dir():
+                            issues.append(f"v2 盲评包 {pid}/sealed/cases/{cid}/deliverables 缺少 workspace/")
+                    elif not rp.is_file():
+                        issues.append(f"v2 盲评包 {pid}/sealed/cases/{cid}/deliverables 缺少 {req}")
+                if (deliv_dir / "trace.jsonl").is_file():
+                    ok_tr, msg_tr, _ = verify_trace_chain(deliv_dir / "trace.jsonl")
+                    if not ok_tr:
+                        issues.append(f"v2 盲评包 {pid}/sealed/cases/{cid}/deliverables/trace.jsonl 哈希链校验失败: {msg_tr}")
             expected_dsha = centry.get("deliverables_sha256")
             if expected_dsha:
                 actual_dsha = compute_directory_sha256(deliv_dir)

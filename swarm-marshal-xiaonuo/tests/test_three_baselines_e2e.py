@@ -168,10 +168,16 @@ class TestThreeBaselinesEndToEnd(unittest.TestCase):
                 scase = sdir / "cases" / "case-01"
                 self.assertTrue((scase / "protocol.json").is_file())
                 self.assertTrue((scase / "token_usage.json").is_file())
-                self.assertTrue((scase / "deliverables" / "workspace").is_dir())
-                self.assertTrue((scase / "deliverables" / "trace.jsonl").is_file())
-                self.assertTrue((scase / "deliverables" / ".marshal_state" / "state.json").is_file())
-                self.assertTrue((scase / "deliverables" / "briefing" / "RETROSPECTIVE.md").is_file())
+                from src.scoring import sealed_bundle as _sb
+                deliv_bundle = _sb.bundle_path_in(scase / "deliverables")
+                self.assertTrue(deliv_bundle.is_file())
+                b_ok, b_msg, b_manifest = _sb.verify_bundle(deliv_bundle)
+                self.assertTrue(b_ok, b_msg)
+                b_entries = b_manifest["entries"]
+                self.assertTrue(any(k.startswith("workspace/") for k in b_entries))
+                self.assertIn("trace.jsonl", b_entries)
+                self.assertIn(".marshal_state/state.json", b_entries)
+                self.assertIn("briefing/RETROSPECTIVE.md", b_entries)
 
                 smeta = json.loads((scase / "session" / "session_meta.json").read_text(encoding="utf-8"))
                 self.assertEqual(smeta["status"], expect_sess)

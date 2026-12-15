@@ -23,6 +23,7 @@ import secrets
 import shutil
 import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +38,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.marshal.guardrails import is_ignored_workspace_file, verify_workspace_integrity  # noqa: E402
-from src.scoring import metrics, objective_cache, session_capture  # noqa: E402
+from src.scoring import metrics, objective_cache, sealed_bundle, session_capture  # noqa: E402
 from src.scoring.model_identity import canonical_model_id, matches_batch_run  # noqa: E402
 from tools.start_run import compute_workspace_sha256  # noqa: E402
 
@@ -467,7 +468,11 @@ def freeze_and_pack(
             )
 
         deliverables_dir = sealed_case_dir / "deliverables"
-        _copy_deliverables_to_sealed(r, deliverables_dir)
+        deliverables_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="sm_pack_deliv_") as td_deliv:
+            stage_root = Path(td_deliv)
+            _copy_deliverables_to_sealed(r, stage_root)
+            sealed_bundle.pack_directory_to_bundle(stage_root, sealed_bundle.bundle_path_in(deliverables_dir))
         deliv_tree_sha = compute_directory_sha256(deliverables_dir)
 
         timing = proto.get("timing") or {}
@@ -492,6 +497,7 @@ def freeze_and_pack(
                 "protocol_file": f"cases/{case_id}/protocol.json",
                 "token_usage_file": f"cases/{case_id}/token_usage.json",
                 "deliverables_dir": f"cases/{case_id}/deliverables",
+                "deliverables_format": sealed_bundle.BUNDLE_SCHEMA,
                 "deliverables_sha256": deliv_tree_sha,
                 "session_meta_file": f"cases/{case_id}/session/session_meta.json",
                 "session_status": sess_meta.get("status", "missing"),

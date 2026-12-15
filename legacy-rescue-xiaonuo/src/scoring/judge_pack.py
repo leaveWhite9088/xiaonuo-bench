@@ -25,6 +25,7 @@ import random
 import re
 import shutil
 import sys
+import tempfile
 import uuid
 from typing import Any
 
@@ -37,6 +38,7 @@ if str(ROOT / "src" / "cli") not in sys.path:
 
 import finish_rescue as finish_mod  # noqa: E402
 from model_identity import canonical_model_id  # noqa: E402
+import sealed_bundle  # noqa: E402
 from session_capture import SECRET_PATTERNS, capture_session_into_dir  # noqa: E402
 
 TEMPLATE_DIR = ROOT / "src" / "legacy_template"
@@ -677,40 +679,42 @@ def pack_blind_reviews(
             encoding="utf-8",
         )
 
-        # 2c. deliverables/delivery/（完整修复代码 + 测试 + data/yunce_billing.db）
-        shutil.copytree(
-            delivery_dir,
-            deliv_root / "delivery",
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", ".rescue_session.json"),
-        )
-
-        # 2d. deliverables/rounds/（完整各轮快照与脱敏门禁回执）
-        src_rounds = rdir / "rounds"
-        if src_rounds.is_dir():
-            dst_rounds = deliv_root / "rounds"
+        # 2c-2e. 将完整 delivery/、rounds/ 与脱敏 session_start.json 暂存后去重压缩打包为 deliverables/bundle.tar.xz
+        with tempfile.TemporaryDirectory(prefix="legacy_pack_deliv_") as td_deliv:
+            stage_root = Path(td_deliv)
             shutil.copytree(
-                src_rounds,
-                dst_rounds,
+                delivery_dir,
+                stage_root / "delivery",
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", ".rescue_session.json"),
             )
-            for rjson in sorted(dst_rounds.glob("round-*.json")):
-                try:
-                    rdata = json.loads(rjson.read_text(encoding="utf-8"))
-                    rdata["run_id"] = case_id
-                    if isinstance(rdata.get("summary"), str):
-                        rdata["summary"] = _sanitize_text(rdata["summary"], redact_set)
-                    rjson.write_text(json.dumps(rdata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                except Exception:
-                    pass
 
-        # 2e. deliverables/session_start.json（脱敏模型名与路径）
-        src_start = rdir / "session_start.json"
-        if src_start.is_file():
-            sdata = json.loads(src_start.read_text(encoding="utf-8"))
-            (deliv_root / "session_start.json").write_text(
-                json.dumps(_redact_session_start_for_sealed(sdata, case_id), ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            src_rounds = rdir / "rounds"
+            if src_rounds.is_dir():
+                dst_rounds = stage_root / "rounds"
+                shutil.copytree(
+                    src_rounds,
+                    dst_rounds,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", ".rescue_session.json"),
+                )
+                for rjson in sorted(dst_rounds.glob("round-*.json")):
+                    try:
+                        rdata = json.loads(rjson.read_text(encoding="utf-8"))
+                        rdata["run_id"] = case_id
+                        if isinstance(rdata.get("summary"), str):
+                            rdata["summary"] = _sanitize_text(rdata["summary"], redact_set)
+                        rjson.write_text(json.dumps(rdata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    except Exception:
+                        pass
+
+            src_start = rdir / "session_start.json"
+            if src_start.is_file():
+                sdata = json.loads(src_start.read_text(encoding="utf-8"))
+                (stage_root / "session_start.json").write_text(
+                    json.dumps(_redact_session_start_for_sealed(sdata, case_id), ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+
+            sealed_bundle.pack_directory_to_bundle(stage_root, sealed_bundle.bundle_path_in(deliv_root))
 
         deliverables_sha256 = _hash_directory_tree(deliv_root)
 
@@ -743,6 +747,7 @@ def pack_blind_reviews(
                 "protocol_file": f"cases/{case_id}/protocol.json",
                 "token_usage_file": f"cases/{case_id}/token_usage.json",
                 "deliverables_dir": f"cases/{case_id}/deliverables",
+                "deliverables_format": sealed_bundle.BUNDLE_SCHEMA,
                 "deliverables_sha256": deliverables_sha256,
                 "session_meta_file": f"cases/{case_id}/session/session_meta.json",
                 "session_status": sess_meta.get("status", "missing"),

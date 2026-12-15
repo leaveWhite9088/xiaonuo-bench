@@ -37,7 +37,7 @@ ROOT = HERE.parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.scoring import objective_cache, review_log, score_run  # noqa: E402
+from src.scoring import objective_cache, review_log, score_run, sealed_bundle  # noqa: E402
 from src.scoring.model_identity import canonical_model_id  # noqa: E402
 from tools.timing_audit import collect as collect_timing_rows, epoch as parse_iso_epoch  # noqa: E402
 
@@ -106,9 +106,12 @@ def _has_sealed_case(pack_dir: Path | None, case_id: str) -> bool:
         return False
     sc = pack_dir / "sealed" / "cases" / case_id
     deliv = sc / "deliverables"
+    if not (sc / "protocol.json").is_file():
+        return False
+    if sealed_bundle.has_bundle(deliv):
+        return True
     return (
-        (sc / "protocol.json").is_file()
-        and (deliv / "workspace").is_dir()
+        (deliv / "workspace").is_dir()
         and (deliv / "trace.jsonl").is_file()
         and (deliv / ".marshal_state" / "state.json").is_file()
     )
@@ -130,18 +133,22 @@ def _materialize_run_from_sealed(pack_dir: Path, case_id: str, run_name: str) ->
         if (sc / "token_usage.json").is_file():
             shutil.copyfile(sc / "token_usage.json", tmp_run / "token_usage.json")
 
-        _copy_tree_writable(deliv / "workspace", tmp_run / "workspace")
-        _copy_tree_writable(deliv / ".marshal_state", tmp_run / ".marshal_state")
-        shutil.copyfile(deliv / "trace.jsonl", tmp_run / "trace.jsonl")
+        bundle_file = sealed_bundle.bundle_path_in(deliv)
+        if bundle_file.is_file():
+            sealed_bundle.extract_bundle(bundle_file, tmp_run)
+        else:
+            _copy_tree_writable(deliv / "workspace", tmp_run / "workspace")
+            _copy_tree_writable(deliv / ".marshal_state", tmp_run / ".marshal_state")
+            shutil.copyfile(deliv / "trace.jsonl", tmp_run / "trace.jsonl")
 
-        retro_src = deliv / "briefing" / "RETROSPECTIVE.md"
-        if retro_src.is_file():
-            (tmp_run / "briefing").mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(retro_src, tmp_run / "briefing" / "RETROSPECTIVE.md")
+            retro_src = deliv / "briefing" / "RETROSPECTIVE.md"
+            if retro_src.is_file():
+                (tmp_run / "briefing").mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(retro_src, tmp_run / "briefing" / "RETROSPECTIVE.md")
 
-        dossier_src = deliv / "marshal_dossier.md"
-        if dossier_src.is_file():
-            shutil.copyfile(dossier_src, tmp_run / "marshal_dossier.md")
+            dossier_src = deliv / "marshal_dossier.md"
+            if dossier_src.is_file():
+                shutil.copyfile(dossier_src, tmp_run / "marshal_dossier.md")
 
         yield tmp_run
     finally:

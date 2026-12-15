@@ -27,6 +27,7 @@ import re
 import secrets
 import shutil
 import sys
+import tempfile
 from typing import Any
 
 try:
@@ -41,6 +42,7 @@ if str(HERE) not in sys.path:
 import cache_store
 import metrics
 import objective_cache
+import sealed_bundle
 import session_capture
 from model_identity import canonical_model_id, matches_batch_run
 
@@ -431,12 +433,15 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
         )
 
-        shutil.copyfile(r / "trace.jsonl", deliv_dir / "trace.jsonl")
         sealed_res = _redact_result(res, case_id)
-        (deliv_dir / "result.json").write_text(
-            json.dumps(sealed_res, ensure_ascii=False, indent=1) + "\n",
-            encoding="utf-8",
-        )
+        with tempfile.TemporaryDirectory(prefix="sr_pack_deliv_") as td_deliv:
+            stage_dir = Path(td_deliv)
+            shutil.copyfile(r / "trace.jsonl", stage_dir / "trace.jsonl")
+            (stage_dir / "result.json").write_text(
+                json.dumps(sealed_res, ensure_ascii=False, indent=1) + "\n",
+                encoding="utf-8",
+            )
+            sealed_bundle.pack_directory_to_bundle(stage_dir, sealed_bundle.bundle_path_in(deliv_dir))
         deliv_sha = cache_store.compute_tree_sha256(deliv_dir)
 
         timing = proto.get("timing") or {}
@@ -462,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
             "protocol_file": f"cases/{case_id}/protocol.json",
             "token_usage_file": f"cases/{case_id}/token_usage.json",
             "deliverables_dir": f"cases/{case_id}/deliverables",
+            "deliverables_format": sealed_bundle.BUNDLE_SCHEMA,
             "deliverables_sha256": deliv_sha,
             "session_meta_file": f"cases/{case_id}/session/session_meta.json",
             "session_status": sess_meta.get("status", "missing"),

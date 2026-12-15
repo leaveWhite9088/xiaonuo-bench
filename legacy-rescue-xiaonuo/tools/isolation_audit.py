@@ -33,6 +33,7 @@ if str(SCORING_DIR) not in sys.path:
     sys.path.insert(0, str(SCORING_DIR))
 
 import objective_cache  # noqa: E402
+import sealed_bundle  # noqa: E402
 
 V2_BLIND_FORBIDDEN_FILES = frozenset(
     {
@@ -323,10 +324,23 @@ def run_isolation_audit(
                 except Exception as exc:
                     add_err("V2_SEALED_TOKEN_USAGE_INVALID", str(tu_f), f"token_usage.json 解析失败: {exc}")
 
-            # deliverables/ 完整性与哈希校验
-            if not (deliv_d / "delivery").is_dir():
-                add_err("V2_SEALED_DELIVERY_MISSING", str(deliv_d), f"{cid} deliverables 缺少 delivery/ 目录")
+            # deliverables/ 完整性与哈希校验（兼容去重压缩归档 bundle.tar.xz 与旧展开目录）
+            bundle_f = sealed_bundle.bundle_path_in(deliv_d)
+            deliv_ok = False
+            if bundle_f.is_file():
+                b_ok, b_msg, b_manifest = sealed_bundle.verify_bundle(bundle_f)
+                if not b_ok:
+                    add_err("V2_SEALED_BUNDLE_INVALID", str(bundle_f), f"{cid} 封存归档校验失败: {b_msg}")
+                elif not any(k.startswith("delivery/") for k in (b_manifest.get("entries") or {})):
+                    add_err("V2_SEALED_DELIVERY_MISSING", str(bundle_f), f"{cid} 封存归档缺少 delivery/ 内容")
+                else:
+                    deliv_ok = True
+            elif (deliv_d / "delivery").is_dir():
+                deliv_ok = True
             else:
+                add_err("V2_SEALED_DELIVERY_MISSING", str(deliv_d), f"{cid} deliverables 缺少 delivery/ 目录或 bundle.tar.xz")
+
+            if deliv_ok:
                 exp_dsha = str(sc.get("deliverables_sha256") or "").strip()
                 if not exp_dsha:
                     add_err("V2_SEALED_DELIV_SHA_MISSING", str(smanifest_file), f"{cid} 缺少 deliverables_sha256")

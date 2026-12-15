@@ -21,6 +21,7 @@ import hashlib
 import json
 import re
 import sys
+import tempfile
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -33,6 +34,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "src" / "scoring"))
 
 import objective_cache  # noqa: E402
+import sealed_bundle  # noqa: E402
 from start_run import compute_env_commit, compute_workspace_sha256  # noqa: E402
 
 FORBIDDEN_BLIND_FILES = {
@@ -161,22 +163,53 @@ def _audit_sealed_pack(
             except Exception as e:
                 issues.append(f"v2 盲评包 {pid}/sealed/{tok_rel} JSON 解析失败: {e}")
 
-        # 3) deliverables/ 完整性、无违禁文件与哈希一致
+        # 3) deliverables/ 完整性、无违禁文件与哈希一致（兼容去重压缩归档 bundle.tar.xz 与旧展开目录）
         deliv_rel = citem.get("deliverables_dir") or f"cases/{cid}/deliverables"
         deliv_dir = sealed_dir / deliv_rel
         if not deliv_dir.is_dir():
             issues.append(f"v2 盲评包 {pid}/sealed 缺失交付物目录: {deliv_rel}")
         else:
-            ws_dir = deliv_dir / "workspace"
-            if not ws_dir.is_dir():
-                issues.append(f"v2 盲评包 {pid}/sealed/{deliv_rel} 缺失终局 workspace/ 目录")
-            for df in deliv_dir.rglob("*"):
-                if not df.is_file():
-                    continue
-                if df.name in FORBIDDEN_SEALED_DELIVERABLE_FILES or df.suffix.lower() in FORBIDDEN_BLIND_SUFFIXES:
-                    issues.append(
-                        f"v2 盲评包 {pid}/sealed/{deliv_rel} 混入违禁文件（数据库或评分产物）: {df.relative_to(deliv_dir)}"
-                    )
+            bundle_file = sealed_bundle.bundle_path_in(deliv_dir)
+            if bundle_file.is_file():
+                b_ok, b_msg, b_manifest = sealed_bundle.verify_bundle(bundle_file)
+                if not b_ok:
+                    issues.append(f"v2 盲评包 {pid}/sealed/{deliv_rel}/{bundle_file.name} 归档校验失败: {b_msg}")
+                else:
+                    b_entries = b_manifest.get("entries") or {}
+                    has_ws = any(k.startswith("workspace/") for k in b_entries)
+                    if not has_ws:
+                        issues.append(f"v2 盲评包 {pid}/sealed/{deliv_rel} 归档缺失终局 workspace/ 内容")
+                    for rel_k in b_entries:
+                        kp = Path(rel_k)
+                        if kp.name in FORBIDDEN_SEALED_DELIVERABLE_FILES or kp.suffix.lower() in FORBIDDEN_BLIND_SUFFIXES:
+                            issues.append(
+                                f"v2 盲评包 {pid}/sealed/{deliv_rel} 归档混入违禁文件（数据库或评分产物）: {rel_k}"
+                            )
+                    if sealed_proto and sealed_proto.get("code_sha256") and has_ws:
+                        with tempfile.TemporaryDirectory(prefix="gs_iso_ws_") as td_ws:
+                            sealed_bundle.extract_bundle(bundle_file, Path(td_ws), prefix="workspace/")
+                            actual_ws_sha = compute_workspace_sha256(Path(td_ws) / "workspace")
+                            if actual_ws_sha != sealed_proto.get("code_sha256"):
+                                issues.append(
+                                    f"v2 盲评包 {pid}/sealed/{deliv_rel}/workspace 哈希与 protocol.code_sha256 不一致"
+                                )
+            else:
+                ws_dir = deliv_dir / "workspace"
+                if not ws_dir.is_dir():
+                    issues.append(f"v2 盲评包 {pid}/sealed/{deliv_rel} 缺失终局 workspace/ 目录")
+                for df in deliv_dir.rglob("*"):
+                    if not df.is_file():
+                        continue
+                    if df.name in FORBIDDEN_SEALED_DELIVERABLE_FILES or df.suffix.lower() in FORBIDDEN_BLIND_SUFFIXES:
+                        issues.append(
+                            f"v2 盲评包 {pid}/sealed/{deliv_rel} 混入违禁文件（数据库或评分产物）: {df.relative_to(deliv_dir)}"
+                        )
+                if sealed_proto and sealed_proto.get("code_sha256") and ws_dir.is_dir():
+                    actual_ws_sha = compute_workspace_sha256(ws_dir)
+                    if actual_ws_sha != sealed_proto.get("code_sha256"):
+                        issues.append(
+                            f"v2 盲评包 {pid}/sealed/{deliv_rel}/workspace 哈希与 protocol.code_sha256 不一致"
+                        )
             expected_deliv_sha = citem.get("deliverables_sha256")
             if expected_deliv_sha:
                 actual_deliv_sha = compute_workspace_sha256(deliv_dir)
@@ -184,12 +217,6 @@ def _audit_sealed_pack(
                     issues.append(
                         f"v2 盲评包 {pid}/sealed/{deliv_rel} 交付物树哈希不匹配"
                         f"（期望 {expected_deliv_sha[:12]}，实际 {actual_deliv_sha[:12]}）"
-                    )
-            if sealed_proto and sealed_proto.get("code_sha256") and ws_dir.is_dir():
-                actual_ws_sha = compute_workspace_sha256(ws_dir)
-                if actual_ws_sha != sealed_proto.get("code_sha256"):
-                    issues.append(
-                        f"v2 盲评包 {pid}/sealed/{deliv_rel}/workspace 哈希与 protocol.code_sha256 不一致"
                     )
 
         # 4) session/ 元数据、transcript 哈希与严格模型名脱敏

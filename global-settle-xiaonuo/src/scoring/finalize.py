@@ -40,6 +40,7 @@ import metrics  # noqa: E402
 from model_identity import canonical_model_id  # noqa: E402
 import objective_cache  # noqa: E402
 import review_log  # noqa: E402
+import sealed_bundle  # noqa: E402
 import timing_audit  # noqa: E402
 
 DEFAULT_SCORES_HEADER = """# 排行榜 · global-settle-xiaonuo
@@ -206,7 +207,10 @@ def _resolve_sealed_case_dir(
         return None
     pack_dir = explicit_pack_map.get(pack_id) or (blind_dir / pack_id)
     cand = pack_dir / "sealed" / "cases" / case_id
-    if cand.is_dir() and (cand / "protocol.json").exists() and (cand / "deliverables" / "workspace").is_dir():
+    deliv = cand / "deliverables"
+    if cand.is_dir() and (cand / "protocol.json").exists() and (
+        sealed_bundle.has_bundle(deliv) or (deliv / "workspace").is_dir()
+    ):
         return cand
     return None
 
@@ -221,8 +225,10 @@ def _materialize_run_from_sealed(
     """从双区匿名包的 sealed/cases/<case_id>/ 还原标准临时三轮快照运行目录，供离线客观统分。"""
     proto_src = sealed_case_dir / "protocol.json"
     deliv_dir = sealed_case_dir / "deliverables"
+    bundle_file = sealed_bundle.bundle_path_in(deliv_dir)
     ws_src = deliv_dir / "workspace"
-    if not proto_src.exists() or not ws_src.is_dir():
+    use_bundle = bundle_file.is_file()
+    if not proto_src.exists() or (not use_bundle and not ws_src.is_dir()):
         return None, f"封存区缺少 protocol.json 或 deliverables/workspace：{sealed_case_dir}"
     try:
         proto = json.loads(proto_src.read_text(encoding="utf-8"))
@@ -231,19 +237,23 @@ def _materialize_run_from_sealed(
 
     tmp_run_dir = tmp_root / run_name
     tmp_run_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(ws_src, tmp_run_dir / "workspace")
-
-    snaps_src = deliv_dir / "snapshots"
-    if snaps_src.is_dir():
-        shutil.copytree(snaps_src, tmp_run_dir / "snapshots")
+    if use_bundle:
+        sealed_bundle.extract_bundle(bundle_file, tmp_run_dir)
+        ws_restored = tmp_run_dir / "workspace"
+    else:
+        shutil.copytree(ws_src, tmp_run_dir / "workspace")
+        ws_restored = ws_src
+        snaps_src = deliv_dir / "snapshots"
+        if snaps_src.is_dir():
+            shutil.copytree(snaps_src, tmp_run_dir / "snapshots")
 
     # 若封存区仅含 round1/round2 与终局 workspace，而 protocol.round_snapshots 登记了终局轮次快照，则从 workspace 自动补齐
     cur_r = int(proto.get("current_round", 3))
     final_rk = f"round{cur_r}"
     if final_rk in (proto.get("round_snapshots") or {}):
         dst_final_snap = tmp_run_dir / "snapshots" / final_rk
-        if not dst_final_snap.is_dir():
-            shutil.copytree(ws_src, dst_final_snap)
+        if not dst_final_snap.is_dir() and ws_restored.is_dir():
+            shutil.copytree(ws_restored, dst_final_snap)
 
     proto_out = dict(proto)
     proto_out["run_name"] = run_name

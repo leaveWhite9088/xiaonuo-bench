@@ -451,7 +451,10 @@ class ObjectiveCacheAndFinalizePipelineTests(unittest.TestCase):
             self.assertEqual(sproto["model"], "<MODEL_REDACTED>")
             self.assertEqual(sproto["scene"]["seed_commit"], c_a1)
             self.assertEqual(sproto["timing"]["t0_iso"], "2026-12-12T03:00:00.000Z")
-            sres = json.loads((pdir / "sealed" / "cases" / "case-01" / "deliverables" / "result.json").read_text(encoding="utf-8"))
+            deliv_dir = pdir / "sealed" / "cases" / "case-01" / "deliverables"
+            import sealed_bundle as _sb
+            self.assertTrue(_sb.has_bundle(deliv_dir))
+            sres = json.loads(_sb.read_bundle_text(_sb.bundle_path_in(deliv_dir), "result.json"))
             self.assertEqual(sres["participant"]["model"], "<MODEL_REDACTED>")
             self.assertEqual(sres["score"]["totalProfit"], 480.0)
 

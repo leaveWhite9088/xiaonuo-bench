@@ -46,6 +46,7 @@ import cache_store
 import objective_cache
 import review_log
 import score_run
+import sealed_bundle
 from model_identity import canonical_model_id
 
 DEFAULT_LEADERBOARD = ROOT / "leaderboard" / "scores.md"
@@ -140,9 +141,11 @@ def _find_sealed_case_dir(
         proto_file = cdir / "protocol.json"
         if not proto_file.is_file():
             proto_file = cdir / "deliverables" / "protocol.json"
-        res_file = cdir / "deliverables" / "result.json"
-        trace_file = cdir / "deliverables" / "trace.jsonl"
-        if proto_file.is_file() and res_file.is_file() and trace_file.is_file():
+        deliv_dir = cdir / "deliverables"
+        res_file = deliv_dir / "result.json"
+        trace_file = deliv_dir / "trace.jsonl"
+        has_compact = sealed_bundle.has_bundle(deliv_dir)
+        if proto_file.is_file() and (has_compact or (res_file.is_file() and trace_file.is_file())):
             return cdir
     return None
 
@@ -154,8 +157,13 @@ def _materialize_sealed_case(sealed_case_dir: Path, stack: ExitStack) -> Path:
     if not proto_src.is_file():
         proto_src = sealed_case_dir / "deliverables" / "protocol.json"
     shutil.copyfile(proto_src, td / "protocol.json")
-    shutil.copyfile(sealed_case_dir / "deliverables" / "result.json", td / "result.json")
-    shutil.copyfile(sealed_case_dir / "deliverables" / "trace.jsonl", td / "trace.jsonl")
+    deliv_dir = sealed_case_dir / "deliverables"
+    bundle_file = sealed_bundle.bundle_path_in(deliv_dir)
+    if bundle_file.is_file():
+        sealed_bundle.extract_bundle(bundle_file, td)
+    else:
+        shutil.copyfile(deliv_dir / "result.json", td / "result.json")
+        shutil.copyfile(deliv_dir / "trace.jsonl", td / "trace.jsonl")
     tu_src = sealed_case_dir / "token_usage.json"
     if tu_src.is_file():
         shutil.copyfile(tu_src, td / "token_usage.json")

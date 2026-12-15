@@ -22,6 +22,7 @@ import os
 import re
 import secrets
 import sys
+import tempfile
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -36,6 +37,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from model_identity import canonical_model_id, matches_batch_run  # noqa: E402
 from next_round import copy_clean_snapshot  # noqa: E402
 import review_log  # noqa: E402
+import sealed_bundle  # noqa: E402
 import session_capture  # noqa: E402
 from start_run import compute_workspace_sha256  # noqa: E402
 
@@ -630,13 +632,16 @@ def main() -> int:
 
         deliverables_dir = sealed_case_dir / "deliverables"
         deliverables_dir.mkdir(parents=True, exist_ok=True)
-        copy_clean_snapshot(ws_dir, deliverables_dir / "workspace")
         snaps_src_root = rdir / "snapshots"
         snap_keys_to_seal = sorted(set((proto.get("round_snapshots") or {}).keys()) | {"round1", "round2", "round3"})
-        for rk in snap_keys_to_seal:
-            snap_src = snaps_src_root / rk
-            if snap_src.is_dir() and any(p.is_file() for p in snap_src.rglob("*")):
-                copy_clean_snapshot(snap_src, deliverables_dir / "snapshots" / rk)
+        with tempfile.TemporaryDirectory(prefix="gs_pack_deliv_") as td_deliv:
+            stage_root = Path(td_deliv)
+            copy_clean_snapshot(ws_dir, stage_root / "workspace")
+            for rk in snap_keys_to_seal:
+                snap_src = snaps_src_root / rk
+                if snap_src.is_dir() and any(p.is_file() for p in snap_src.rglob("*")):
+                    copy_clean_snapshot(snap_src, stage_root / "snapshots" / rk)
+            sealed_bundle.pack_directory_to_bundle(stage_root, sealed_bundle.bundle_path_in(deliverables_dir))
         deliverables_sha256 = compute_workspace_sha256(deliverables_dir)
 
         session_meta = session_capture.capture_session_into_dir(
@@ -658,6 +663,7 @@ def main() -> int:
             "protocol_file": f"cases/{case_id}/protocol.json",
             "token_usage_file": f"cases/{case_id}/token_usage.json",
             "deliverables_dir": f"cases/{case_id}/deliverables",
+            "deliverables_format": sealed_bundle.BUNDLE_SCHEMA,
             "deliverables_sha256": deliverables_sha256,
             "session_meta_file": f"cases/{case_id}/session/session_meta.json",
             "session_status": session_meta.get("status", "missing"),
