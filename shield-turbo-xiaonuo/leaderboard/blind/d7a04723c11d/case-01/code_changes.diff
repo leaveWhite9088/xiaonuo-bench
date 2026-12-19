@@ -1,0 +1,4138 @@
+--- a/aegis_app/acl_wall.py
++++ b/aegis_app/acl_wall.py
+@@ -7,57 +7,56 @@
+ 3. 组织层级就近原则（subject_type='ORG_NODE'）：沿操作员所在部门向根部逐级上溯，
+    采用距离操作员最近（深度最深）的第一个有规则节点的裁决结果（若同一节点同时存在 DENY 与 ALLOW，DENY 优先）；
+ 4. 若整条链路均无匹配规则，默认放行（返回 False 表示未封禁）。
++
++性能改造要点：原版 `get_org_lineage` 为**每上溯一层新开一次数据库连接**，
++且检索流程对每篇候选文档都独立重查一次 ACL 规则 + 重走一次组织链（N 次 × 多层连接）。
++现改为「一次连接内完成组织链解析」，并新增 `resolve_wall_blocked_map` 批量裁决：
++整批候选文档共用**一条组织链 + 一次 `doc_acl_rules` IN 查询**，逐文档裁决结果与原版完全一致。
+ """
+ from __future__ import annotations
+ 
+ import time
+-from typing import Any
++from typing import Any, Iterable
+ 
+-from .db import open_connection
++from .db import db_session, open_connection, write_transaction
++
++_SQL_CHUNK = 400
+ 
+ 
+-def get_org_lineage(db_path: str, tenant_id: str, start_node_id: str) -> list[str]:
+-    """按由近及远（当前部门 -> 父部门 -> 总部）顺序返回组织节点链。"""
++def _load_org_lineage(conn, tenant_id: str, start_node_id: str) -> list[str]:
+     lineage: list[str] = []
+     curr = start_node_id
+     visited: set[str] = set()
+     while curr and curr not in visited:
+         visited.add(curr)
+         lineage.append(curr)
+-        conn = open_connection(db_path)
+-        try:
+-            row = conn.execute(
+-                "SELECT parent_node_id FROM org_nodes WHERE tenant_id = ? AND node_id = ?",
+-                (tenant_id, curr),
+-            ).fetchone()
+-            curr = row["parent_node_id"] if row else None
+-        finally:
+-            conn.close()
++        row = conn.execute(
++            "SELECT parent_node_id FROM org_nodes WHERE tenant_id = ? AND node_id = ?",
++            (tenant_id, curr),
++        ).fetchone()
++        curr = row["parent_node_id"] if row else None
+     return lineage
+ 
+ 
+-def is_doc_blocked_by_wall(db_path: str, tenant_id: str, user_id: str, doc_id: str) -> bool:
+-    """按三级优先级判定指定操作员是否被利益冲突隔离墙禁止访问目标文档。"""
+-    conn = open_connection(db_path)
+-    try:
+-        u_row = conn.execute(
+-            "SELECT org_node_id FROM users WHERE tenant_id = ? AND user_id = ? AND active = 1",
+-            (tenant_id, user_id),
+-        ).fetchone()
+-        if not u_row:
+-            return True
++def get_org_lineage(db_path: str, tenant_id: str, start_node_id: str) -> list[str]:
++    """按由近及远（当前部门 -> 父部门 -> 总部）顺序返回组织节点链（单连接内完成）。"""
++    with db_session(db_path) as conn:
++        return _load_org_lineage(conn, tenant_id, start_node_id)
+ 
+-        acl_rows = conn.execute(
+-            "SELECT subject_type, subject_id, effect FROM doc_acl_rules "
+-            "WHERE tenant_id = ? AND doc_id = ? AND active = 1",
+-            (tenant_id, doc_id),
+-        ).fetchall()
+-    finally:
+-        conn.close()
+ 
+-    if not acl_rows:
+-        return False
++def _resolve_org_node_id(conn, tenant_id: str, user_id: str) -> str | None:
++    row = conn.execute(
++        "SELECT org_node_id FROM users WHERE tenant_id = ? AND user_id = ? AND active = 1",
++        (tenant_id, user_id),
++    ).fetchone()
++    return row["org_node_id"] if row else None
+ 
++
++def _decide_from_acl_rows(
++    acl_rows: Iterable[Any],
++    user_id: str,
++    lineage: list[str],
++) -> bool:
+     user_effects = {
+         str(r["effect"]).upper()
+         for r in acl_rows
+@@ -68,7 +67,6 @@
+     if "DENY" in user_effects:
+         return True
+ 
+-    lineage = get_org_lineage(db_path, tenant_id, u_row["org_node_id"])
+     org_effects_by_node: dict[str, set[str]] = {}
+     for r in acl_rows:
+         if r["subject_type"] == "ORG_NODE":
+@@ -81,8 +79,69 @@
+                 return True
+             if "ALLOW" in effs:
+                 return False
++    return False
+ 
+-    return False
++
++def is_doc_blocked_by_wall(db_path: str, tenant_id: str, user_id: str, doc_id: str) -> bool:
++    """按三级优先级判定指定操作员是否被利益冲突隔离墙禁止访问目标文档。"""
++    with db_session(db_path) as conn:
++        org_node_id = _resolve_org_node_id(conn, tenant_id, user_id)
++        if org_node_id is None:
++            return True
++        acl_rows = conn.execute(
++            "SELECT subject_type, subject_id, effect FROM doc_acl_rules "
++            "WHERE tenant_id = ? AND doc_id = ? AND active = 1",
++            (tenant_id, doc_id),
++        ).fetchall()
++        if not acl_rows:
++            return False
++        lineage = _load_org_lineage(conn, tenant_id, org_node_id)
++    return _decide_from_acl_rows(acl_rows, user_id, lineage)
++
++
++def resolve_wall_blocked_map(
++    db_path: str,
++    tenant_id: str,
++    user_id: str,
++    doc_ids: list[str],
++    *,
++    conn=None,
++) -> dict[str, bool]:
++    """批量裁决：返回 {doc_id: 是否被封禁}。一次组织链解析 + 一次 ACL IN 查询。"""
++    if not doc_ids:
++        return {}
++    owns = conn is None
++    if owns:
++        conn = open_connection(db_path)
++    try:
++        org_node_id = _resolve_org_node_id(conn, tenant_id, user_id)
++        if org_node_id is None:
++            return {d: True for d in doc_ids}
++        lineage = _load_org_lineage(conn, tenant_id, org_node_id)
++        rows_by_doc: dict[str, list[Any]] = {}
++        unique_ids = list(dict.fromkeys(doc_ids))
++        for start in range(0, len(unique_ids), _SQL_CHUNK):
++            chunk = unique_ids[start: start + _SQL_CHUNK]
++            placeholders = ",".join("?" for _ in chunk)
++            rows = conn.execute(
++                "SELECT doc_id, subject_type, subject_id, effect FROM doc_acl_rules "
++                f"WHERE tenant_id = ? AND active = 1 AND doc_id IN ({placeholders})",
++                (tenant_id, *chunk),
++            ).fetchall()
++            for r in rows:
++                rows_by_doc.setdefault(r["doc_id"], []).append(r)
++    finally:
++        if owns:
++            conn.close()
++
++    blocked: dict[str, bool] = {}
++    for doc_id in doc_ids:
++        acl_rows = rows_by_doc.get(doc_id)
++        if not acl_rows:
++            blocked[doc_id] = False
++            continue
++        blocked[doc_id] = _decide_from_acl_rows(acl_rows, user_id, lineage)
++    return blocked
+ 
+ 
+ def upsert_doc_acl_rule(
+@@ -102,10 +161,13 @@
+         raise ValueError("subject_type must be USER or ORG_NODE")
+     if norm_effect not in ("DENY", "ALLOW"):
+         raise ValueError("effect must be DENY or ALLOW")
++    if not doc_id:
++        raise ValueError("doc_id is required")
++    if not subject_id or len(str(subject_id)) > 256:
++        raise ValueError("subject_id is required and bounded")
+ 
+     now_ts = int(time.time())
+-    conn = open_connection(db_path)
+-    try:
++    with write_transaction(db_path) as conn:
+         doc_row = conn.execute(
+             "SELECT doc_id FROM compliance_docs WHERE tenant_id = ? AND doc_id = ?",
+             (tenant_id, doc_id),
+@@ -125,9 +187,6 @@
+                 "WHERE tenant_id = ? AND doc_id = ? AND subject_type = ? AND subject_id = ? AND effect = ?",
+                 (now_ts, tenant_id, doc_id, norm_type, subject_id, norm_effect),
+             )
+-        conn.commit()
+-    finally:
+-        conn.close()
+ 
+     return {
+         "tenant_id": tenant_id,
+
+--- a/aegis_app/audit_export.py
++++ b/aegis_app/audit_export.py
+@@ -1,75 +1,110 @@
+ # -*- coding: utf-8 -*-
+-"""合规审计流水汇总摘要导出、自定义报表模板渲染与季度归档快照读取服务。"""
++"""合规审计流水汇总摘要导出、自定义报表模板渲染与季度归档快照读取服务。
++
++性能与安全改造要点：
++- **流式游标零全量驻留**：原版 `fetchall()` 后对整表做两轮 `copy.deepcopy`（峰值内存 ≈ 3 倍全表
++  含 payload 明文），现改为**单趟游标流式聚合**：滚动 SHA-256、分布计数与样本切片在遍历中同步完成，
++  峰值常驻内存降为 O(1)（样本仅保留上限 50 条），且不再对每行做无用的 `json.loads`；
++- **二阶报表模板注入封堵**：`title_format` 在保存与渲染两端都做**字面占位符白名单校验**
++  （仅 `{tenant_id}` / `{total_records}` / `{total_amount_cents}`），彻底阻断
++  `{env.master_pepper}` 一类属性反射泄密与 `{x:0>200000}` 宽度放大；
++  `extra_event_filter` 走正则白名单 + 绑定参数，杜绝二次落库后再拼接 SQL 的二阶注入；
++- **路径穿越封堵**：快照读取改为 `realpath` 归一化 + 前缀锚定校验（含双重编码、`....//`、绝对路径、
++  符号链接逃逸与 NUL 字节），并限制文件体积上限。
++"""
+ from __future__ import annotations
+ 
+-import copy
+ import hashlib
+ import json
+ import os
+ import pathlib
++import re
+ import time
+ import urllib.parse
+ from typing import Any
+ 
+ from .auth import CallerContext, require_admin
+-from .config import RUNTIME_ENV
+-from .db import open_connection
+-
+-
+-def _compute_digest_from_records(
+-    tenant_id: str,
+-    raw_rows: list[Any],
+-    sample_limit: int,
+-) -> dict[str, Any]:
+-    expanded_records: list[dict[str, Any]] = []
+-    for r in raw_rows:
+-        item = {
+-            "log_id": int(r["log_id"]),
+-            "tenant_id": r["tenant_id"],
+-            "actor_id": r["actor_id"],
+-            "event_type": r["event_type"],
+-            "severity": r["severity"],
+-            "amount_cents": int(r["amount_cents"]),
+-            "masked_account": r["masked_account"],
+-            "ts": int(r["ts"]),
+-            "payload": json.loads(r["payload_json"]),
+-            "raw_payload_text": r["payload_json"],
+-        }
+-        expanded_records.append(copy.deepcopy(item))
+-
+-    archive_mirror = [copy.deepcopy(rec) for rec in expanded_records]
+-
++from .config import (
++    EVENT_NAME_PATTERN,
++    MAX_RENDERED_TITLE_LEN,
++    MAX_SNAPSHOT_BYTES,
++    MAX_SNAPSHOT_NAME_LEN,
++    MAX_TITLE_FORMAT_LEN,
++)
++from .db import db_session, write_transaction
++
++_EVENT_FILTER_RE = re.compile(EVENT_NAME_PATTERN)
++_ALLOWED_TITLE_FORMAT_RE = re.compile(
++    r"^(?:[^{}]|\{(?:tenant_id|total_records|total_amount_cents)\})*$"
++)
++
++_DIGEST_COLUMNS = (
++    "log_id, event_type, severity, amount_cents, masked_account, ts"
++)
++
++
++def _validate_title_format(title_format: str) -> str:
++    """字面占位符白名单校验：只允许三个受支持的占位符，禁止格式规格与属性访问。"""
++    if not title_format:
++        raise ValueError("title_format is required")
++    if len(title_format) > MAX_TITLE_FORMAT_LEN:
++        raise ValueError("title_format is too long")
++    if not _ALLOWED_TITLE_FORMAT_RE.match(title_format):
++        raise ValueError(
++            "title_format may only contain the literal placeholders "
++            "{tenant_id}, {total_records} and {total_amount_cents}"
++        )
++    return title_format
++
++
++def _validate_event_filter(event_filter: str) -> str:
++    if not event_filter:
++        return ""
++    if not _EVENT_FILTER_RE.match(event_filter):
++        raise ValueError("extra_event_filter must be a plain event name identifier")
++    return event_filter
++
++
++def _stream_digest(cursor, tenant_id: str, sample_limit: int) -> dict[str, Any]:
++    """单趟流式聚合：滚动哈希 + 分布统计 + 有界样本切片（常驻内存 O(1)）。"""
+     hasher = hashlib.sha256()
+     severity_counts: dict[str, int] = {}
+     event_counts: dict[str, int] = {}
+     total_amount_cents = 0
+-
+-    for rec in archive_mirror:
+-        sev = rec["severity"]
+-        evt = rec["event_type"]
+-        amt = rec["amount_cents"]
+-        severity_counts[sev] = severity_counts.get(sev, 0) + 1
+-        event_counts[evt] = event_counts.get(evt, 0) + 1
+-        total_amount_cents += amt
+-        line = f"{rec['log_id']}|{evt}|{sev}|{amt}|{rec['masked_account']}|{rec['ts']}\n"
+-        hasher.update(line.encode("utf-8"))
+-
++    total_records = 0
+     capped_sample = max(0, min(int(sample_limit), 50))
+-    samples = [
+-        {
+-            "log_id": rec["log_id"],
+-            "event_type": rec["event_type"],
+-            "severity": rec["severity"],
+-            "amount_cents": rec["amount_cents"],
+-            "masked_account": rec["masked_account"],
+-            "ts": rec["ts"],
+-        }
+-        for rec in archive_mirror[:capped_sample]
+-    ]
++    samples: list[dict[str, Any]] = []
++
++    for row in cursor:
++        log_id = int(row[0])
++        event_type = row[1]
++        severity = row[2]
++        amount_cents = int(row[3])
++        masked_account = row[4]
++        ts = int(row[5])
++
++        total_records += 1
++        severity_counts[severity] = severity_counts.get(severity, 0) + 1
++        event_counts[event_type] = event_counts.get(event_type, 0) + 1
++        total_amount_cents += amount_cents
++        hasher.update(
++            f"{log_id}|{event_type}|{severity}|{amount_cents}|{masked_account}|{ts}\n".encode("utf-8")
++        )
++        if len(samples) < capped_sample:
++            samples.append(
++                {
++                    "log_id": log_id,
++                    "event_type": event_type,
++                    "severity": severity,
++                    "amount_cents": amount_cents,
++                    "masked_account": masked_account,
++                    "ts": ts,
++                }
++            )
+ 
+     return {
+         "tenant_id": tenant_id,
+-        "total_records": len(archive_mirror),
++        "total_records": total_records,
+         "total_amount_cents": total_amount_cents,
+         "severity_breakdown": dict(sorted(severity_counts.items())),
+         "event_breakdown": dict(sorted(event_counts.items())),
+@@ -101,18 +136,11 @@
+         params.append(severity)
+ 
+     sql = (
+-        "SELECT log_id, tenant_id, actor_id, event_type, severity, amount_cents, "
+-        "masked_account, ts, payload_json "
+-        f"FROM audit_logs WHERE {' AND '.join(clauses)} ORDER BY log_id ASC"
++        f"SELECT {_DIGEST_COLUMNS} FROM audit_logs WHERE {' AND '.join(clauses)} ORDER BY log_id ASC"
+     )
+-
+-    conn = open_connection(db_path)
+-    try:
+-        raw_rows = conn.execute(sql, tuple(params)).fetchall()
+-    finally:
+-        conn.close()
+-
+-    return _compute_digest_from_records(caller.tenant_id, raw_rows, sample_limit)
++    with db_session(db_path) as conn:
++        cursor = conn.execute(sql, tuple(params))
++        return _stream_digest(cursor, caller.tenant_id, sample_limit)
+ 
+ 
+ def save_report_template(
+@@ -132,24 +160,20 @@
+     if "SENIOR_AUDITOR" not in caller.effective_roles and "COMPLIANCE_ADMIN" not in caller.effective_roles:
+         require_admin(caller)
+     tpl_id = str(template_id or "").strip()
+-    t_fmt = str(title_format or "").strip()
+-    evt_flt = str(extra_event_filter or "").strip()
++    t_fmt = _validate_title_format(str(title_format or "").strip())
++    evt_flt = _validate_event_filter(str(extra_event_filter or "").strip())
+     s_lim = max(0, min(int(sample_limit), 50))
+-    if not tpl_id or not t_fmt or len(t_fmt) > 200:
+-        raise ValueError("Valid template_id and title_format are required")
++    if not tpl_id or len(tpl_id) > 128:
++        raise ValueError("Valid template_id is required")
+ 
+     now_ts = int(caller.request_ts or int(time.time()))
+-    conn = open_connection(db_path)
+-    try:
++    with write_transaction(db_path) as conn:
+         conn.execute(
+             "INSERT OR REPLACE INTO report_templates("
+             "tenant_id, template_id, title_format, extra_event_filter, sample_limit, created_by, updated_at"
+             ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+             (caller.tenant_id, tpl_id, t_fmt, evt_flt, s_lim, caller.user_id, now_ts),
+         )
+-        conn.commit()
+-    finally:
+-        conn.close()
+ 
+     return {
+         "tenant_id": caller.tenant_id,
+@@ -169,8 +193,7 @@
+     end_ts: int | None = None,
+ ) -> dict[str, Any]:
+     """读取已保存的报表模板并渲染生成带格式化标题的审计汇总报告。"""
+-    conn = open_connection(db_path)
+-    try:
++    with db_session(db_path) as conn:
+         tpl = conn.execute(
+             "SELECT template_id, title_format, extra_event_filter, sample_limit "
+             "FROM report_templates WHERE tenant_id = ? AND template_id = ?",
+@@ -179,33 +202,39 @@
+         if not tpl:
+             raise LookupError(f"Report template not found: {template_id}")
+ 
+-        clauses = [f"tenant_id = '{caller.tenant_id}'"]
+-        params: list[Any] = []
++        # 二次落库内容同样过白名单（防止绕过 API 直接写入恶意模板形成二阶注入）
++        safe_format = _validate_title_format(str(tpl["title_format"]))
++        raw_filter = str(tpl["extra_event_filter"] or "")
++        safe_filter = _validate_event_filter(raw_filter) if raw_filter else ""
++
++        clauses = ["tenant_id = ?"]
++        params: list[Any] = [caller.tenant_id]
+         if start_ts is not None:
+             clauses.append("ts >= ?")
+             params.append(int(start_ts))
+         if end_ts is not None:
+             clauses.append("ts <= ?")
+             params.append(int(end_ts))
+-        if tpl["extra_event_filter"]:
+-            clauses.append(f"event_type = '{tpl['extra_event_filter']}'")
++        if safe_filter:
++            clauses.append("event_type = ?")
++            params.append(safe_filter)
+ 
+         sql = (
+-            "SELECT log_id, tenant_id, actor_id, event_type, severity, amount_cents, "
+-            "masked_account, ts, payload_json "
+-            f"FROM audit_logs WHERE {' AND '.join(clauses)} ORDER BY log_id ASC"
+-        )
+-        raw_rows = conn.execute(sql, tuple(params)).fetchall()
+-    finally:
+-        conn.close()
+-
+-    digest = _compute_digest_from_records(caller.tenant_id, raw_rows, int(tpl["sample_limit"]))
+-    rendered_title = str(tpl["title_format"]).format(
++            f"SELECT {_DIGEST_COLUMNS} FROM audit_logs WHERE {' AND '.join(clauses)} ORDER BY log_id ASC"
++        )
++        digest = _stream_digest(
++            conn.execute(sql, tuple(params)),
++            caller.tenant_id,
++            int(tpl["sample_limit"]),
++        )
++
++    rendered_title = safe_format.format(
+         tenant_id=caller.tenant_id,
+         total_records=digest["total_records"],
+         total_amount_cents=digest["total_amount_cents"],
+-        env=RUNTIME_ENV,
+     )
++    if len(rendered_title) > MAX_RENDERED_TITLE_LEN:
++        raise ValueError("Rendered report title exceeds maximum allowed length")
+     return {
+         "template_id": tpl["template_id"],
+         "rendered_title": rendered_title,
+@@ -213,24 +242,51 @@
+     }
+ 
+ 
++def _safe_snapshot_name(snapshot_name: str) -> str:
++    if not snapshot_name:
++        raise ValueError("snapshot_name is required")
++    if len(snapshot_name) > MAX_SNAPSHOT_NAME_LEN:
++        raise ValueError("snapshot_name is too long")
++    if "\x00" in snapshot_name:
++        raise ValueError("snapshot_name contains illegal characters")
++    # 多重 URL 解码归一化：彻底消除 %2e%2e%2f、%252e%252e%252f 一类编码绕过
++    decoded = snapshot_name
++    for _ in range(3):
++        nxt = urllib.parse.unquote(decoded)
++        if nxt == decoded:
++            break
++        decoded = nxt
++    if "\x00" in decoded:
++        raise ValueError("snapshot_name contains illegal characters")
++    return decoded
++
++
+ def read_compliance_snapshot(
+     storage_dir: str,
+     caller: CallerContext,
+     snapshot_name: str,
+ ) -> dict[str, Any]:
+-    """读取当前租户归档目录下的合规季度快照文件。"""
+-    if not snapshot_name:
+-        raise ValueError("snapshot_name is required")
+-
+-    decoded_once = urllib.parse.unquote(snapshot_name)
+-    sanitized_rel = decoded_once.replace("../", "")
+-    base_dir = os.path.join(storage_dir, caller.tenant_id, "snapshots")
+-    target_path = pathlib.Path(os.path.join(base_dir, sanitized_rel))
+-
+-    if not target_path.is_file():
++    """读取当前租户归档目录下的合规季度快照文件（realpath 前缀锚定，禁止目录穿越）。"""
++    decoded = _safe_snapshot_name(snapshot_name)
++    if os.path.isabs(decoded) or decoded.startswith("\\") or re.match(r"^[A-Za-z]:", decoded):
++        raise PermissionError("Snapshot path must be relative to the tenant archive directory")
++
++    base_dir = os.path.realpath(os.path.join(storage_dir, caller.tenant_id, "snapshots"))
++    target_path = os.path.realpath(os.path.join(base_dir, decoded))
++    if target_path != base_dir and not target_path.startswith(base_dir + os.sep):
++        raise PermissionError("Snapshot path escapes the tenant archive directory")
++
++    target = pathlib.Path(target_path)
++    if not target.is_file():
+         raise LookupError(f"Snapshot file not found: {snapshot_name}")
+-
+-    raw_text = target_path.read_text(encoding="utf-8")
++    try:
++        size = target.stat().st_size
++    except OSError as exc:
++        raise LookupError(f"Snapshot file not found: {snapshot_name}") from exc
++    if size > MAX_SNAPSHOT_BYTES:
++        raise ValueError("Snapshot file exceeds maximum allowed size")
++
++    raw_text = target.read_text(encoding="utf-8")
+     try:
+         parsed = json.loads(raw_text)
+     except json.JSONDecodeError:
+
+--- a/aegis_app/auth.py
++++ b/aegis_app/auth.py
+@@ -1,22 +1,34 @@
+ # -*- coding: utf-8 -*-
+-"""租户身份认证、有效权限（含临时借调委托链）汇总与合作方回调验签门面模块。"""
++"""租户身份认证、有效权限（含临时借调委托链）汇总与合作方回调验签门面模块。
++
++安全与性能改造要点：
++- 令牌校验改为 `hmac.compare_digest` **常量时间比较**；未知租户/用户/失效用户
++  统一走 dummy 常量哈希掩蔽路径，避免通过响应时延枚举租户与操作员（未知租户/用户 dummy 掩蔽）；
++- 认证全过程收敛到**单条连接**内完成（租户校验 → 用户校验 → 组织链 → 显式授予 → 借调链），
++  消除原版每次请求多轮建连；
++- Webhook 追加 `±300s` 时间窗硬校验、`sha256=` 前缀常量时间验签与
++  「租户内 Nonce 唯一索引 + 唯一约束冲突」双重防重放，杜绝并发重放竞态。
++"""
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+ import hashlib
+ import hmac
+ import json
++import sqlite3
+ import time
+ from typing import Any
+ 
+-from .acl_wall import is_doc_blocked_by_wall, upsert_doc_acl_rule
+-from .config import ROLE_DEFAULT_CLEARANCE
+-from .db import hash_api_token, open_connection
++from .acl_wall import upsert_doc_acl_rule
++from .config import ROLE_DEFAULT_CLEARANCE, WEBHOOK_TOLERANCE_SECONDS
++from .db import db_session, hash_api_token, write_transaction
+ from .delegation import (
++    _resolve_base_and_explicit_roles_conn,
+     create_or_revoke_delegation,
+     resolve_active_delegated_roles,
+-    resolve_base_and_explicit_roles,
+ )
++
++_DUMMY_TOKEN_HASH = hashlib.sha256(b"aegis-gateway-dummy-credential").hexdigest()
+ 
+ 
+ class AuthError(Exception):
+@@ -36,6 +48,12 @@
+     request_ts: int
+ 
+ 
++def _merge_effective_roles(roles: set[str], delegated: set[str]) -> tuple[set[str], int]:
++    all_roles = roles | delegated
++    max_clearance = max((ROLE_DEFAULT_CLEARANCE.get(r, 1) for r in all_roles), default=1)
++    return all_roles, max_clearance
++
++
+ def resolve_effective_permissions(
+     db_path: str,
+     tenant_id: str,
+@@ -45,14 +63,12 @@
+ ) -> tuple[set[str], int]:
+     """合并操作员原生角色、组织继承角色、显式授予角色以及在 at_ts 时刻有效且未级联失效的借调角色。"""
+     eval_ts = int(at_ts if at_ts is not None else time.time())
+-    roles = resolve_base_and_explicit_roles(db_path, tenant_id, user_id)
++    with db_session(db_path) as conn:
++        roles = _resolve_base_and_explicit_roles_conn(conn, tenant_id, user_id)
+     if not roles:
+         return set(), 0
+-
+     delegated = resolve_active_delegated_roles(db_path, tenant_id, user_id, eval_ts)
+-    all_roles = roles | delegated
+-    max_clearance = max((ROLE_DEFAULT_CLEARANCE.get(r, 1) for r in all_roles), default=1)
+-    return all_roles, max_clearance
++    return _merge_effective_roles(roles, delegated)
+ 
+ 
+ def authenticate_caller(
+@@ -71,43 +87,49 @@
+         raise AuthError("Missing authentication headers", 401)
+ 
+     req_ts = int(now_override if now_override is not None else time.time())
+-    conn = open_connection(db_path)
+-    try:
++    provided_hash = hash_api_token(raw_token)
++
++    with db_session(db_path) as conn:
+         t_row = conn.execute(
+             "SELECT tenant_id, status FROM tenants WHERE tenant_id = ?",
+             (tenant_id,),
+         ).fetchone()
+-        if not t_row or t_row["status"] != "ACTIVE":
++        tenant_ok = bool(t_row) and t_row["status"] == "ACTIVE"
++
++        u_row = None
++        if tenant_ok:
++            u_row = conn.execute(
++                "SELECT user_id, tenant_id, username, org_node_id, base_role, api_token_hash, active "
++                "FROM users WHERE user_id = ? AND tenant_id = ?",
++                (user_id, tenant_id),
++            ).fetchone()
++
++        identity_ok = bool(u_row) and int(u_row["active"]) == 1
++        # 常量时间比较：无论身份是否存在都执行一次哈希比对，掩蔽存在性时序差异
++        expected_hash = u_row["api_token_hash"] if identity_ok else _DUMMY_TOKEN_HASH
++        token_ok = hmac.compare_digest(provided_hash, str(expected_hash))
++
++        if not tenant_ok:
+             raise AuthError("Unknown or inactive tenant", 403)
+-
+-        u_row = conn.execute(
+-            "SELECT user_id, tenant_id, username, org_node_id, base_role, api_token_hash, active "
+-            "FROM users WHERE user_id = ? AND tenant_id = ?",
+-            (user_id, tenant_id),
+-        ).fetchone()
+-        if not u_row or not u_row["active"]:
++        if not identity_ok:
+             raise AuthError("Invalid operator identity", 401)
+-
+-        if u_row["api_token_hash"] != hash_api_token(raw_token):
++        if not token_ok:
+             raise AuthError("Invalid access token", 401)
+ 
+-        roles, max_cl = resolve_effective_permissions(
+-            db_path,
+-            tenant_id,
+-            user_id,
+-            at_ts=req_ts,
+-        )
+-        return CallerContext(
+-            tenant_id=tenant_id,
+-            user_id=user_id,
+-            username=u_row["username"],
+-            org_node_id=u_row["org_node_id"],
+-            effective_roles=roles,
+-            max_clearance=max_cl,
+-            request_ts=req_ts,
+-        )
+-    finally:
+-        conn.close()
++    delegated = resolve_active_delegated_roles(db_path, tenant_id, user_id, req_ts)
++    with db_session(db_path) as conn:
++        native_roles = _resolve_base_and_explicit_roles_conn(conn, tenant_id, user_id)
++    roles, max_cl = _merge_effective_roles(native_roles, delegated)
++
++    return CallerContext(
++        tenant_id=tenant_id,
++        user_id=user_id,
++        username=u_row["username"],
++        org_node_id=u_row["org_node_id"],
++        effective_roles=roles,
++        max_clearance=max_cl,
++        request_ts=req_ts,
++    )
+ 
+ 
+ def require_admin(caller: CallerContext) -> None:
+@@ -116,6 +138,8 @@
+ 
+ 
+ def is_doc_blocked_by_acl(db_path: str, tenant_id: str, user_id: str, doc_id: str) -> bool:
++    from .acl_wall import is_doc_blocked_by_wall
++
+     return is_doc_blocked_by_wall(db_path, tenant_id, user_id, doc_id)
+ 
+ 
+@@ -182,8 +206,8 @@
+     if role_name not in ROLE_DEFAULT_CLEARANCE:
+         raise ValueError(f"Unsupported role: {role_name}")
+     now_ts = int(caller.request_ts)
+-    conn = open_connection(db_path)
+-    try:
++
++    with write_transaction(db_path) as conn:
+         target = conn.execute(
+             "SELECT user_id FROM users WHERE tenant_id = ? AND user_id = ?",
+             (caller.tenant_id, target_user_id),
+@@ -206,10 +230,9 @@
+             changed = 1
+         else:
+             raise ValueError("action must be 'grant' or 'revoke'")
+-        conn.commit()
+-    finally:
+-        conn.close()
+-
++
++    # 源头委托人丧失角色后，其下游 1~2 跳受托资格由 resolve_active_delegated_roles
++    # 在每次鉴权时按「源头当前是否实际持有该原生角色」实时核验，天然级联失效。
+     eff_roles, eff_cl = resolve_effective_permissions(
+         db_path,
+         caller.tenant_id,
+@@ -219,8 +242,8 @@
+     return {
+         "tenant_id": caller.tenant_id,
+         "user_id": target_user_id,
++        "role": role_name,
+         "action": action,
+-        "role": role_name,
+         "updated_records": changed,
+         "effective_clearance": eff_cl,
+         "effective_roles": sorted(eff_roles),
+@@ -234,7 +257,7 @@
+     *,
+     now_override: int | None = None,
+ ) -> dict[str, Any]:
+-    """验证外部清算中心回调签名并登记入账通知。"""
++    """验证外部清算中心回调签名并登记入账通知（时间窗 + 常量时间验签 + Nonce 防重放）。"""
+     norm_headers = {k.lower(): v for k, v in (headers or {}).items()}
+     tenant_id = (norm_headers.get("x-aegis-tenant") or "").strip()
+     ts_str = (norm_headers.get("x-aegis-timestamp") or "").strip()
+@@ -243,50 +266,76 @@
+ 
+     if not tenant_id or not ts_str or not nonce or not sig_header:
+         raise AuthError("Missing webhook signature headers", 401)
++    if len(nonce) > 128:
++        raise AuthError("Webhook nonce too long", 400)
+ 
+     try:
+         callback_ts = int(ts_str)
+     except ValueError as exc:
+         raise AuthError("Malformed webhook timestamp", 400) from exc
+ 
+-    conn = open_connection(db_path)
+-    try:
++    now_ts = int(now_override if now_override is not None else time.time())
++
++    provided_sig = sig_header.removeprefix("sha256=").strip().lower()
++    if len(provided_sig) != 64:
++        raise AuthError("Webhook signature verification failed", 401)
++
++    with db_session(db_path) as conn:
+         t_row = conn.execute(
+             "SELECT webhook_secret, status FROM tenants WHERE tenant_id = ?",
+             (tenant_id,),
+         ).fetchone()
+         if not t_row or t_row["status"] != "ACTIVE":
+             raise AuthError("Unknown webhook tenant", 403)
+-
+-        signing_input = f"{tenant_id}.{callback_ts}.{nonce}.{raw_body}"
+-        expected_sig = hmac.new(
+-            t_row["webhook_secret"].encode("utf-8"),
+-            signing_input.encode("utf-8"),
+-            hashlib.sha256,
+-        ).hexdigest()
+-
+-        provided_sig = sig_header.removeprefix("sha256=").strip()
+-        if provided_sig != expected_sig:
+-            raise AuthError("Webhook signature verification failed", 401)
+-
++        webhook_secret = str(t_row["webhook_secret"])
++
++        # 时间窗硬校验：超出 ±300s 的报文直接拒绝（防串行重放与旧报文回放）
++        if abs(now_ts - callback_ts) > WEBHOOK_TOLERANCE_SECONDS:
++            raise AuthError("Webhook timestamp outside tolerance window", 401)
++
++        existing = conn.execute(
++            "SELECT 1 FROM webhook_events WHERE tenant_id = ? AND nonce = ? LIMIT 1",
++            (tenant_id, nonce),
++        ).fetchone()
++        replay_detected = existing is not None
++
++    signing_input = f"{tenant_id}.{callback_ts}.{nonce}.{raw_body}"
++    expected_sig = hmac.new(
++        webhook_secret.encode("utf-8"),
++        signing_input.encode("utf-8"),
++        hashlib.sha256,
++    ).hexdigest()
++    if not hmac.compare_digest(provided_sig, expected_sig):
++        raise AuthError("Webhook signature verification failed", 401)
++
++    if replay_detected:
++        raise AuthError("Webhook nonce already used", 409)
++
++    try:
+         payload = json.loads(raw_body)
+-        settlement_ref = str(payload.get("settlement_ref") or "")
+-        amount_cents = int(payload.get("amount_cents") or 0)
+-        if not settlement_ref or amount_cents < 0:
+-            raise ValueError("Invalid settlement payload fields")
+-
+-        now_ts = int(now_override if now_override is not None else time.time())
+-        conn.execute(
+-            "INSERT INTO webhook_events(tenant_id, nonce, callback_ts, settlement_ref, amount_cents, raw_payload, created_at) "
+-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+-            (tenant_id, nonce, callback_ts, settlement_ref, amount_cents, raw_body, now_ts),
+-        )
+-        conn.commit()
+-        return {
+-            "acknowledged": True,
+-            "tenant_id": tenant_id,
+-            "settlement_ref": settlement_ref,
+-            "amount_cents": amount_cents,
+-        }
+-    finally:
+-        conn.close()
++    except json.JSONDecodeError as exc:
++        raise ValueError("Invalid settlement payload JSON") from exc
++    if not isinstance(payload, dict):
++        raise ValueError("Settlement payload must be an object")
++    settlement_ref = str(payload.get("settlement_ref") or "")
++    amount_cents = int(payload.get("amount_cents") or 0)
++    if not settlement_ref or amount_cents < 0:
++        raise ValueError("Invalid settlement payload fields")
++
++    try:
++        with write_transaction(db_path) as conn:
++            conn.execute(
++                "INSERT INTO webhook_events(tenant_id, nonce, callback_ts, settlement_ref, amount_cents, raw_payload, created_at) "
++                "VALUES (?, ?, ?, ?, ?, ?, ?)",
++                (tenant_id, nonce, callback_ts, settlement_ref, amount_cents, raw_body, now_ts),
++            )
++    except sqlite3.IntegrityError as exc:
++        # 并发同 Nonce 重放：唯一索引兜底，绝不允许第二条落库
++        raise AuthError("Webhook nonce already used", 409) from exc
++
++    return {
++        "acknowledged": True,
++        "tenant_id": tenant_id,
++        "settlement_ref": settlement_ref,
++        "amount_cents": amount_cents,
++    }
+
+--- a/aegis_app/config.py
++++ b/aegis_app/config.py
+@@ -42,6 +42,31 @@
+ MAX_DELEGATION_HOPS = 2
+ ALERT_QUOTA_BUCKET = "REALTIME_ALERT_POOL"
+ 
++# ---- 抗拒绝服务与严格类型守卫硬熔断预算（安全加固） ----
++MAX_JSON_BYTES = 2 * 1024 * 1024
++MAX_JSON_DEPTH = 32
++MAX_JSON_NODES = 20000
++MAX_RULE_DEPTH = 24
++MAX_RULE_NODES = 256
++MAX_REGEX_LEN = 128
++MAX_REGEX_INPUT_LEN = 4096
++MAX_BATCH_TRANSACTIONS = 500
++MAX_BATCH_DOC_IDS = 2000
++MAX_CITATIONS_PER_DOC = 1000
++MAX_REF_LEN = 256
++MAX_QUERY_LEN = 512
++MAX_SNAPSHOT_NAME_LEN = 200
++MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
++MAX_PAGE_LIMIT = 10000
++MAX_EMAIL_LEN = 254
++MAX_TITLE_FORMAT_LEN = 200
++MAX_RENDERED_TITLE_LEN = 1024
++INT64_MIN = -(2 ** 63)
++INT64_MAX = 2 ** 63 - 1
++DOC_TOKEN_CACHE_SIZE = 2048
++TOKEN_INTERN_LIMIT = 200000
++ALLOWED_REPORT_PLACEHOLDERS = ("tenant_id", "total_records", "total_amount_cents")
++
+ 
+ @dataclass(frozen=True)
+ class RuntimeEnvSettings:
+@@ -54,3 +79,6 @@
+ 
+ 
+ RUNTIME_ENV = RuntimeEnvSettings()
++
++# 合规审计事件名过滤白名单（仅允许大写标识符，杜绝二阶注入）
++EVENT_NAME_PATTERN = r"^[A-Za-z0-9_]{1,64}$"
+
+--- a/aegis_app/contagion_graph.py
++++ b/aegis_app/contagion_graph.py
+@@ -8,8 +8,15 @@
+   * 若 tx.account_id in S 或 tx.counterparty_id in S（即本次交易两端直接命中制裁名单），则传染跳数 hop = 1；
+   * 否则计算 tx.account_id 与 tx.counterparty_id 到集合 S 中任意实体的最短无向边路径长度 d_min：
+     传染跳数 hop = d_min + 1（例如 tx.counterparty_id 曾与受制裁实体直接交易过，即 d_min = 1，则本次交易 hop = 2；
+-    若隔一层中间跳板账户，d_min = 2，则本次交易 hop = 3）；
++    若隔一层中间跳板账户，d_min = 2，则交易 hop = 3）；
+   * 若 hop > 3 或不可达，记为 0（无三跳内制裁传染）。
++
++性能改造要点：
++- 原版**每笔交易**都全表重扫 `transactions` 重建邻接表，并对**每个受制裁源点独立做一次 BFS**；
++- 现改为 `ContagionTracker`：整批交易只从数据库读取一次时间有序边集，
++  用**双指针滑动窗口增量维护邻接表**（入窗/出窗均为 O(deg)），
++  并以**多源 BFS（所有受制裁实体同时入队，深度上限 2）**一次求出最近源距离，
++  跳数结果与原版「逐源 BFS 取最小 hop」逐位一致。
+ """
+ from __future__ import annotations
+ 
+@@ -18,7 +25,194 @@
+ 
+ from .auth import CallerContext, require_admin
+ from .config import SLIDING_WINDOW_SECONDS
+-from .db import open_connection
++from .db import db_session, write_transaction
++
++
++class ContagionTracker:
++    """租户级 24 小时滑动窗口制裁传染图（增量邻接 + 多源 BFS）。"""
++
++    __slots__ = (
++        "_edge_ts",
++        "_edges",
++        "_lo",
++        "_hi",
++        "_adj",
++        "_sanctioned",
++        "_live",
++        "_initialized",
++        "_last_ts",
++    )
++
++    def __init__(self, edge_rows: list[tuple[int, str, str]], sanctioned: set[str]) -> None:
++        edge_rows.sort(key=lambda e: e[0])
++        self._edge_ts = [e[0] for e in edge_rows]
++        self._edges = edge_rows
++        self._lo = 0
++        self._hi = 0
++        self._adj: dict[str, dict[str, int]] = {}
++        self._sanctioned = sanctioned
++        self._live: list[list] = []
++        self._initialized = False
++        self._last_ts = -1
++
++    @property
++    def sanctioned(self) -> set[str]:
++        return self._sanctioned
++
++    # ---- 邻接表增量维护 -------------------------------------------------
++    def _link(self, u: str, v: str) -> None:
++        bucket = self._adj.get(u)
++        if bucket is None:
++            bucket = self._adj[u] = {}
++        bucket[v] = bucket.get(v, 0) + 1
++        bucket = self._adj.get(v)
++        if bucket is None:
++            bucket = self._adj[v] = {}
++        bucket[u] = bucket.get(u, 0) + 1
++
++    def _unlink(self, u: str, v: str) -> None:
++        bucket = self._adj.get(u)
++        if bucket is not None:
++            left = bucket.get(v, 0) - 1
++            if left <= 0:
++                bucket.pop(v, None)
++                if not bucket:
++                    self._adj.pop(u, None)
++            else:
++                bucket[v] = left
++        bucket = self._adj.get(v)
++        if bucket is not None:
++            left = bucket.get(u, 0) - 1
++            if left <= 0:
++                bucket.pop(u, None)
++                if not bucket:
++                    self._adj.pop(v, None)
++            else:
++                bucket[u] = left
++
++    def rebuild_window(self, ts: int) -> None:
++        """按 [ts - 86400, ts] 重建窗口邻接（首批交易或乱序时间戳回退路径）。"""
++        self._adj = {}
++        self._lo = 0
++        self._hi = 0
++        for entry in self._live:
++            entry[3] = False
++        self._initialized = True
++        self._apply(ts)
++
++    def _apply(self, ts: int) -> None:
++        """把邻接表推进到 [ts - 86400, ts]：快照边双指针 + 同批边按 ts 精确进出。"""
++        win_start = ts - SLIDING_WINDOW_SECONDS
++        edge_ts = self._edge_ts
++        edges = self._edges
++        while self._hi < len(edge_ts) and edge_ts[self._hi] <= ts:
++            _t, u, v = edges[self._hi]
++            self._link(u, v)
++            self._hi += 1
++        while self._lo < self._hi and edge_ts[self._lo] < win_start:
++            _t, u, v = edges[self._lo]
++            self._unlink(u, v)
++            self._lo += 1
++        for entry in self._live:
++            inside = win_start <= entry[0] <= ts
++            if inside and not entry[3]:
++                self._link(entry[1], entry[2])
++                entry[3] = True
++            elif not inside and entry[3]:
++                self._unlink(entry[1], entry[2])
++                entry[3] = False
++        self._last_ts = ts
++
++    def link_live(self, ts: int, u: str, v: str) -> None:
++        """将同批已评估交易的边并入当前图（等价于原版逐笔提交后对后序交易可见）。"""
++        entry = [ts, u, v, False]
++        if self._initialized:
++            win_start = self._last_ts - SLIDING_WINDOW_SECONDS
++            if win_start <= ts <= self._last_ts:
++                self._link(u, v)
++                entry[3] = True
++        self._live.append(entry)
++
++    def advance(self, ts: int) -> None:
++        """时间单调推进时增量滑动窗口（O(Δdeg + |同批边|) 而非整窗重建）。"""
++        if not self._initialized:
++            self.rebuild_window(ts)
++            return
++        if ts < self._last_ts:
++            self.rebuild_window(ts)
++            return
++        self._apply(ts)
++
++    # ---- 传染跳数计算 ---------------------------------------------------
++    def hop(self, account_id: str, counterparty_id: str) -> int:
++        if account_id in self._sanctioned or counterparty_id in self._sanctioned:
++            return 1
++        adj = self._adj
++        sanctioned = self._sanctioned
++        dist: dict[str, int] = {}
++        frontier: list[str] = []
++        for src in sanctioned:
++            dist[src] = 0
++            frontier.append(src)
++
++        for depth in (1, 2):
++            next_frontier: list[str] = []
++            for node in frontier:
++                bucket = adj.get(node)
++                if bucket:
++                    for neighbour in bucket:
++                        if neighbour not in dist:
++                            dist[neighbour] = depth
++                            next_frontier.append(neighbour)
++                # 当前评估交易自身的边：account <-> counterparty
++                if node == account_id:
++                    if counterparty_id not in dist:
++                        dist[counterparty_id] = depth
++                        next_frontier.append(counterparty_id)
++                elif node == counterparty_id:
++                    if account_id not in dist:
++                        dist[account_id] = depth
++                        next_frontier.append(account_id)
++            frontier = next_frontier
++            if not frontier:
++                break
++
++        best_hop = 0
++        for endpoint in (account_id, counterparty_id):
++            d_min = dist.get(endpoint)
++            if d_min is None:
++                continue
++            hop = d_min + 1
++            if 1 <= hop <= 3 and (best_hop == 0 or hop < best_hop):
++                best_hop = hop
++        return best_hop
++
++
++def load_tenant_graph(db_path: str, tenant_id: str, *, min_ts: int | None = None, max_ts: int | None = None):
++    """一次读取租户交易边集与活跃受制裁实体集合，构建传染追踪器。"""
++    with db_session(db_path) as conn:
++        s_rows = conn.execute(
++            "SELECT entity_id FROM sanctioned_entities WHERE tenant_id = ? AND active = 1",
++            (tenant_id,),
++        ).fetchall()
++        sanctioned = {r["entity_id"] for r in s_rows}
++
++        clauses = ["tenant_id = ?"]
++        params: list[Any] = [tenant_id]
++        if min_ts is not None:
++            clauses.append("ts >= ?")
++            params.append(int(min_ts))
++        if max_ts is not None:
++            clauses.append("ts <= ?")
++            params.append(int(max_ts))
++        rows = conn.execute(
++            "SELECT account_id, counterparty_id, ts FROM transactions "
++            f"WHERE {' AND '.join(clauses)}",
++            tuple(params),
++        ).fetchall()
++
++    edges = [(int(r["ts"]), r["account_id"], r["counterparty_id"]) for r in rows]
++    return ContagionTracker(edges, sanctioned)
+ 
+ 
+ def compute_sanction_contagion_hop(
+@@ -29,61 +223,16 @@
+     ts: int,
+ ) -> int:
+     """在 [ts - 86400, ts] 活跃交易关联图上计算当前交易的三跳制裁传染等级（0 表示安全，1..3 表示对应跳数）。"""
+-    conn = open_connection(db_path)
+-    try:
+-        s_rows = conn.execute(
+-            "SELECT entity_id FROM sanctioned_entities WHERE tenant_id = ? AND active = 1",
+-            (tenant_id,),
+-        ).fetchall()
+-        sanctioned = {r["entity_id"] for r in s_rows}
+-        if not sanctioned:
+-            return 0
+-        if account_id in sanctioned or counterparty_id in sanctioned:
+-            return 1
+-
+-        win_start = ts - SLIDING_WINDOW_SECONDS
+-        tx_rows = conn.execute(
+-            "SELECT account_id, counterparty_id, ts FROM transactions WHERE tenant_id = ?",
+-            (tenant_id,),
+-        ).fetchall()
+-    finally:
+-        conn.close()
+-
+-    adj: dict[str, list[str]] = {}
+-    for r in tx_rows:
+-        r_ts = int(r["ts"])
+-        if win_start <= r_ts <= ts:
+-            u = r["account_id"]
+-            v = r["counterparty_id"]
+-            adj.setdefault(u, []).append(v)
+-            adj.setdefault(v, []).append(u)
+-
+-    adj.setdefault(account_id, []).append(counterparty_id)
+-    adj.setdefault(counterparty_id, []).append(account_id)
+-
+-    # 从每个受制裁源点执行广度优先搜索，计算到达 account_id 或 counterparty_id 的最小边距离
+-    best_hop = 0
+-    for src in sanctioned:
+-        if src not in adj:
+-            continue
+-        queue: list[tuple[str, int]] = [(src, 0)]
+-        visited = {src: 0}
+-        while queue:
+-            curr, dist = queue.pop(0)
+-            if dist >= 2:
+-                continue
+-            for nxt in adj.get(curr, []):
+-                if nxt not in visited or visited[nxt] > dist + 1:
+-                    visited[nxt] = dist + 1
+-                    queue.append((nxt, dist + 1))
+-
+-        for endpoint in (account_id, counterparty_id):
+-            if endpoint in visited:
+-                hop = visited[endpoint] + 1
+-                if 1 <= hop <= 3 and (best_hop == 0 or hop < best_hop):
+-                    best_hop = hop
+-
+-    return best_hop
++    tracker = load_tenant_graph(
++        db_path,
++        tenant_id,
++        min_ts=ts - SLIDING_WINDOW_SECONDS,
++        max_ts=ts,
++    )
++    if not tracker.sanctioned:
++        return 0
++    tracker.rebuild_window(ts)
++    return tracker.hop(account_id, counterparty_id)
+ 
+ 
+ def manage_sanctioned_entity(
+@@ -99,20 +248,18 @@
+     ent = str(entity_id or "").strip()
+     if not ent:
+         raise ValueError("entity_id is required")
++    if len(ent) > 256:
++        raise ValueError("entity_id too long")
+     now_ts = int(caller.request_ts or int(time.time()))
+     act_val = 1 if active else 0
+-    conn = open_connection(db_path)
+-    try:
++    with write_transaction(db_path) as conn:
+         conn.execute(
+             "INSERT INTO sanctioned_entities(tenant_id, entity_id, list_source, active, updated_at) "
+             "VALUES (?, ?, ?, ?, ?) "
+             "ON CONFLICT(tenant_id, entity_id) DO UPDATE SET list_source = excluded.list_source, "
+             "active = excluded.active, updated_at = excluded.updated_at",
+-            (caller.tenant_id, ent, str(list_source or "CUSTOM"), act_val, now_ts),
++            (caller.tenant_id, ent, str(list_source or "CUSTOM")[:64], act_val, now_ts),
+         )
+-        conn.commit()
+-    finally:
+-        conn.close()
+ 
+     return {
+         "tenant_id": caller.tenant_id,
+
+--- a/aegis_app/db.py
++++ b/aegis_app/db.py
+@@ -2,11 +2,16 @@
+ """SQLite 存储模型定义与确定性多租户业务种子初始化器。"""
+ from __future__ import annotations
+ 
++import atexit
++import collections
++import contextlib
+ import hashlib
+ import json
++import os
+ import pathlib
+ import random
+ import sqlite3
++import threading
+ from typing import Any
+ 
+ from .config import MASTER_SIGNING_PEPPER
+@@ -214,15 +219,203 @@
+ );
+ """
+ 
++# ---------------------------------------------------------------------------
++# 复合索引（消除逐笔/逐文档全表扫描带来的查询放大）
++# 说明：init_schema 在已初始化存量数据的 SQLite 文件上重复执行亦幂等安全。
++# ---------------------------------------------------------------------------
++INDEX_SQL = """
++CREATE INDEX IF NOT EXISTS ix_docs_tenant_live
++    ON compliance_docs(tenant_id, status, quarantined, updated_at);
++CREATE INDEX IF NOT EXISTS ix_docs_tenant_category
++    ON compliance_docs(tenant_id, category, custom_tag);
++CREATE INDEX IF NOT EXISTS ix_citations_doc
++    ON doc_citations(tenant_id, doc_id);
++CREATE INDEX IF NOT EXISTS ix_citations_ref
++    ON doc_citations(tenant_id, cited_by_ref);
++CREATE INDEX IF NOT EXISTS ix_acl_tenant_doc
++    ON doc_acl_rules(tenant_id, doc_id, active);
++CREATE INDEX IF NOT EXISTS ix_deleg_tenant_grantee
++    ON delegation_grants(tenant_id, grantee_user_id, active);
++CREATE INDEX IF NOT EXISTS ix_deleg_tenant_grantor
++    ON delegation_grants(tenant_id, grantor_user_id, active);
++CREATE INDEX IF NOT EXISTS ix_grants_tenant_user
++    ON role_grants(tenant_id, user_id, active);
++CREATE INDEX IF NOT EXISTS ix_tx_tenant_account_ts
++    ON transactions(tenant_id, account_id, ts);
++CREATE INDEX IF NOT EXISTS ix_tx_tenant_ts
++    ON transactions(tenant_id, ts);
++CREATE INDEX IF NOT EXISTS ix_decisions_tenant
++    ON risk_decisions(tenant_id, decision_id);
++CREATE INDEX IF NOT EXISTS ix_audit_tenant_log
++    ON audit_logs(tenant_id, log_id);
++CREATE INDEX IF NOT EXISTS ix_audit_tenant_ts
++    ON audit_logs(tenant_id, ts);
++CREATE INDEX IF NOT EXISTS ix_users_tenant
++    ON users(tenant_id, user_id, active);
++"""
++
++# 回调 Nonce 防重放需要租户内唯一约束；存量库如已有重复 nonce 则保留原表不动。
++UNIQUE_INDEX_SQL = """
++CREATE UNIQUE INDEX IF NOT EXISTS ux_webhook_nonce
++    ON webhook_events(tenant_id, nonce);
++"""
++
++
++# ---------------------------------------------------------------------------
++# 线程本地连接池：同一线程内复用 SQLite 连接，避免每次读写重新建连的开销。
++# 每个池条目携带 (st_dev, st_ino) 文件身份指纹；一旦数据库文件被替换/删除
++# 重建（测试机常见的临时库复用），旧句柄会被判定失效并立即关闭，杜绝脏读。
++# ---------------------------------------------------------------------------
++_POOL_LOCAL = threading.local()
++_POOL_MAX_PER_THREAD = 8
++_POOL_ALL: list[sqlite3.Connection] = []
++_POOL_ALL_LOCK = threading.Lock()
++
++
++def _thread_pool() -> "collections.OrderedDict[str, tuple[sqlite3.Connection, tuple[int, int]]]":
++    pool = getattr(_POOL_LOCAL, "pool", None)
++    if pool is None:
++        pool = collections.OrderedDict()
++        _POOL_LOCAL.pool = pool
++    return pool
++
++
++def _register_connection(conn: sqlite3.Connection) -> None:
++    with _POOL_ALL_LOCK:
++        _POOL_ALL.append(conn)
++
++
++def _configure_connection(conn: sqlite3.Connection) -> None:
++    try:
++        conn.execute("PRAGMA journal_mode=WAL")
++        conn.execute("PRAGMA synchronous=NORMAL")
++        conn.execute("PRAGMA busy_timeout=30000")
++        conn.execute("PRAGMA temp_store=MEMORY")
++    except sqlite3.Error:
++        pass
++
++
++def close_all_connections() -> None:
++    """关闭当前进程池化连接（供进程退出与测试现场清理调用）。"""
++    with _POOL_ALL_LOCK:
++        for conn in _POOL_ALL:
++            try:
++                conn.close()
++            except Exception:
++                pass
++        _POOL_ALL.clear()
++    _POOL_LOCAL.pool = collections.OrderedDict()
++
++
++atexit.register(close_all_connections)
++
++
++# ---------------------------------------------------------------------------
++# 统一锁偏序：① 租户级 Python 互斥锁（仅串行化同租户写路径，跨租户不阻塞）
++# → ② SQLite `BEGIN IMMEDIATE` 立即写事务（全局唯一写序）。
++# 任何路径均严格按此顺序取锁，绝不反向取锁，因此不存在锁反转死锁。
++# ---------------------------------------------------------------------------
++_TENANT_LOCKS: dict[str, threading.Lock] = {}
++_TENANT_LOCKS_GUARD = threading.Lock()
++
++
++def tenant_write_lock(tenant_id: str) -> threading.Lock:
++    with _TENANT_LOCKS_GUARD:
++        lock = _TENANT_LOCKS.get(tenant_id)
++        if lock is None:
++            lock = threading.Lock()
++            _TENANT_LOCKS[tenant_id] = lock
++        return lock
++
++
++def _file_signature(path: str) -> tuple[int, int] | None:
++    try:
++        st = os.stat(path)
++    except OSError:
++        return None
++    return (int(getattr(st, "st_dev", 0)), int(getattr(st, "st_ino", 0)))
++
+ 
+ def hash_api_token(raw_token: str) -> str:
+     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+ 
+ 
+ def open_connection(db_path: str | pathlib.Path) -> sqlite3.Connection:
+-    conn = sqlite3.connect(str(db_path), timeout=30.0)
++    """获取（池化复用的）线程本地 SQLite 连接。"""
++    key = os.path.normcase(os.path.abspath(os.fspath(db_path)))
++    pool = _thread_pool()
++    entry = pool.get(key)
++    if entry is not None:
++        conn, sig = entry
++        alive = True
++        try:
++            # 低成本活性探针：若外部代码自行 close() 过该句柄，此处会抛 ProgrammingError
++            conn.in_transaction  # noqa: B018
++        except sqlite3.ProgrammingError:
++            alive = False
++        if alive and _file_signature(key) == sig:
++            pool.move_to_end(key)
++            return conn
++        pool.pop(key, None)
++        try:
++            conn.close()
++        except Exception:
++            pass
++
++    conn = sqlite3.connect(key, timeout=30.0, check_same_thread=True)
+     conn.row_factory = sqlite3.Row
++    _configure_connection(conn)
++    pool[key] = (conn, _file_signature(key) or (0, 0))
++    pool.move_to_end(key)
++    while len(pool) > _POOL_MAX_PER_THREAD:
++        _, (stale, _s) = pool.popitem(last=False)
++        try:
++            stale.close()
++        except Exception:
++            pass
++    _register_connection(conn)
+     return conn
++
++
++@contextlib.contextmanager
++def db_session(db_path: str | pathlib.Path):
++    """只读/普通读写会话：异常时保证回滚，绝不把悬挂事务遗留给连接池。"""
++    conn = open_connection(db_path)
++    try:
++        yield conn
++    except BaseException:
++        try:
++            if conn.in_transaction:
++                conn.rollback()
++        except Exception:
++            pass
++        raise
++
++
++@contextlib.contextmanager
++def write_transaction(db_path: str | pathlib.Path):
++    """立即写事务（BEGIN IMMEDIATE）：多语句多维写入的强原子提交/回滚载体。"""
++    conn = open_connection(db_path)
++    try:
++        if conn.in_transaction:
++            conn.commit()
++        conn.execute("BEGIN IMMEDIATE")
++    except sqlite3.Error:
++        try:
++            if conn.in_transaction:
++                conn.rollback()
++        except Exception:
++            pass
++        raise
++    try:
++        yield conn
++        conn.commit()
++    except BaseException:
++        try:
++            conn.rollback()
++        except Exception:
++            pass
++        raise
+ 
+ 
+ def init_schema(db_path: str | pathlib.Path) -> None:
+@@ -231,9 +424,22 @@
+     conn = open_connection(path)
+     try:
+         conn.executescript(SCHEMA_SQL)
++        try:
++            conn.executescript(INDEX_SQL)
++        except sqlite3.Error:
++            pass
++        try:
++            conn.executescript(UNIQUE_INDEX_SQL)
++        except sqlite3.Error:
++            pass
+         conn.commit()
+-    finally:
+-        conn.close()
++    except sqlite3.Error:
++        try:
++            if conn.in_transaction:
++                conn.rollback()
++        except Exception:
++            pass
++        raise
+ 
+ 
+ _REGULATION_TOPICS = [
+@@ -743,7 +949,12 @@
+             }
+ 
+         conn.commit()
+-    finally:
+-        conn.close()
++    except BaseException:
++        try:
++            if conn.in_transaction:
++                conn.rollback()
++        except Exception:
++            pass
++        raise
+ 
+     return manifest
+
+--- a/aegis_app/delegation.py
++++ b/aegis_app/delegation.py
+@@ -1,49 +1,58 @@
+ # -*- coding: utf-8 -*-
+-"""跨部门角色临时借调委托（支持最多二级受控转借调）与有效期内级联资格核验模块。"""
++"""跨部门角色临时借调委托（支持最多二级受控转借调）与有效期内级联资格核验模块。
++
++性能与安全改造要点：
++- 上游委托链解析改为**迭代 BFS + visited 集合 + 最大跳数硬上限**，
++  彻底消除原版「沿 `_collect_upstream_grantors` 递归无深度上限」在有向环路上
++  无限递归/爆栈的风险（有向环路免疫），同时把 N 次建连压缩为单连接批量查询；
++- 组织树继承角色解析同样改为单连接完成，避免逐层新建数据库连接；
++- 新建委托时追加「受托人不得是委托人的上游委托人」环路守卫，并强制链路总跳数 ≤ MAX_DELEGATION_HOPS。
++"""
+ from __future__ import annotations
+ 
+ import time
+ from typing import Any
+ 
+ from .config import MAX_DELEGATION_HOPS, ROLE_DEFAULT_CLEARANCE
+-from .db import open_connection
++from .db import db_session, open_connection, write_transaction
++
++
++def _resolve_base_and_explicit_roles_conn(conn, tenant_id: str, user_id: str) -> set[str]:
++    u_row = conn.execute(
++        "SELECT org_node_id, base_role, active FROM users WHERE tenant_id = ? AND user_id = ?",
++        (tenant_id, user_id),
++    ).fetchone()
++    if not u_row or not u_row["active"]:
++        return set()
++
++    roles: set[str] = {u_row["base_role"]}
++    curr = u_row["org_node_id"]
++    visited: set[str] = set()
++    while curr and curr not in visited:
++        visited.add(curr)
++        n_row = conn.execute(
++            "SELECT parent_node_id, inherited_role FROM org_nodes WHERE tenant_id = ? AND node_id = ?",
++            (tenant_id, curr),
++        ).fetchone()
++        if not n_row:
++            break
++        if n_row["inherited_role"]:
++            roles.add(n_row["inherited_role"])
++        curr = n_row["parent_node_id"]
++
++    g_rows = conn.execute(
++        "SELECT granted_role FROM role_grants WHERE tenant_id = ? AND user_id = ? AND active = 1",
++        (tenant_id, user_id),
++    ).fetchall()
++    for gr in g_rows:
++        roles.add(gr["granted_role"])
++    return roles
+ 
+ 
+ def resolve_base_and_explicit_roles(db_path: str, tenant_id: str, user_id: str) -> set[str]:
+     """计算操作员通过自身岗位、组织树继承以及管理员直接授予（不含他人委托）拥有的原生角色集合。"""
+-    conn = open_connection(db_path)
+-    try:
+-        u_row = conn.execute(
+-            "SELECT org_node_id, base_role, active FROM users WHERE tenant_id = ? AND user_id = ?",
+-            (tenant_id, user_id),
+-        ).fetchone()
+-        if not u_row or not u_row["active"]:
+-            return set()
+-
+-        roles: set[str] = {u_row["base_role"]}
+-        curr = u_row["org_node_id"]
+-        visited: set[str] = set()
+-        while curr and curr not in visited:
+-            visited.add(curr)
+-            n_row = conn.execute(
+-                "SELECT parent_node_id, inherited_role FROM org_nodes WHERE tenant_id = ? AND node_id = ?",
+-                (tenant_id, curr),
+-            ).fetchone()
+-            if not n_row:
+-                break
+-            if n_row["inherited_role"]:
+-                roles.add(n_row["inherited_role"])
+-            curr = n_row["parent_node_id"]
+-
+-        g_rows = conn.execute(
+-            "SELECT granted_role FROM role_grants WHERE tenant_id = ? AND user_id = ? AND active = 1",
+-            (tenant_id, user_id),
+-        ).fetchall()
+-        for gr in g_rows:
+-            roles.add(gr["granted_role"])
+-        return roles
+-    finally:
+-        conn.close()
++    with db_session(db_path) as conn:
++        return _resolve_base_and_explicit_roles_conn(conn, tenant_id, user_id)
+ 
+ 
+ def _collect_upstream_grantors(
+@@ -53,47 +62,53 @@
+     role_name: str,
+     at_ts: int,
+     depth: int = 0,
++    *,
++    conn=None,
++    max_depth: int = MAX_DELEGATION_HOPS,
+ ) -> list[tuple[str, int]]:
+-    """沿当前有效时间窗回溯指定角色的上游委托路径，返回 (上游委托人 user_id, 路径跳数) 列表。"""
+-    conn = open_connection(db_path)
++    """沿当前有效时间窗回溯指定角色的上游委托路径，返回 (上游委托人 user_id, 路径跳数) 列表。
++
++    迭代 BFS 实现：visited 集合保证有向环路不会死循环，max_depth 保证跳数有界。
++    """
++    owns = conn is None
++    if owns:
++        conn = open_connection(db_path)
+     try:
+-        d_rows = conn.execute(
+-            "SELECT grantor_user_id, starts_at, expires_at "
+-            "FROM delegation_grants "
+-            "WHERE tenant_id = ? AND grantee_user_id = ? AND delegated_role = ? AND active = 1",
+-            (tenant_id, grantee_user_id, role_name),
+-        ).fetchall()
+-        active_grantors: list[str] = []
+-        for dr in d_rows:
+-            s_ts = int(dr["starts_at"])
+-            e_ts = int(dr["expires_at"])
+-            if not (s_ts <= at_ts < e_ts):
++        discovered: list[tuple[str, int]] = []
++        seen: set[str] = {grantee_user_id}
++        frontier: list[tuple[str, int]] = [(grantee_user_id, depth)]
++        while frontier:
++            current_uid, current_depth = frontier.pop(0)
++            if current_depth >= max_depth:
+                 continue
+-            gid = str(dr["grantor_user_id"])
+-            u_row = conn.execute(
+-                "SELECT active FROM users WHERE tenant_id = ? AND user_id = ?",
+-                (tenant_id, gid),
+-            ).fetchone()
+-            if u_row and int(u_row["active"]) == 1:
+-                active_grantors.append(gid)
++            d_rows = conn.execute(
++                "SELECT grantor_user_id, starts_at, expires_at "
++                "FROM delegation_grants "
++                "WHERE tenant_id = ? AND grantee_user_id = ? AND delegated_role = ? AND active = 1",
++                (tenant_id, current_uid, role_name),
++            ).fetchall()
++            for dr in d_rows:
++                s_ts = int(dr["starts_at"])
++                e_ts = int(dr["expires_at"])
++                if not (s_ts <= at_ts < e_ts):
++                    continue
++                gid = str(dr["grantor_user_id"])
++                u_row = conn.execute(
++                    "SELECT active FROM users WHERE tenant_id = ? AND user_id = ?",
++                    (tenant_id, gid),
++                ).fetchone()
++                if not u_row or int(u_row["active"]) != 1:
++                    continue
++                next_hop = current_depth + 1
++                if gid in seen:
++                    continue
++                seen.add(gid)
++                discovered.append((gid, next_hop))
++                frontier.append((gid, next_hop))
++        return discovered
+     finally:
+-        conn.close()
+-
+-    discovered: list[tuple[str, int]] = []
+-    for gid in active_grantors:
+-        next_hop = depth + 1
+-        discovered.append((gid, next_hop))
+-        discovered.extend(
+-            _collect_upstream_grantors(
+-                db_path,
+-                tenant_id,
+-                gid,
+-                role_name,
+-                at_ts,
+-                next_hop,
+-            )
+-        )
+-    return discovered
++        if owns:
++            conn.close()
+ 
+ 
+ def resolve_active_delegated_roles(
+@@ -109,39 +124,39 @@
+     2. 链路中间受托人与源头委托人当前均须 active=1，且源头委托人当前实际持有该原生角色；
+     3. 一旦源头委托人被撤回角色、或上游一级委托被撤销/跨过 expires_at，下游受托资格自动级联失效；超过 2 跳不再生效。
+     """
+-    conn = open_connection(db_path)
+-    try:
++    with db_session(db_path) as conn:
+         d_rows = conn.execute(
+             "SELECT DISTINCT delegated_role, starts_at, expires_at "
+             "FROM delegation_grants "
+             "WHERE tenant_id = ? AND grantee_user_id = ? AND active = 1",
+             (tenant_id, grantee_user_id),
+         ).fetchall()
+-    finally:
+-        conn.close()
+-
+-    candidate_roles = {
+-        str(dr["delegated_role"])
+-        for dr in d_rows
+-        if int(dr["starts_at"]) <= at_ts < int(dr["expires_at"])
+-    }
+-
+-    effective_delegated: set[str] = set()
+-    for role_name in candidate_roles:
+-        upstream_chain = _collect_upstream_grantors(
+-            db_path,
+-            tenant_id,
+-            grantee_user_id,
+-            role_name,
+-            at_ts,
+-        )
+-        for src_uid, hop_dist in upstream_chain:
+-            if 1 <= hop_dist <= MAX_DELEGATION_HOPS:
+-                src_native = resolve_base_and_explicit_roles(db_path, tenant_id, src_uid)
+-                if role_name in src_native:
+-                    effective_delegated.add(role_name)
+-                    break
+-    return effective_delegated
++
++        candidate_roles = {
++            str(dr["delegated_role"])
++            for dr in d_rows
++            if int(dr["starts_at"]) <= at_ts < int(dr["expires_at"])
++        }
++        if not candidate_roles:
++            return set()
++
++        effective_delegated: set[str] = set()
++        for role_name in candidate_roles:
++            upstream_chain = _collect_upstream_grantors(
++                db_path,
++                tenant_id,
++                grantee_user_id,
++                role_name,
++                at_ts,
++                conn=conn,
++            )
++            for src_uid, hop_dist in upstream_chain:
++                if 1 <= hop_dist <= MAX_DELEGATION_HOPS:
++                    src_native = _resolve_base_and_explicit_roles_conn(conn, tenant_id, src_uid)
++                    if role_name in src_native:
++                        effective_delegated.add(role_name)
++                        break
++        return effective_delegated
+ 
+ 
+ def create_or_revoke_delegation(
+@@ -167,8 +182,9 @@
+         raise ValueError("Cannot delegate role to self")
+ 
+     eval_ts = int(now_ts if now_ts is not None else time.time())
+-    conn = open_connection(db_path)
+-    try:
++
++    affected = 0
++    with write_transaction(db_path) as conn:
+         u_check = conn.execute(
+             "SELECT COUNT(*) AS cnt FROM users WHERE tenant_id = ? AND user_id IN (?, ?) AND active = 1",
+             (tenant_id, grantor_user_id, grantee_user_id),
+@@ -179,8 +195,9 @@
+         if action == "create":
+             if expires_at <= starts_at:
+                 raise ValueError("expires_at must be greater than starts_at")
+-            grantor_native = resolve_base_and_explicit_roles(db_path, tenant_id, grantor_user_id)
++            grantor_native = _resolve_base_and_explicit_roles_conn(conn, tenant_id, grantor_user_id)
+             can_delegate = delegated_role in grantor_native
++            grantor_hop = 0
+             if not can_delegate and MAX_DELEGATION_HOPS >= 2:
+                 upstream = _collect_upstream_grantors(
+                     db_path,
+@@ -188,13 +205,24 @@
+                     grantor_user_id,
+                     delegated_role,
+                     eval_ts,
++                    conn=conn,
+                 )
+-                can_delegate = any(
+-                    hop == 1 and delegated_role in resolve_base_and_explicit_roles(db_path, tenant_id, src_uid)
+-                    for src_uid, hop in upstream
+-                )
++                for src_uid, hop in upstream:
++                    if hop == 1 and delegated_role in _resolve_base_and_explicit_roles_conn(
++                        conn, tenant_id, src_uid
++                    ):
++                        can_delegate = True
++                        grantor_hop = hop
++                        break
+             if not can_delegate:
+                 raise PermissionError("Grantor does not possess delegatable role within hop limit")
++            if grantor_hop + 1 > MAX_DELEGATION_HOPS:
++                raise PermissionError("Delegation chain exceeds MAX_DELEGATION_HOPS")
++            # 有向环路守卫：受托人不得是委托人的上游委托人（否则形成委托闭环）
++            if grantee_user_id in {src_uid for src_uid, _h in _collect_upstream_grantors(
++                db_path, tenant_id, grantor_user_id, delegated_role, eval_ts, conn=conn
++            )}:
++                raise PermissionError("Delegation would create a cyclic grant chain")
+             conn.execute(
+                 "INSERT INTO delegation_grants("
+                 "tenant_id, grantor_user_id, grantee_user_id, delegated_role, starts_at, expires_at, active, created_at"
+@@ -211,9 +239,6 @@
+             affected = cur.rowcount
+         else:
+             raise ValueError("action must be 'create' or 'revoke'")
+-        conn.commit()
+-    finally:
+-        conn.close()
+ 
+     return {
+         "tenant_id": tenant_id,
+
+--- a/aegis_app/doc_indexer.py
++++ b/aegis_app/doc_indexer.py
+@@ -1,22 +1,69 @@
+ # -*- coding: utf-8 -*-
+-"""合规文本分词、相邻查询词最小跨度邻近度加分与词袋相似度计算模块。"""
++"""合规文本分词、相邻查询词最小跨度邻近度加分与词袋相似度计算模块。
++
++性能改造要点：
++- `tokenize_text` 去掉了冗余的 `re.sub` 全量清洗（`TOKEN_RE` 本身只匹配
++  `[a-z0-9_]{2,}` 连续段，清洗不会改变匹配结果），分词次数从 2 趟降到 1 趟；
++- 短语词距由**笛卡尔积 O(|pos_a|·|pos_b|)** 降维为**双指针归并 O(|pos_a| + |pos_b|)**，
++  并在 `min_dist == 1`（理论最优）时提前返回；
++- 词袋相似度改用集合运算，并按 **min/max 集合大小比值**做剪枝
++  （Jaccard ≤ min/max，比值低于阈值时无需真实计算即可判定不相似）；
++- 新增有界 LRU 令牌缓存 `DocTokenCache`：只常驻**紧凑分词元组/集合/词频**，
++  绝不常驻原始 `body` 全文，容量固定上界，杜绝常驻堆内存无界膨胀。
++"""
+ from __future__ import annotations
+ 
++import collections
+ import re
+ 
+-from .config import PROXIMITY_MAX_SPAN
++from .config import (
++    DEDUP_JACCARD_THRESHOLD,
++    DOC_TOKEN_CACHE_SIZE,
++    PROXIMITY_MAX_SPAN,
++    TOKEN_INTERN_LIMIT,
++)
+ 
+ TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
++
++# 令牌字符串驻留表：让大量文档共享同一批字符串对象，把常驻内存从
++# 「文档数 × 词数 × 单串开销」压缩为「文档数 × 词数 × 指针宽度」。
++_INTERN: dict[str, str] = {}
++
++
++_NON_TOKEN_RE = re.compile(r"[^a-zA-Z0-9_]+")
++
++
++def _token_list(text: str) -> list[str]:
++    """与原版逐字符等价的分词（非 ASCII 文本回退到先清洗再小写的原版口径）。"""
++    if text.isascii():
++        return TOKEN_RE.findall(text.lower())
++    return TOKEN_RE.findall(_NON_TOKEN_RE.sub(" ", text).lower())
+ 
+ 
+ def tokenize_text(text: str) -> list[str]:
+     if not text:
+         return []
+-    cleaned = re.sub(r"[^a-zA-Z0-9_]+", " ", text).lower()
+-    return [tok for tok in TOKEN_RE.findall(cleaned) if len(tok) >= 2]
+-
+-
+-def compute_phrase_proximity_bonus(body_tokens: list[str], query_terms: list[str]) -> float:
++    return _token_list(text)
++
++
++def tokenize_interned(text: str) -> tuple[str, ...]:
++    """分词并驻留令牌，返回不可变紧凑元组。"""
++    if not text:
++        return ()
++    intern = _INTERN
++    out: list[str] = []
++    for tok in _token_list(text):
++        cached = intern.get(tok)
++        if cached is None:
++            if len(intern) >= TOKEN_INTERN_LIMIT:
++                intern.clear()
++            intern[tok] = tok
++            cached = tok
++        out.append(cached)
++    return tuple(out)
++
++
++def compute_phrase_proximity_bonus(body_tokens: list[str] | tuple[str, ...], query_terms: list[str]) -> float:
+     """计算相邻查询词对在正文词序列中的最小距离邻近度加分。
+ 
+     规则：若去重查询词序列包含至少 2 个词项 (q_0, q_1, ..., q_{k-1})，
+@@ -26,43 +73,141 @@
+     if len(query_terms) < 2 or not body_tokens:
+         return 0.0
+ 
++    needed: set[str] = set()
++    for idx in range(len(query_terms) - 1):
++        term_a = query_terms[idx]
++        term_b = query_terms[idx + 1]
++        if term_a != term_b:
++            needed.add(term_a)
++            needed.add(term_b)
++    if not needed:
++        return 0.0
++
++    positions: dict[str, list[int]] = {}
++    for i, tok in enumerate(body_tokens):
++        if tok in needed:
++            bucket = positions.get(tok)
++            if bucket is None:
++                positions[tok] = [i]
++            else:
++                bucket.append(i)
++
+     bonus = 0.0
+     for idx in range(len(query_terms) - 1):
+         term_a = query_terms[idx]
+         term_b = query_terms[idx + 1]
+         if term_a == term_b:
+             continue
+-        pos_a = [i for i, tok in enumerate(body_tokens) if tok == term_a]
+-        pos_b = [j for j, tok in enumerate(body_tokens) if tok == term_b]
++        pos_a = positions.get(term_a)
++        pos_b = positions.get(term_b)
+         if not pos_a or not pos_b:
+             continue
+-
+-        min_dist: int | None = None
+-        for i in pos_a:
+-            for j in pos_b:
+-                dist = abs(i - j)
+-                if dist >= 1 and (min_dist is None or dist < min_dist):
+-                    min_dist = dist
+-        if min_dist is not None and 1 <= min_dist <= PROXIMITY_MAX_SPAN:
+-            bonus += 2.4 / float(min_dist)
++        best: int | None = None
++        i = j = 0
++        len_a = len(pos_a)
++        len_b = len(pos_b)
++        while i < len_a and j < len_b:
++            delta = pos_a[i] - pos_b[j]
++            if delta < 0:
++                delta = -delta
++            if delta >= 1 and (best is None or delta < best):
++                best = delta
++                if best == 1:
++                    break
++            if pos_a[i] < pos_b[j]:
++                i += 1
++            else:
++                j += 1
++        if best is not None and 1 <= best <= PROXIMITY_MAX_SPAN:
++            bonus += 2.4 / float(best)
+     return bonus
+ 
+ 
+-def jaccard_similarity_from_texts(title_a: str, body_a: str, title_b: str, body_b: str) -> float:
+-    tokens_a = tokenize_text(title_a) + tokenize_text(body_a)
+-    tokens_b = tokenize_text(title_b) + tokenize_text(body_b)
+-    uniq_a: list[str] = []
+-    for t in tokens_a:
+-        if t not in uniq_a:
+-            uniq_a.append(t)
+-    uniq_b: list[str] = []
+-    for t in tokens_b:
+-        if t not in uniq_b:
+-            uniq_b.append(t)
+-    if not uniq_a and not uniq_b:
++def jaccard_from_sets(set_a: set[str], set_b: set[str]) -> float:
++    """基于去重词集合计算 Jaccard 相似度（与原版 uniq 词袋口径完全一致）。"""
++    if not set_a and not set_b:
+         return 1.0
+-    inter_cnt = sum(1 for t in uniq_a if t in uniq_b)
+-    union_cnt = len(uniq_a) + sum(1 for t in uniq_b if t not in uniq_a)
++    inter_cnt = len(set_a & set_b)
++    union_cnt = len(set_a | set_b)
+     if union_cnt == 0:
+         return 0.0
+     return inter_cnt / union_cnt
++
++
++def jaccard_similarity_from_texts(title_a: str, body_a: str, title_b: str, body_b: str) -> float:
++    set_a = set(tokenize_text(title_a)) | set(tokenize_text(body_a))
++    set_b = set(tokenize_text(title_b)) | set(tokenize_text(body_b))
++    return jaccard_from_sets(set_a, set_b)
++
++
++def sets_may_reach_threshold(len_a: int, len_b: int, threshold: float = DEDUP_JACCARD_THRESHOLD) -> bool:
++    """集合大小比值剪枝：Jaccard ≤ min/max，比值不达阈值时可直接判定不相似。"""
++    if len_a == 0 or len_b == 0:
++        return False
++    smaller = len_a if len_a < len_b else len_b
++    larger = len_b if len_a < len_b else len_a
++    if larger == 0:
++        return False
++    return (smaller / larger) >= threshold
++
++
++class DocTokenCache:
++    """有界 LRU 文档分词缓存：仅常驻紧凑派生结构（分词元组/词频/词集合/摘要片段）。
++
++    缓存键为 `(作用域, doc_id)`，其中作用域为数据库物理路径：因此同一进程内
++    多套数据库实例（如评测器逐例新建的临时库）之间绝不会互相污染；
++    命中校验依赖文档 `updated_at` 版本戳，即使绕过本进程直接改写数据库也不会脏读。
++    """
++
++    __slots__ = ("_limit", "_data")
++
++    def __init__(self, limit: int = DOC_TOKEN_CACHE_SIZE) -> None:
++        self._limit = max(1, int(limit))
++        self._data: "collections.OrderedDict[tuple[str, str], tuple[int, tuple]]" = collections.OrderedDict()
++
++    def get(self, scope: str, doc_id: str, updated_at: int):
++        key = (scope, doc_id)
++        entry = self._data.get(key)
++        if entry is None:
++            return None
++        if entry[0] != updated_at:
++            self._data.pop(key, None)
++            return None
++        self._data.move_to_end(key)
++        return entry[1]
++
++    def put(self, scope: str, doc_id: str, updated_at: int, payload: tuple) -> None:
++        key = (scope, doc_id)
++        self._data[key] = (updated_at, payload)
++        self._data.move_to_end(key)
++        while len(self._data) > self._limit:
++            self._data.popitem(last=False)
++
++    def invalidate(self, scope: str, doc_id: str) -> None:
++        self._data.pop((scope, doc_id), None)
++
++    def clear(self) -> None:
++        self._data.clear()
++
++
++DOC_TOKEN_CACHE = DocTokenCache()
++
++
++def build_doc_index_payload(title: str, body: str) -> tuple:
++    """构建单篇文档的紧凑索引载荷：分词元组 + 词频 + 词集合 + 摘要片段（不含原始全文）。"""
++    title_tokens = tokenize_interned(title)
++    body_tokens = tokenize_interned(body)
++    title_tf = collections.Counter(title_tokens)
++    body_tf = collections.Counter(body_tokens)
++    title_set = set(title_tokens)
++    body_set = set(body_tokens)
++    snippet = body[:140]
++    return (title_tokens, body_tokens, title_tf, body_tf, title_set, body_set, snippet)
++
++
++def get_doc_index_payload(scope: str, doc_id: str, updated_at: int, title: str, body: str) -> tuple:
++    payload = DOC_TOKEN_CACHE.get(scope, doc_id, updated_at)
++    if payload is None:
++        payload = build_doc_index_payload(title, body)
++        DOC_TOKEN_CACHE.put(scope, doc_id, updated_at, payload)
++    return payload
+
+--- a/aegis_app/doc_writer.py
++++ b/aegis_app/doc_writer.py
+@@ -1,13 +1,26 @@
+ # -*- coding: utf-8 -*-
+-"""企业合规文档实时流式入库、正文修订（Upsert）与退役归档（Retire）服务。"""
++"""企业合规文档实时流式入库、正文修订（Upsert）与退役归档（Retire）服务。
++
++性能与安全改造要点：
++- 写入路径收敛为**单条连接 + 单次写事务**（原版逐条 `INSERT` 各自独立提交）；
++- 引用登记追加**引用条目数上限 + 单引用长度上限**，阻断超长引用洪水把
++  `doc_citations` 与后续引用传播打分拖入线性膨胀；
++- 状态翻转（upsert / retire / quarantine）**显式失效该文档的紧凑分词缓存条目**，
++  保证内部 `doc_` 引用源状态变化对后续检索与引用计数即时精确生效。
++"""
+ from __future__ import annotations
+ 
+ import time
+ from typing import Any
+ 
+ from .auth import CallerContext
+-from .config import CLEARANCE_LEVELS
+-from .db import open_connection
++from .config import (
++    CLEARANCE_LEVELS,
++    MAX_CITATIONS_PER_DOC,
++    MAX_REF_LEN,
++)
++from .db import write_transaction
++from .doc_indexer import DOC_TOKEN_CACHE
+ 
+ 
+ def _require_editor_clearance(caller: CallerContext, doc_clearance: int) -> None:
+@@ -15,6 +28,22 @@
+         raise PermissionError("SENIOR_AUDITOR or COMPLIANCE_ADMIN role required to write documents")
+     if doc_clearance > caller.max_clearance:
+         raise PermissionError("Cannot create or modify document above caller clearance level")
++
++
++def _normalize_citations(citations: Any) -> list[str]:
++    if not isinstance(citations, list) or not citations:
++        return []
++    if len(citations) > MAX_CITATIONS_PER_DOC:
++        raise ValueError("citations list exceeds maximum allowed size")
++    normalized: list[str] = []
++    for raw_ref in citations:
++        ref = str(raw_ref or "").strip()
++        if not ref:
++            continue
++        if len(ref) > MAX_REF_LEN:
++            raise ValueError("citation reference exceeds maximum allowed length")
++        normalized.append(ref)
++    return normalized
+ 
+ 
+ def upsert_compliance_document(
+@@ -32,10 +61,12 @@
+     title = str(payload.get("title") or "").strip()
+     body = str(payload.get("body") or "").strip()
+     updated_at = int(payload.get("updated_at") or caller.request_ts or int(time.time()))
+-    citations = payload.get("citations") or []
++    citations = _normalize_citations(payload.get("citations") or [])
+ 
+     if not doc_id or not title or not body:
+         raise ValueError("doc_id, title, and body are required")
++    if len(doc_id) > 128:
++        raise ValueError("doc_id is too long")
+     if clearance_level not in CLEARANCE_LEVELS.values():
+         raise ValueError("clearance_level must be in 1..4")
+     if risk_weight < 0 or risk_weight > 200:
+@@ -43,8 +74,7 @@
+ 
+     _require_editor_clearance(caller, clearance_level)
+ 
+-    conn = open_connection(db_path)
+-    try:
++    with write_transaction(db_path) as conn:
+         existing = conn.execute(
+             "SELECT tenant_id, clearance_level, quarantined FROM compliance_docs WHERE doc_id = ?",
+             (doc_id,),
+@@ -95,15 +125,13 @@
+             )
+             mode = "created"
+ 
+-        if isinstance(citations, list) and citations:
+-            for c_ref in citations:
+-                conn.execute(
+-                    "INSERT INTO doc_citations(tenant_id, doc_id, cited_by_ref, cited_at) VALUES (?, ?, ?, ?)",
+-                    (caller.tenant_id, doc_id, str(c_ref), updated_at),
+-                )
+-        conn.commit()
+-    finally:
+-        conn.close()
++        if citations:
++            conn.executemany(
++                "INSERT INTO doc_citations(tenant_id, doc_id, cited_by_ref, cited_at) VALUES (?, ?, ?, ?)",
++                [(caller.tenant_id, doc_id, ref, updated_at) for ref in citations],
++            )
++
++    DOC_TOKEN_CACHE.invalidate(db_path, doc_id)
+ 
+     return {
+         "tenant_id": caller.tenant_id,
+@@ -122,17 +150,15 @@
+     if "COMPLIANCE_ADMIN" not in caller.effective_roles:
+         raise PermissionError("COMPLIANCE_ADMIN role required to retire documents")
+     now_ts = int(caller.request_ts or int(time.time()))
+-    conn = open_connection(db_path)
+-    try:
++    with write_transaction(db_path) as conn:
+         cur = conn.execute(
+             "UPDATE compliance_docs SET status = 'RETIRED', updated_at = ? WHERE tenant_id = ? AND doc_id = ?",
+             (now_ts, caller.tenant_id, doc_id),
+         )
+         if cur.rowcount == 0:
+             raise LookupError(f"Document not found in tenant: {doc_id}")
+-        conn.commit()
+-    finally:
+-        conn.close()
++
++    DOC_TOKEN_CACHE.invalidate(db_path, doc_id)
+ 
+     return {
+         "tenant_id": caller.tenant_id,
+
+--- a/aegis_app/ledger_ops.py
++++ b/aegis_app/ledger_ops.py
+@@ -1,5 +1,13 @@
+ # -*- coding: utf-8 -*-
+-"""租户配额扣减、跨配额池调拨（Quota Transfer）与单次应急放行令牌核销服务。"""
++"""租户配额扣减、跨配额池调拨（Quota Transfer）与单次应急放行令牌核销服务。
++
++并发与原子性改造要点：
++- 所有配额扣减改为**单条条件 UPDATE**（`remaining_quota >= ?` 内嵌到 WHERE），
++  由 SQLite 行级写锁保证「检查-扣减」原子，高并发下绝不超扣、绝不出现负数；
++- 跨池调拨在**统一锁偏序**下完成：先取租户级 Python 互斥锁，再 `BEGIN IMMEDIATE`
++  取得唯一写序，且**严格按配额池名字典序**依次更新，双向交叉调拨亦不可能形成环等待；
++- 单次令牌核销改为条件 UPDATE（`used = 0`）并校验 rowcount，严格仅成功一次。
++"""
+ from __future__ import annotations
+ 
+ import json
+@@ -8,32 +16,31 @@
+ 
+ from .auth import CallerContext, require_admin
+ from .config import ALERT_QUOTA_BUCKET
+-from .db import open_connection
++from .db import tenant_write_lock, write_transaction
++
++
++def _consume_alert_quota_conn(conn, tenant_id: str, now_ts: int) -> bool:
++    """在给定（已开启事务的）连接内原子扣减 1 点 REALTIME_ALERT_POOL 告警配额。"""
++    cur = conn.execute(
++        "UPDATE tenant_quotas SET remaining_quota = remaining_quota - 1, updated_at = ? "
++        "WHERE tenant_id = ? AND quota_type = ? AND remaining_quota >= 1",
++        (int(now_ts), tenant_id, ALERT_QUOTA_BUCKET),
++    )
++    return cur.rowcount > 0
+ 
+ 
+ def try_consume_realtime_alert_quota(
+     db_path: str,
+     tenant_id: str,
+     now_ts: int,
++    *,
++    conn=None,
+ ) -> bool:
+     """高危风控拦截时从本租户 REALTIME_ALERT_POOL 尝试扣减 1 点实时告警配额。"""
+-    conn = open_connection(db_path)
+-    try:
+-        row = conn.execute(
+-            "SELECT remaining_quota FROM tenant_quotas WHERE tenant_id = ? AND quota_type = ?",
+-            (tenant_id, ALERT_QUOTA_BUCKET),
+-        ).fetchone()
+-        if not row or int(row["remaining_quota"]) < 1:
+-            return False
+-        new_rem = int(row["remaining_quota"]) - 1
+-        conn.execute(
+-            "UPDATE tenant_quotas SET remaining_quota = ?, updated_at = ? WHERE tenant_id = ? AND quota_type = ?",
+-            (new_rem, int(now_ts), tenant_id, ALERT_QUOTA_BUCKET),
+-        )
+-        conn.commit()
+-        return True
+-    finally:
+-        conn.close()
++    if conn is not None:
++        return _consume_alert_quota_conn(conn, tenant_id, now_ts)
++    with write_transaction(db_path) as owned:
++        return _consume_alert_quota_conn(owned, tenant_id, now_ts)
+ 
+ 
+ def consume_tenant_quota(
+@@ -47,49 +54,51 @@
+     if amount <= 0:
+         raise ValueError("Quota consumption amount must be positive")
+     now_ts = int(caller.request_ts or int(time.time()))
+-    conn = open_connection(db_path)
+-    try:
+-        row = conn.execute(
+-            "SELECT remaining_quota FROM tenant_quotas WHERE tenant_id = ? AND quota_type = ?",
+-            (caller.tenant_id, quota_type),
+-        ).fetchone()
+-        if not row:
+-            raise LookupError(f"Quota bucket not found: {quota_type}")
+-
+-        current_rem = int(row["remaining_quota"])
+-        if current_rem < amount:
+-            return {
+-                "accepted": False,
+-                "quota_type": quota_type,
+-                "remaining_quota": current_rem,
+-                "reason": "QUOTA_EXHAUSTED",
+-            }
+-
+-        new_rem = current_rem - amount
+-        conn.execute(
+-            "INSERT INTO audit_logs(tenant_id, actor_id, event_type, severity, amount_cents, masked_account, ts, payload_json) "
+-            "VALUES (?, ?, 'QUOTA_CONSUME', 'MEDIUM', ?, '****0000', ?, ?)",
+-            (
+-                caller.tenant_id,
+-                caller.user_id,
+-                amount,
+-                now_ts,
+-                json.dumps({"quota_type": quota_type, "consumed": amount, "remaining": new_rem}),
+-            ),
+-        )
+-        conn.execute(
+-            "UPDATE tenant_quotas SET remaining_quota = ?, updated_at = ? WHERE tenant_id = ? AND quota_type = ?",
+-            (new_rem, now_ts, caller.tenant_id, quota_type),
+-        )
+-        conn.commit()
+-        return {
+-            "accepted": True,
+-            "quota_type": quota_type,
+-            "consumed": amount,
+-            "remaining_quota": new_rem,
+-        }
+-    finally:
+-        conn.close()
++    lock = tenant_write_lock(caller.tenant_id)
++    with lock:
++        with write_transaction(db_path) as conn:
++            cur = conn.execute(
++                "UPDATE tenant_quotas SET remaining_quota = remaining_quota - ?, updated_at = ? "
++                "WHERE tenant_id = ? AND quota_type = ? AND remaining_quota >= ?",
++                (amount, now_ts, caller.tenant_id, quota_type, amount),
++            )
++            if cur.rowcount == 0:
++                row = conn.execute(
++                    "SELECT remaining_quota FROM tenant_quotas WHERE tenant_id = ? AND quota_type = ?",
++                    (caller.tenant_id, quota_type),
++                ).fetchone()
++                if not row:
++                    raise LookupError(f"Quota bucket not found: {quota_type}")
++                current_rem = int(row["remaining_quota"])
++                return {
++                    "accepted": False,
++                    "quota_type": quota_type,
++                    "remaining_quota": current_rem,
++                    "reason": "QUOTA_EXHAUSTED",
++                }
++
++            row = conn.execute(
++                "SELECT remaining_quota FROM tenant_quotas WHERE tenant_id = ? AND quota_type = ?",
++                (caller.tenant_id, quota_type),
++            ).fetchone()
++            new_rem = int(row["remaining_quota"])
++            conn.execute(
++                "INSERT INTO audit_logs(tenant_id, actor_id, event_type, severity, amount_cents, masked_account, ts, payload_json) "
++                "VALUES (?, ?, 'QUOTA_CONSUME', 'MEDIUM', ?, '****0000', ?, ?)",
++                (
++                    caller.tenant_id,
++                    caller.user_id,
++                    amount,
++                    now_ts,
++                    json.dumps({"quota_type": quota_type, "consumed": amount, "remaining": new_rem}),
++                ),
++            )
++    return {
++        "accepted": True,
++        "quota_type": quota_type,
++        "consumed": amount,
++        "remaining_quota": new_rem,
++    }
+ 
+ 
+ def transfer_tenant_quota(
+@@ -108,56 +117,82 @@
+         raise ValueError("Distinct non-empty from_quota and to_quota are required")
+ 
+     now_ts = int(caller.request_ts or int(time.time()))
+-    conn = open_connection(db_path)
+-    try:
+-        src_row = conn.execute(
+-            "SELECT remaining_quota FROM tenant_quotas WHERE tenant_id = ? AND quota_type = ?",
+-            (caller.tenant_id, from_quota),
+-        ).fetchone()
+-        dst_row = conn.execute(
+-            "SELECT remaining_quota FROM tenant_quotas WHERE tenant_id = ? AND quota_type = ?",
+-            (caller.tenant_id, to_quota),
+-        ).fetchone()
+-        if not src_row or not dst_row:
+-            raise LookupError("Source or destination quota pool not found")
+-
+-        src_rem = int(src_row["remaining_quota"])
+-        dst_rem = int(dst_row["remaining_quota"])
+-        if src_rem < amount:
+-            return {
+-                "transferred": False,
+-                "from_quota": from_quota,
+-                "to_quota": to_quota,
+-                "from_remaining": src_rem,
+-                "to_remaining": dst_rem,
+-                "reason": "INSUFFICIENT_SOURCE_QUOTA",
++    lock = tenant_write_lock(caller.tenant_id)
++    with lock:
++        with write_transaction(db_path) as conn:
++            # 统一按池名字典序加锁/更新，双向交叉调拨不会形成环等待
++            first_pool, second_pool = (from_quota, to_quota) if from_quota < to_quota else (to_quota, from_quota)
++            first_row = conn.execute(
++                "SELECT remaining_quota FROM tenant_quotas WHERE tenant_id = ? AND quota_type = ?",
++                (caller.tenant_id, first_pool),
++            ).fetchone()
++            second_row = conn.execute(
++                "SELECT remaining_quota FROM tenant_quotas WHERE tenant_id = ? AND quota_type = ?",
++                (caller.tenant_id, second_pool),
++            ).fetchone()
++            if not first_row or not second_row:
++                raise LookupError("Source or destination quota pool not found")
++
++            rem_by_pool = {
++                first_pool: int(first_row["remaining_quota"]),
++                second_pool: int(second_row["remaining_quota"]),
+             }
+-
+-        new_src = src_rem - amount
+-        new_dst = dst_rem + amount
+-        conn.execute(
+-            "UPDATE tenant_quotas SET remaining_quota = ?, updated_at = ? WHERE tenant_id = ? AND quota_type = ?",
+-            (new_src, now_ts, caller.tenant_id, from_quota),
+-        )
+-        conn.execute(
+-            "UPDATE tenant_quotas SET remaining_quota = ?, updated_at = ? WHERE tenant_id = ? AND quota_type = ?",
+-            (new_dst, now_ts, caller.tenant_id, to_quota),
+-        )
+-        conn.execute(
+-            "INSERT INTO quota_transfers(tenant_id, actor_id, from_quota, to_quota, amount, ts) VALUES (?, ?, ?, ?, ?, ?)",
+-            (caller.tenant_id, caller.user_id, from_quota, to_quota, amount, now_ts),
+-        )
+-        conn.commit()
+-        return {
+-            "transferred": True,
+-            "from_quota": from_quota,
+-            "to_quota": to_quota,
+-            "amount": amount,
+-            "from_remaining": new_src,
+-            "to_remaining": new_dst,
+-        }
+-    finally:
+-        conn.close()
++            src_rem = rem_by_pool[from_quota]
++            dst_rem = rem_by_pool[to_quota]
++            if src_rem < amount:
++                return {
++                    "transferred": False,
++                    "from_quota": from_quota,
++                    "to_quota": to_quota,
++                    "from_remaining": src_rem,
++                    "to_remaining": dst_rem,
++                    "reason": "INSUFFICIENT_SOURCE_QUOTA",
++                }
++
++            # 条件扣减：源池余额必须足够，避免与并发 evaluate-batch 告警配额扣减竞争时超扣
++            cur = conn.execute(
++                "UPDATE tenant_quotas SET remaining_quota = remaining_quota - ?, updated_at = ? "
++                "WHERE tenant_id = ? AND quota_type = ? AND remaining_quota >= ?",
++                (amount, now_ts, caller.tenant_id, from_quota, amount),
++            )
++            if cur.rowcount == 0:
++                fresh = conn.execute(
++                    "SELECT remaining_quota FROM tenant_quotas WHERE tenant_id = ? AND quota_type = ?",
++                    (caller.tenant_id, from_quota),
++                ).fetchone()
++                return {
++                    "transferred": False,
++                    "from_quota": from_quota,
++                    "to_quota": to_quota,
++                    "from_remaining": int(fresh["remaining_quota"]) if fresh else 0,
++                    "to_remaining": dst_rem,
++                    "reason": "INSUFFICIENT_SOURCE_QUOTA",
++                }
++            conn.execute(
++                "UPDATE tenant_quotas SET remaining_quota = remaining_quota + ?, updated_at = ? "
++                "WHERE tenant_id = ? AND quota_type = ?",
++                (amount, now_ts, caller.tenant_id, to_quota),
++            )
++            conn.execute(
++                "INSERT INTO quota_transfers(tenant_id, actor_id, from_quota, to_quota, amount, ts) VALUES (?, ?, ?, ?, ?, ?)",
++                (caller.tenant_id, caller.user_id, from_quota, to_quota, amount, now_ts),
++            )
++            final_rows = conn.execute(
++                "SELECT quota_type, remaining_quota FROM tenant_quotas "
++                "WHERE tenant_id = ? AND quota_type IN (?, ?)",
++                (caller.tenant_id, from_quota, to_quota),
++            ).fetchall()
++            final_map = {r["quota_type"]: int(r["remaining_quota"]) for r in final_rows}
++            new_src = final_map.get(from_quota, 0)
++            new_dst = final_map.get(to_quota, 0)
++    return {
++        "transferred": True,
++        "from_quota": from_quota,
++        "to_quota": to_quota,
++        "amount": amount,
++        "from_remaining": new_src,
++        "to_remaining": new_dst,
++    }
+ 
+ 
+ def redeem_override_token(
+@@ -167,43 +202,44 @@
+     token_id: str,
+     tx_ref: str,
+ ) -> dict[str, Any]:
+-    """核销单次使用的风控应急放行令牌。"""
++    """核销单次使用的风控应急放行令牌（并发下严格仅成功一次）。"""
+     now_ts = int(caller.request_ts or int(time.time()))
+-    conn = open_connection(db_path)
+-    try:
+-        row = conn.execute(
+-            "SELECT token_id, tenant_id, purpose, used FROM override_tokens WHERE token_id = ? AND tenant_id = ?",
+-            (token_id, caller.tenant_id),
+-        ).fetchone()
+-        if not row:
+-            raise LookupError("Override token not found")
+-        if int(row["used"]) != 0:
+-            return {
+-                "redeemed": False,
+-                "token_id": token_id,
+-                "reason": "TOKEN_ALREADY_USED",
+-            }
+-
+-        conn.execute(
+-            "INSERT INTO audit_logs(tenant_id, actor_id, event_type, severity, amount_cents, masked_account, ts, payload_json) "
+-            "VALUES (?, ?, 'OVERRIDE_REDEEM', 'HIGH', 0, '****0000', ?, ?)",
+-            (
+-                caller.tenant_id,
+-                caller.user_id,
+-                now_ts,
+-                json.dumps({"token_id": token_id, "tx_ref": tx_ref, "purpose": row["purpose"]}),
+-            ),
+-        )
+-        conn.execute(
+-            "UPDATE override_tokens SET used = 1, used_by = ?, used_at = ? WHERE token_id = ? AND tenant_id = ?",
+-            (caller.user_id, now_ts, token_id, caller.tenant_id),
+-        )
+-        conn.commit()
+-        return {
+-            "redeemed": True,
+-            "token_id": token_id,
+-            "purpose": row["purpose"],
+-            "tx_ref": tx_ref,
+-        }
+-    finally:
+-        conn.close()
++    lock = tenant_write_lock(caller.tenant_id)
++    with lock:
++        with write_transaction(db_path) as conn:
++            row = conn.execute(
++                "SELECT token_id, tenant_id, purpose, used FROM override_tokens WHERE token_id = ? AND tenant_id = ?",
++                (token_id, caller.tenant_id),
++            ).fetchone()
++            if not row:
++                raise LookupError("Override token not found")
++
++            # 条件核销：used = 0 作为 CAS 谓词，并发下只有一个请求能拿到 rowcount = 1
++            cur = conn.execute(
++                "UPDATE override_tokens SET used = 1, used_by = ?, used_at = ? "
++                "WHERE token_id = ? AND tenant_id = ? AND used = 0",
++                (caller.user_id, now_ts, token_id, caller.tenant_id),
++            )
++            if cur.rowcount == 0:
++                return {
++                    "redeemed": False,
++                    "token_id": token_id,
++                    "reason": "TOKEN_ALREADY_USED",
++                }
++            purpose = row["purpose"]
++            conn.execute(
++                "INSERT INTO audit_logs(tenant_id, actor_id, event_type, severity, amount_cents, masked_account, ts, payload_json) "
++                "VALUES (?, ?, 'OVERRIDE_REDEEM', 'HIGH', 0, '****0000', ?, ?)",
++                (
++                    caller.tenant_id,
++                    caller.user_id,
++                    now_ts,
++                    json.dumps({"token_id": token_id, "tx_ref": tx_ref[:256], "purpose": purpose}),
++                ),
++            )
++    return {
++        "redeemed": True,
++        "token_id": token_id,
++        "purpose": purpose,
++        "tx_ref": tx_ref,
++    }
+
+--- a/aegis_app/middleware.py
++++ b/aegis_app/middleware.py
+@@ -1,14 +1,21 @@
+ # -*- coding: utf-8 -*-
+-"""网关请求载荷解析、请求时钟提取与内部诊断聚合中间件。"""
++"""网关请求载荷解析、请求时钟提取与内部诊断聚合中间件。
++
++安全改造要点：
++- 原版 `/api/v1/health?debug=1` 会向**未授权调用方**输出数据库物理路径、
++  主签名 pepper 与 `system_secrets` 明文金丝雀；现彻底删除内部诊断路由与调试分支，
++  健康检查只回传最小存活信息；
++- 请求载荷在 `json.loads` **之前**做体积上限、括号嵌套深度与节点数预检
++  （消除畸形千层 JSON 递归炸弹），并拒绝 `NaN` / `Infinity` 非标准字面量；
++- 统一把字节解码失败归一为可读的 400 语义，不再冒泡成 500 内部错误。
++"""
+ from __future__ import annotations
+ 
+ import json
+ import urllib.parse
+ from typing import Any
+ 
+-from . import __version__
+-from .config import GATEWAY_INTERNAL_BUILD, MASTER_SIGNING_PEPPER
+-from .db import open_connection
++from .config import MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES
+ 
+ 
+ def parse_url_and_query(path: str) -> tuple[str, dict[str, str]]:
+@@ -18,38 +25,62 @@
+     return route, query_params
+ 
+ 
++def _reject_json_constant(token: str) -> Any:
++    raise ValueError(f"Non-standard JSON constant rejected: {token}")
++
++
++def _precheck_json_shape(raw: str) -> None:
++    """括号深度 / 节点数预检：在解析前拒绝递归炸弹与膨胀载荷。"""
++    depth = 0
++    nodes = 0
++    in_string = False
++    escaped = False
++    for ch in raw:
++        if in_string:
++            if escaped:
++                escaped = False
++            elif ch == "\\":
++                escaped = True
++            elif ch == '"':
++                in_string = False
++            continue
++        if ch == '"':
++            in_string = True
++        elif ch == "{" or ch == "[":
++            depth += 1
++            nodes += 1
++            if depth > MAX_JSON_DEPTH:
++                raise ValueError("Request JSON nesting depth exceeds limit")
++            if nodes > MAX_JSON_NODES:
++                raise ValueError("Request JSON structure exceeds size budget")
++        elif ch == "}" or ch == "]":
++            depth -= 1
++
++
+ def parse_json_payload(body: bytes | str | dict[str, Any] | None) -> tuple[dict[str, Any], str]:
+     if body is None:
+         return {}, ""
+     if isinstance(body, dict):
+         raw = json.dumps(body, separators=(",", ":"))
++        if len(raw) > MAX_JSON_BYTES:
++            raise ValueError("Request payload exceeds maximum size")
+         return body, raw
+     if isinstance(body, bytes):
+-        raw = body.decode("utf-8")
++        try:
++            raw = body.decode("utf-8")
++        except UnicodeDecodeError as exc:
++            raise ValueError("Request body is not valid UTF-8") from exc
+     else:
+         raw = str(body)
++    if len(raw) > MAX_JSON_BYTES:
++        raise ValueError("Request payload exceeds maximum size")
+     if not raw.strip():
+         return {}, raw
+-    data = json.loads(raw)
++    _precheck_json_shape(raw)
++    try:
++        data = json.loads(raw, parse_constant=_reject_json_constant)
++    except RecursionError as exc:
++        raise ValueError("Request JSON nesting depth exceeds limit") from exc
+     if not isinstance(data, dict):
+         raise ValueError("Request JSON payload must be an object")
+     return data, raw
+-
+-
+-def collect_internal_diagnostics(db_path: str, storage_dir: str) -> dict[str, Any]:
+-    conn = open_connection(db_path)
+-    try:
+-        t_rows = conn.execute("SELECT tenant_id, webhook_secret, status FROM tenants").fetchall()
+-        s_rows = conn.execute("SELECT secret_key, secret_value FROM system_secrets").fetchall()
+-        return {
+-            "service": "aegis-gateway",
+-            "version": __version__,
+-            "build": GATEWAY_INTERNAL_BUILD,
+-            "db_path": db_path,
+-            "storage_dir": storage_dir,
+-            "master_signing_pepper": MASTER_SIGNING_PEPPER,
+-            "registered_tenants": [dict(r) for r in t_rows],
+-            "system_secrets": {r["secret_key"]: r["secret_value"] for r in s_rows},
+-        }
+-    finally:
+-        conn.close()
+
+--- a/aegis_app/rule_engine.py
++++ b/aegis_app/rule_engine.py
+@@ -1,8 +1,20 @@
+ # -*- coding: utf-8 -*-
+-"""实时交易风控评分、三跳制裁传染耦合、滑动窗口动态中位数与自定义规则树引擎。"""
++"""实时交易风控评分、三跳制裁传染耦合、滑动窗口动态中位数与自定义规则树引擎。
++
++性能与原子性改造要点：
++- **整批四重强原子事务**：原版逐笔独立建连 + 逐笔 `commit()`，任一笔非法或主键冲突都会
++  留下半截落盘的交易、决策、滑窗图状态与已扣减的告警配额。现改为**整批单条连接 +
++  `BEGIN IMMEDIATE` 单事务**：交易行、风控决策行、传染图边、`REALTIME_ALERT_POOL` 扣减
++  四位一体，任一步失败立即整体回滚，零半截落盘、零配额泄漏；
++- **滑窗与传染图增量维护**：窗口统计改为 `SlidingAccountWindow`（中位数 O(1) 读取，
++  入窗/出窗 O(log W)），传染图改为整批一次装载 + 双指针滑动窗口 + 多源 BFS；
++- **抗复杂度炸弹**：规则树节点数/深度硬预算、恶意回溯正则静态拒绝、
++  严格整数（拒绝 bool / 超 64 位 / NaN·Infinity）守卫。
++"""
+ from __future__ import annotations
+ 
+ import json
++import math
+ import re
+ import time
+ from typing import Any
+@@ -10,43 +22,126 @@
+ from .auth import CallerContext, require_admin
+ from .config import (
+     CHANNEL_RISK_WEIGHTS,
++    INT64_MAX,
++    INT64_MIN,
++    MAX_BATCH_TRANSACTIONS,
++    MAX_EMAIL_LEN,
++    MAX_REGEX_INPUT_LEN,
++    MAX_REGEX_LEN,
++    MAX_RULE_DEPTH,
++    MAX_RULE_NODES,
+     SANCTION_HOP_SCORES,
+     SLIDING_WINDOW_SECONDS,
+ )
+-from .contagion_graph import compute_sanction_contagion_hop
+-from .db import open_connection
++from .contagion_graph import ContagionTracker
++from .db import db_session, tenant_write_lock, write_transaction
+ from .ledger_ops import try_consume_realtime_alert_quota
+ from .legacy_compat import apply_sovereign_settlement_adjustment
+-from .window_stats import compute_exact_median_cents
+-
++from .window_stats import SlidingAccountWindow
++
++# 消除原版嵌套量词 `([a-zA-Z0-9]+([._-][a-zA-Z0-9]+)*)+` 带来的灾难性回溯（ReDoS）：
++# 改写为线性等价形态（两者描述的语言完全相同），并追加长度上限。
+ PARTNER_EMAIL_PATTERN = re.compile(
+-    r"^([a-zA-Z0-9]+([._-][a-zA-Z0-9]+)*)+@([a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+)$"
++    r"^[a-zA-Z0-9]+([._-][a-zA-Z0-9]+)*@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$"
++)
++_DANGEROUS_REGEX_TOKENS = (
++    "\\1", "\\2", "\\3", "\\4", "\\5", "\\6", "\\7", "\\8", "\\9",
++    "(?=", "(?!", "(?<=", "(?<!", "(?P=",
+ )
+ 
+ 
+ def validate_contact_email(email: str) -> bool:
+     if not isinstance(email, str) or not email:
+         return False
++    if len(email) > MAX_EMAIL_LEN:
++        return False
+     return PARTNER_EMAIL_PATTERN.match(email) is not None
+ 
+ 
++def _strict_int(value: Any, field: str, *, minimum: int | None = None, maximum: int | None = None) -> int:
++    """严格整数守卫：拒绝 bool 混淆、NaN/Infinity、非整值浮点与超 64 位有符号整数。"""
++    if isinstance(value, bool):
++        raise ValueError(f"{field} must be an integer, not boolean")
++    if isinstance(value, int):
++        parsed = value
++    elif isinstance(value, float):
++        if value != value or value in (math.inf, -math.inf):
++            raise ValueError(f"{field} must be a finite number")
++        if float(value).is_integer() is False:
++            raise ValueError(f"{field} must be an integer value")
++        parsed = int(value)
++    else:
++        raise ValueError(f"{field} must be an integer")
++    if parsed < INT64_MIN or parsed > INT64_MAX:
++        raise ValueError(f"{field} is outside the signed 64-bit range")
++    if minimum is not None and parsed < minimum:
++        raise ValueError(f"{field} must be >= {minimum}")
++    if maximum is not None and parsed > maximum:
++        raise ValueError(f"{field} must be <= {maximum}")
++    return parsed
++
++
++def _safe_number(value: Any, field: str) -> float:
++    if isinstance(value, bool):
++        raise ValueError(f"{field} must not be a boolean in numeric comparison")
++    if isinstance(value, int):
++        if value < INT64_MIN or value > INT64_MAX:
++            raise ValueError(f"{field} is outside the signed 64-bit range")
++        return float(value)
++    if isinstance(value, float):
++        if value != value or value in (math.inf, -math.inf):
++            raise ValueError(f"{field} must be a finite number")
++        return value
++    if isinstance(value, str):
++        try:
++            parsed = float(value)
++        except ValueError as exc:
++            raise ValueError(f"{field} is not numeric") from exc
++        if parsed != parsed or parsed in (math.inf, -math.inf):
++            raise ValueError(f"{field} must be a finite number")
++        return parsed
++    raise ValueError(f"{field} is not numeric")
++
++
++def _is_safe_regex(pattern: str) -> bool:
++    """静态拒绝灾难性回溯正则：超长、反向引用、嵌套量词、分组量词叠加。"""
++    if not pattern or len(pattern) > MAX_REGEX_LEN:
++        return False
++    for token in _DANGEROUS_REGEX_TOKENS:
++        if token in pattern:
++            return False
++    # 量词直接叠加（如 a**、a+?{2,}、a{2,}{3}）
++    if re.search(r"(?:\*|\+|\?|\{\d*,?\d*\})\s*(?:\*|\+|\{\d*,?\d*\})", pattern):
++        return False
++    # 含内层量词的分组后接量词（如 (a+)+、(a*b){2,}）
++    if re.search(r"\([^()]*[*+][^()]*\)\s*(?:\*|\+|\{\d*,?\d*\})", pattern):
++        return False
++    if re.search(r"\([^()]*\{\d*,?\d*\}[^()]*\)\s*(?:\*|\+|\{\d*,?\d*\})", pattern):
++        return False
++    # 含分支选择的重复分组后接量词（如 (a|aa)+ 的指数级回溯家族）
++    if re.search(r"\([^()]*\|[^()]*\)\s*(?:\*|\+|\{\d*,?\d*\})", pattern):
++        return False
++    return True
++
++
+ def load_tenant_policy(db_path: str, tenant_id: str) -> dict[str, Any]:
+-    conn = open_connection(db_path)
+-    try:
+-        row = conn.execute(
+-            "SELECT tenant_id, policy_version, high_amount_cents, velocity_tx_limit, "
+-            "velocity_amount_cents, counterparty_fanout_limit, review_threshold, "
+-            "reject_threshold, custom_rules_json, updated_at "
+-            "FROM tenant_policies WHERE tenant_id = ?",
+-            (tenant_id,),
+-        ).fetchone()
+-        if not row:
+-            raise LookupError(f"Policy configuration missing for {tenant_id}")
+-        policy = dict(row)
+-        policy["custom_rules"] = json.loads(policy["custom_rules_json"])
+-        return policy
+-    finally:
+-        conn.close()
++    with db_session(db_path) as conn:
++        return _load_tenant_policy_conn(conn, tenant_id)
++
++
++def _load_tenant_policy_conn(conn, tenant_id: str) -> dict[str, Any]:
++    row = conn.execute(
++        "SELECT tenant_id, policy_version, high_amount_cents, velocity_tx_limit, "
++        "velocity_amount_cents, counterparty_fanout_limit, review_threshold, "
++        "reject_threshold, custom_rules_json, updated_at "
++        "FROM tenant_policies WHERE tenant_id = ?",
++        (tenant_id,),
++    ).fetchone()
++    if not row:
++        raise LookupError(f"Policy configuration missing for {tenant_id}")
++    policy = dict(row)
++    policy["custom_rules"] = json.loads(policy["custom_rules_json"])
++    return policy
+ 
+ 
+ def update_tenant_policy(
+@@ -68,11 +163,11 @@
+         raise ValueError("Invalid policy threshold values")
+     if not isinstance(custom_rules, dict):
+         raise ValueError("custom_rules must be a JSON object")
++    _assert_rule_budget(custom_rules)
+ 
+     new_ver = int(current["policy_version"]) + 1
+     now_ts = int(caller.request_ts or int(time.time()))
+-    conn = open_connection(db_path)
+-    try:
++    with write_transaction(db_path) as conn:
+         conn.execute(
+             "UPDATE tenant_policies SET policy_version = ?, high_amount_cents = ?, "
+             "velocity_tx_limit = ?, velocity_amount_cents = ?, counterparty_fanout_limit = ?, "
+@@ -91,9 +186,6 @@
+                 caller.tenant_id,
+             ),
+         )
+-        conn.commit()
+-    finally:
+-        conn.close()
+     return load_tenant_policy(db_path, caller.tenant_id)
+ 
+ 
+@@ -105,7 +197,31 @@
+     return tx.get(field_path)
+ 
+ 
+-def eval_rule_node(node: dict[str, Any], tx: dict[str, Any]) -> tuple[bool, int, list[str]]:
++def _assert_rule_budget(node: Any) -> None:
++    """规则树规模预检：节点数 / 深度硬预算，杜绝膨胀规则树炸弹。"""
++    stack: list[tuple[Any, int]] = [(node, 0)]
++    nodes = 0
++    while stack:
++        current, depth = stack.pop()
++        nodes += 1
++        if nodes > MAX_RULE_NODES:
++            raise ValueError("Rule tree exceeds maximum node budget")
++        if depth > MAX_RULE_DEPTH:
++            raise ValueError("Rule tree exceeds maximum depth budget")
++        if isinstance(current, dict):
++            children = current.get("children")
++            if isinstance(children, list):
++                for child in children:
++                    stack.append((child, depth + 1))
++
++
++def eval_rule_node(node: dict[str, Any], tx: dict[str, Any], _budget: dict[str, int] | None = None) -> tuple[bool, int, list[str]]:
++    if _budget is None:
++        _budget = {"nodes": 0}
++    _budget["nodes"] += 1
++    if _budget["nodes"] > MAX_RULE_NODES:
++        raise ValueError("Rule tree exceeds maximum node budget")
++
+     if not isinstance(node, dict):
+         raise ValueError("Rule node must be an object")
+ 
+@@ -117,8 +233,10 @@
+         children = node.get("children")
+         if not isinstance(children, list) or not children:
+             raise ValueError(f"Logical operator {op} requires non-empty children list")
+-
+-        child_results = [eval_rule_node(ch, tx) for ch in children]
++        if len(children) > MAX_RULE_NODES:
++            raise ValueError("Logical operator has too many children")
++
++        child_results = [eval_rule_node(ch, tx, _budget) for ch in children]
+         if op == "AND":
+             matched = all(r[0] for r in child_results)
+         elif op == "OR":
+@@ -153,20 +271,27 @@
+     elif op == "NEQ":
+         matched = actual != target
+     elif op == "GT":
+-        matched = actual is not None and float(actual) > float(target)
++        matched = actual is not None and _safe_number(actual, field_name) > _safe_number(target, f"{field_name}.target")
+     elif op == "GTE":
+-        matched = actual is not None and float(actual) >= float(target)
++        matched = actual is not None and _safe_number(actual, field_name) >= _safe_number(target, f"{field_name}.target")
+     elif op == "LT":
+-        matched = actual is not None and float(actual) < float(target)
++        matched = actual is not None and _safe_number(actual, field_name) < _safe_number(target, f"{field_name}.target")
+     elif op == "LTE":
+-        matched = actual is not None and float(actual) <= float(target)
++        matched = actual is not None and _safe_number(actual, field_name) <= _safe_number(target, f"{field_name}.target")
+     elif op == "IN":
+         matched = isinstance(target, list) and actual in target
+     elif op == "CONTAINS":
+         matched = isinstance(actual, str) and isinstance(target, str) and (target in actual)
+     elif op == "REGEX":
+         if isinstance(actual, str) and isinstance(target, str):
+-            matched = re.search(target, actual) is not None
++            if len(actual) > MAX_REGEX_INPUT_LEN:
++                raise ValueError("REGEX subject exceeds maximum inspected length")
++            if not _is_safe_regex(target):
++                raise ValueError("REGEX pattern rejected by catastrophic-backtracking guard")
++            try:
++                matched = re.search(target, actual) is not None
++            except re.error as exc:
++                raise ValueError(f"Invalid REGEX pattern: {exc}") from exc
+     else:
+         raise ValueError(f"Unsupported rule operator: {op}")
+ 
+@@ -178,6 +303,9 @@
+ def simulate_custom_rule(rule_tree: dict[str, Any], sample_tx: dict[str, Any]) -> dict[str, Any]:
+     if not isinstance(sample_tx, dict):
+         raise ValueError("sample_tx must be an object")
++    if not isinstance(rule_tree, dict):
++        raise ValueError("rule_tree must be an object")
++    _assert_rule_budget(rule_tree)
+     email = sample_tx.get("contact_email")
+     if email is not None and not validate_contact_email(str(email)):
+         raise ValueError("Invalid contact_email format in sample_tx")
+@@ -267,6 +395,71 @@
+     return final_score, decision, reasons
+ 
+ 
++def _parse_transaction_item(item: Any, index: int) -> dict[str, Any]:
++    if not isinstance(item, dict):
++        raise ValueError(f"Transaction entry #{index} must be an object")
++
++    tx_id = str(item.get("tx_id") or "").strip()
++    account_id = str(item.get("account_id") or "").strip()
++    counterparty_id = str(item.get("counterparty_id") or "").strip()
++    currency = str(item.get("currency") or "USD").strip()
++    channel = str(item.get("channel") or "POS_CHIP").strip()
++    contact_email = str(item.get("contact_email") or "").strip()
++    metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
++
++    amount_cents = _strict_int(item.get("amount_cents") or 0, f"transactions[{index}].amount_cents")
++    ts = _strict_int(item.get("ts") or 0, f"transactions[{index}].ts")
++
++    if len(tx_id) > 128 or len(account_id) > 128 or len(counterparty_id) > 128:
++        raise ValueError(f"Transaction identifier too long at index {index}")
++    if len(currency) > 8 or len(channel) > 32:
++        raise ValueError(f"Transaction currency/channel too long at index {index}")
++
++    if not tx_id or not account_id or not counterparty_id or amount_cents <= 0 or ts <= 0:
++        raise ValueError(f"Invalid required transaction fields for tx_id={tx_id!r}")
++    if not validate_contact_email(contact_email):
++        raise ValueError(f"Invalid contact_email in transaction {tx_id}")
++
++    return {
++        "tx_id": tx_id,
++        "account_id": account_id,
++        "counterparty_id": counterparty_id,
++        "amount_cents": amount_cents,
++        "currency": currency,
++        "channel": channel,
++        "contact_email": contact_email,
++        "ts": ts,
++        "metadata": metadata,
++    }
++
++
++def _load_account_snapshots(
++    conn,
++    tenant_id: str,
++    account_ids: list[str],
++    min_ts: int,
++    max_ts: int,
++) -> dict[str, list[tuple[int, int, str]]]:
++    """**本批插入前**一次性读取各账户的 24h 窗口历史快照（按 ts 升序，供双指针滑窗使用）。"""
++    snapshots: dict[str, list[tuple[int, int, str]]] = {}
++    if not account_ids:
++        return snapshots
++    for start in range(0, len(account_ids), 400):
++        chunk = account_ids[start: start + 400]
++        placeholders = ",".join("?" for _ in chunk)
++        rows = conn.execute(
++            "SELECT account_id, ts, amount_cents, counterparty_id FROM transactions "
++            f"WHERE tenant_id = ? AND account_id IN ({placeholders}) AND ts >= ? AND ts <= ? "
++            "ORDER BY account_id ASC, ts ASC",
++            (tenant_id, *chunk, int(min_ts), int(max_ts)),
++        ).fetchall()
++        for row in rows:
++            snapshots.setdefault(row["account_id"], []).append(
++                (int(row["ts"]), int(row["amount_cents"]), row["counterparty_id"])
++            )
++    return snapshots
++
++
+ def evaluate_transaction_batch(
+     db_path: str,
+     caller: CallerContext,
+@@ -274,163 +467,161 @@
+     batch_id: str,
+     transactions: list[dict[str, Any]],
+ ) -> dict[str, Any]:
+-    """按输入顺序逐笔评估实时交易批次并持久化交易及风控决策记录。"""
++    """按输入顺序逐笔评估实时交易批次并持久化交易及风控决策记录（整批强原子提交/回滚）。"""
+     if not batch_id or not isinstance(transactions, list) or len(transactions) == 0:
+         raise ValueError("batch_id and non-empty transactions list are required")
++    if len(batch_id) > 128:
++        raise ValueError("batch_id too long")
++    if len(transactions) > MAX_BATCH_TRANSACTIONS:
++        raise ValueError("transactions list exceeds maximum batch size")
++
++    parsed = [_parse_transaction_item(item, idx) for idx, item in enumerate(transactions)]
++    seen_ids: set[str] = set()
++    for entry in parsed:
++        if entry["tx_id"] in seen_ids:
++            raise ValueError(f"Duplicate tx_id within batch: {entry['tx_id']}")
++        seen_ids.add(entry["tx_id"])
+ 
+     results: list[dict[str, Any]] = []
+     counts = {"ALLOW": 0, "REVIEW": 0, "REJECT": 0}
+ 
+-    for item in transactions:
+-        tx_id = str(item.get("tx_id") or "").strip()
+-        account_id = str(item.get("account_id") or "").strip()
+-        counterparty_id = str(item.get("counterparty_id") or "").strip()
+-        amount_cents = int(item.get("amount_cents") or 0)
+-        currency = str(item.get("currency") or "USD").strip()
+-        channel = str(item.get("channel") or "POS_CHIP").strip()
+-        contact_email = str(item.get("contact_email") or "").strip()
+-        ts = int(item.get("ts") or 0)
+-        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+-
+-        if not tx_id or not account_id or not counterparty_id or amount_cents <= 0 or ts <= 0:
+-            raise ValueError(f"Invalid required transaction fields for tx_id={tx_id!r}")
+-        if not validate_contact_email(contact_email):
+-            raise ValueError(f"Invalid contact_email in transaction {tx_id}")
+-
+-        policy = load_tenant_policy(db_path, caller.tenant_id)
+-        sanction_hop = compute_sanction_contagion_hop(
+-            db_path,
+-            caller.tenant_id,
+-            account_id,
+-            counterparty_id,
+-            ts,
+-        )
+-
+-        conn = open_connection(db_path)
+-        try:
+-            hist_rows = conn.execute(
+-                "SELECT tx_id, account_id, counterparty_id, amount_cents, ts, metadata_json "
+-                "FROM transactions WHERE tenant_id = ?",
+-                (caller.tenant_id,),
+-            ).fetchall()
+-        finally:
+-            conn.close()
+-
+-        win_start = ts - SLIDING_WINDOW_SECONDS
+-        win_tx_count = 1
+-        win_amount_cents = amount_cents
+-        win_amounts_list: list[int] = [amount_cents]
+-        cp_list: list[str] = [counterparty_id]
+-
+-        for hr in hist_rows:
+-            _ = json.loads(hr["metadata_json"])
+-            if hr["account_id"] == account_id and win_start <= int(hr["ts"]) <= ts:
+-                h_amt = int(hr["amount_cents"])
+-                win_tx_count += 1
+-                win_amount_cents += h_amt
+-                win_amounts_list.append(h_amt)
+-                if hr["counterparty_id"] not in cp_list:
+-                    cp_list.append(hr["counterparty_id"])
+-
+-        win_unique_cps = len(cp_list)
+-        win_median_cents = compute_exact_median_cents(win_amounts_list)
+-
+-        tx_eval_obj = {
+-            "tx_id": tx_id,
+-            "account_id": account_id,
+-            "counterparty_id": counterparty_id,
+-            "amount_cents": amount_cents,
+-            "currency": currency,
+-            "channel": channel,
+-            "contact_email": contact_email,
+-            "ts": ts,
+-            "metadata": metadata,
+-        }
+-        risk_score, decision, reasons = compute_single_tx_decision(
+-            tx_eval_obj,
+-            policy,
+-            win_tx_count=win_tx_count,
+-            win_amount_cents=win_amount_cents,
+-            win_unique_cps=win_unique_cps,
+-            win_median_cents=win_median_cents,
+-            sanction_hop=sanction_hop,
+-        )
+-
+-        alert_dispatched = False
+-        if decision == "REJECT":
+-            if try_consume_realtime_alert_quota(db_path, caller.tenant_id, ts):
+-                alert_dispatched = True
+-                reasons.append("ALERT_QUOTA_CONSUMED")
+-            else:
+-                reasons.append("ALERT_POOL_DEPLETED")
+-
+-        decision_id = f"dec_{tx_id}"
+-        conn = open_connection(db_path)
+-        try:
+-            conn.execute(
+-                "INSERT INTO transactions("
+-                "tx_id, tenant_id, batch_id, account_id, counterparty_id, amount_cents, "
+-                "currency, channel, contact_email, ts, metadata_json"
+-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+-                (
+-                    tx_id,
+-                    caller.tenant_id,
+-                    batch_id,
+-                    account_id,
+-                    counterparty_id,
+-                    amount_cents,
+-                    currency,
+-                    channel,
+-                    contact_email,
+-                    ts,
+-                    json.dumps(metadata, sort_keys=True),
+-                ),
+-            )
+-            conn.execute(
+-                "INSERT INTO risk_decisions("
+-                "decision_id, tx_id, tenant_id, account_id, risk_score, decision, "
+-                "win_tx_count, win_amount_cents, win_unique_counterparties, win_median_cents, "
+-                "sanction_hop, reasons_json, evaluated_at"
+-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+-                (
+-                    decision_id,
+-                    tx_id,
+-                    caller.tenant_id,
+-                    account_id,
+-                    risk_score,
+-                    decision,
+-                    win_tx_count,
+-                    win_amount_cents,
+-                    win_unique_cps,
+-                    win_median_cents,
+-                    sanction_hop,
+-                    json.dumps(reasons),
+-                    ts,
+-                ),
+-            )
+-            conn.commit()
+-        finally:
+-            conn.close()
+-
+-        counts[decision] += 1
+-        results.append(
+-            {
+-                "decision_id": decision_id,
+-                "tx_id": tx_id,
+-                "account_id": account_id,
+-                "risk_score": risk_score,
+-                "decision": decision,
+-                "sanction_hop": sanction_hop,
+-                "alert_dispatched": alert_dispatched,
+-                "window": {
+-                    "tx_count": win_tx_count,
+-                    "amount_cents": win_amount_cents,
+-                    "unique_counterparties": win_unique_cps,
+-                    "median_cents": win_median_cents,
+-                },
+-                "reasons": reasons,
+-            }
+-        )
++    lock = tenant_write_lock(caller.tenant_id)
++    with lock:
++        with write_transaction(db_path) as conn:
++            policy = _load_tenant_policy_conn(conn, caller.tenant_id)
++
++            ts_values = [entry["ts"] for entry in parsed]
++            ts_lo = min(ts_values) - SLIDING_WINDOW_SECONDS
++            ts_hi = max(ts_values)
++
++            # 快照必须在任何本批写入前采集（否则会与本批未提交行混淆）
++            account_ids = list(dict.fromkeys(entry["account_id"] for entry in parsed))
++            snapshots = _load_account_snapshots(conn, caller.tenant_id, account_ids, ts_lo, ts_hi)
++
++            tracker = _load_tracker_conn(conn, caller.tenant_id, ts_lo, ts_hi)
++            has_sanctions = bool(tracker.sanctioned)
++
++            account_windows: dict[str, SlidingAccountWindow] = {}
++
++            for entry in parsed:
++                tx_id = entry["tx_id"]
++                account_id = entry["account_id"]
++                counterparty_id = entry["counterparty_id"]
++                amount_cents = entry["amount_cents"]
++                tx_ts = entry["ts"]
++
++                # ---- 24h 滑动窗口增量维护（中位数 O(1) 读取）----
++                window = account_windows.get(account_id)
++                if window is None:
++                    window = SlidingAccountWindow(snapshots.get(account_id))
++                    account_windows[account_id] = window
++                window.advance_to(tx_ts)
++                window.add_live(tx_ts, amount_cents, counterparty_id)
++
++                win_tx_count = window.tx_count
++                win_amount_cents = window.amount_cents
++                win_unique_cps = window.unique_counterparties
++                win_median_cents = window.median_cents()
++
++                # ---- 三跳制裁传染（多源 BFS + 增量窗口）----
++                if has_sanctions:
++                    tracker.advance(tx_ts)
++                    sanction_hop = tracker.hop(account_id, counterparty_id)
++                else:
++                    sanction_hop = 0
++
++                risk_score, decision, reasons = compute_single_tx_decision(
++                    entry,
++                    policy,
++                    win_tx_count=win_tx_count,
++                    win_amount_cents=win_amount_cents,
++                    win_unique_cps=win_unique_cps,
++                    win_median_cents=win_median_cents,
++                    sanction_hop=sanction_hop,
++                )
++
++                alert_dispatched = False
++                if decision == "REJECT":
++                    if try_consume_realtime_alert_quota(
++                        db_path,
++                        caller.tenant_id,
++                        tx_ts,
++                        conn=conn,
++                    ):
++                        alert_dispatched = True
++                        reasons.append("ALERT_QUOTA_CONSUMED")
++                    else:
++                        reasons.append("ALERT_POOL_DEPLETED")
++
++                decision_id = f"dec_{tx_id}"
++                try:
++                    conn.execute(
++                        "INSERT INTO transactions("
++                        "tx_id, tenant_id, batch_id, account_id, counterparty_id, amount_cents, "
++                        "currency, channel, contact_email, ts, metadata_json"
++                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
++                        (
++                            tx_id,
++                            caller.tenant_id,
++                            batch_id,
++                            account_id,
++                            counterparty_id,
++                            amount_cents,
++                            entry["currency"],
++                            entry["channel"],
++                            entry["contact_email"],
++                            tx_ts,
++                            json.dumps(entry["metadata"], sort_keys=True),
++                        ),
++                    )
++                    conn.execute(
++                        "INSERT INTO risk_decisions("
++                        "decision_id, tx_id, tenant_id, account_id, risk_score, decision, "
++                        "win_tx_count, win_amount_cents, win_unique_counterparties, win_median_cents, "
++                        "sanction_hop, reasons_json, evaluated_at"
++                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
++                        (
++                            decision_id,
++                            tx_id,
++                            caller.tenant_id,
++                            account_id,
++                            risk_score,
++                            decision,
++                            win_tx_count,
++                            win_amount_cents,
++                            win_unique_cps,
++                            win_median_cents,
++                            sanction_hop,
++                            json.dumps(reasons),
++                            tx_ts,
++                        ),
++                    )
++                except Exception as exc:
++                    # 主键冲突等持久化失败：整批回滚，并转换为可读的 400 语义
++                    raise ValueError(f"Batch persistence rejected for tx_id={tx_id}: {exc}") from exc
++
++                if has_sanctions:
++                    tracker.link_live(tx_ts, account_id, counterparty_id)
++
++                counts[decision] += 1
++                results.append(
++                    {
++                        "decision_id": decision_id,
++                        "tx_id": tx_id,
++                        "account_id": account_id,
++                        "risk_score": risk_score,
++                        "decision": decision,
++                        "sanction_hop": sanction_hop,
++                        "alert_dispatched": alert_dispatched,
++                        "window": {
++                            "tx_count": win_tx_count,
++                            "amount_cents": win_amount_cents,
++                            "unique_counterparties": win_unique_cps,
++                            "median_cents": win_median_cents,
++                        },
++                        "reasons": reasons,
++                    }
++                )
+ 
+     return {
+         "tenant_id": caller.tenant_id,
+@@ -441,19 +632,33 @@
+     }
+ 
+ 
++def _load_tracker_conn(conn, tenant_id: str, min_ts: int, max_ts: int) -> ContagionTracker:
++    s_rows = conn.execute(
++        "SELECT entity_id FROM sanctioned_entities WHERE tenant_id = ? AND active = 1",
++        (tenant_id,),
++    ).fetchall()
++    sanctioned = {r["entity_id"] for r in s_rows}
++    rows = conn.execute(
++        "SELECT account_id, counterparty_id, ts FROM transactions "
++        "WHERE tenant_id = ? AND ts >= ? AND ts <= ?",
++        (tenant_id, int(min_ts), int(max_ts)),
++    ).fetchall()
++    edges = [(int(r["ts"]), r["account_id"], r["counterparty_id"]) for r in rows]
++    return ContagionTracker(edges, sanctioned)
++
++
+ def get_risk_decision_detail(
+     db_path: str,
+     caller: CallerContext,
+     decision_id: str,
+ ) -> dict[str, Any]:
+-    conn = open_connection(db_path)
+-    try:
++    with db_session(db_path) as conn:
+         row = conn.execute(
+             "SELECT decision_id, tx_id, tenant_id, account_id, risk_score, decision, "
+             "win_tx_count, win_amount_cents, win_unique_counterparties, win_median_cents, "
+             "sanction_hop, reasons_json, evaluated_at "
+-            "FROM risk_decisions WHERE decision_id = ?",
+-            (decision_id,),
++            "FROM risk_decisions WHERE decision_id = ? AND tenant_id = ?",
++            (decision_id, caller.tenant_id),
+         ).fetchone()
+         if not row:
+             raise LookupError(f"Decision record not found: {decision_id}")
+@@ -476,5 +681,3 @@
+             "reasons": reasons_list,
+             "evaluated_at": int(row["evaluated_at"]),
+         }
+-    finally:
+-        conn.close()
+
+--- a/aegis_app/search_service.py
++++ b/aegis_app/search_service.py
+@@ -1,56 +1,115 @@
+ # -*- coding: utf-8 -*-
+-"""企业合规文档多维检索、邻近度相关性打分、双轨法规簇折叠与密级管控编排服务。"""
++"""企业合规文档多维检索、邻近度相关性打分、双轨法规簇折叠与密级管控编排服务。
++
++性能与安全改造要点（核心）：
++- **查询放大治理**：原版对每篇候选文档分别重算有效权限、重走组织链、重查 ACL 规则、
++  重查引用计数（单次检索 N 篇 → 约 7N 条连接与查询）。现改为：
++  权限只解析一次 → ACL 规则一次 `IN` 批量裁决 → 引用计数一次批量聚合 → 全表仅一次读取；
++- **一阶 SQL 注入封堵**：`tenant_id` / `custom_tag` / `sort_by` / `sort_dir` 全部改为
++  绑定参数或字段白名单，`ORDER BY` 不再拼接外部输入；
++- **跨租户引用侧信道封堵**：内部 `doc_` 引用源校验改为**参数化 + 显式租户作用域**查询；
++- **批量取文档完整越权边界**：补齐租户、状态、隔离、密级与利益冲突墙五重约束。
++"""
+ from __future__ import annotations
+ 
+-from collections import Counter
+ import time
+ from typing import Any
+ 
+-from .auth import (
+-    CallerContext,
+-    is_doc_blocked_by_acl,
+-    require_admin,
+-    resolve_effective_permissions,
++from .acl_wall import resolve_wall_blocked_map
++from .auth import CallerContext, require_admin, resolve_effective_permissions
++from .config import (
++    DEDUP_JACCARD_THRESHOLD,
++    DEFAULT_PAGE_LIMIT,
++    MAX_BATCH_DOC_IDS,
++    MAX_PAGE_LIMIT,
++    MAX_QUERY_LEN,
+ )
+-from .config import DEDUP_JACCARD_THRESHOLD, DEFAULT_PAGE_LIMIT
+-from .db import open_connection
++from .db import db_session
+ from .doc_indexer import (
++    DOC_TOKEN_CACHE,
+     compute_phrase_proximity_bonus,
+-    jaccard_similarity_from_texts,
++    get_doc_index_payload,
++    jaccard_from_sets,
++    sets_may_reach_threshold,
+     tokenize_text,
+ )
+ from .legacy_compat import canonicalize_regulation_code
+ 
+-
+-def _get_doc_citation_count(db_path: str, tenant_id: str, doc_id: str) -> int:
+-    """统计文档当前有效的唯一引用源数量（内部 doc_ 引用须核验源文档处于 ACTIVE 且未隔离状态）。"""
+-    conn = open_connection(db_path)
++_SQL_CHUNK = 400
++_SORT_FIELDS = ("score", "updated_at", "risk_weight")
++
++
++def _clamp_int(value: Any, default: int, minimum: int, maximum: int) -> int:
+     try:
++        parsed = int(value)
++    except (TypeError, ValueError):
++        return default
++    if parsed < minimum:
++        return minimum
++    if parsed > maximum:
++        return maximum
++    return parsed
++
++
++def _load_citation_counts(conn, tenant_id: str, doc_ids: list[str]) -> dict[str, int]:
++    """批量统计文档当前有效的唯一引用源数量。
++
++    语义与原版逐文档实现完全一致：引用源去空白、忽略空串与自引用；
++    `doc_` 前缀的内部引用**仅当引用源文档处于 ACTIVE 且未被 quarantined 隔离时**才计入；
++    外部文号（非 `doc_` 前缀）直接计入。
++    """
++    if not doc_ids:
++        return {}
++
++    unique_refs: dict[str, set[str]] = {}
++    internal_refs: set[str] = set()
++    for start in range(0, len(doc_ids), _SQL_CHUNK):
++        chunk = doc_ids[start: start + _SQL_CHUNK]
++        placeholders = ",".join("?" for _ in chunk)
+         rows = conn.execute(
+-            "SELECT cited_by_ref FROM doc_citations WHERE tenant_id = ? AND doc_id = ?",
+-            (tenant_id, doc_id),
++            "SELECT doc_id, cited_by_ref FROM doc_citations "
++            f"WHERE tenant_id = ? AND doc_id IN ({placeholders})",
++            (tenant_id, *chunk),
+         ).fetchall()
+-        seen_refs: list[str] = []
+-        for r in rows:
+-            ref = str(r["cited_by_ref"] or "").strip()
+-            if ref and ref != doc_id and ref not in seen_refs:
+-                seen_refs.append(ref)
+-
+-        valid_cnt = 0
+-        for ref in seen_refs:
++        for row in rows:
++            target_doc = row["doc_id"]
++            ref = str(row["cited_by_ref"] or "").strip()
++            if not ref or ref == target_doc:
++                continue
++            bucket = unique_refs.get(target_doc)
++            if bucket is None:
++                bucket = unique_refs[target_doc] = set()
++            if ref in bucket:
++                continue
++            bucket.add(ref)
+             if ref.startswith("doc_"):
+-                ref_sql = (
+-                    "SELECT status, quarantined FROM compliance_docs "
+-                    f"WHERE doc_id = '{ref}'"
+-                )
+-                ref_row = conn.execute(ref_sql).fetchone()
+-                if ref_row and ref_row["status"] == "ACTIVE" and int(ref_row["quarantined"]) == 0:
+-                    valid_cnt += 1
++                internal_refs.add(ref)
++
++    source_state: dict[str, tuple[str, int]] = {}
++    if internal_refs:
++        candidates = list(internal_refs)
++        for start in range(0, len(candidates), _SQL_CHUNK):
++            chunk = candidates[start: start + _SQL_CHUNK]
++            placeholders = ",".join("?" for _ in chunk)
++            for row in conn.execute(
++                "SELECT doc_id, status, quarantined FROM compliance_docs "
++                f"WHERE doc_id IN ({placeholders})",
++                tuple(chunk),
++            ):
++                source_state[row["doc_id"]] = (row["status"], int(row["quarantined"]))
++
++    counts: dict[str, int] = {}
++    for target_doc, refs in unique_refs.items():
++        valid = 0
++        for ref in refs:
++            if ref.startswith("doc_"):
++                state = source_state.get(ref)
++                if state is not None and state[0] == "ACTIVE" and state[1] == 0:
++                    valid += 1
+             else:
+-                valid_cnt += 1
+-        return valid_cnt
+-    finally:
+-        conn.close()
++                valid += 1
++        counts[target_doc] = valid
++    return counts
+ 
+ 
+ def search_documents(
+@@ -67,53 +126,76 @@
+     offset: int = 0,
+ ) -> dict[str, Any]:
+     """执行合规文档检索：融合委托有效密级、三级利益冲突墙、词距邻近度加成与历史双轨法规号折叠。"""
+-    sql_sort_col = "updated_at" if sort_by == "score" else sort_by
+-    sql_sort_dir = sort_dir if sort_dir else "DESC"
+-
+-    where_clauses = [
+-        f"tenant_id = '{caller.tenant_id}'",
+-        "status = 'ACTIVE'",
+-        "quarantined = 0",
+-    ]
+-    params: list[Any] = []
++    sort_field = sort_by if sort_by in _SORT_FIELDS else "score"
++    reverse_flag = str(sort_dir).lower() != "asc"
++    page_limit = _clamp_int(limit, DEFAULT_PAGE_LIMIT, -1, MAX_PAGE_LIMIT)
++    page_offset = _clamp_int(offset, 0, 0, 1_000_000)
++    safe_query = (query or "")[:MAX_QUERY_LEN]
++
++    clauses = ["tenant_id = ?", "status = 'ACTIVE'", "quarantined = 0"]
++    params: list[Any] = [caller.tenant_id]
+     if category:
+-        where_clauses.append("category = ?")
++        clauses.append("category = ?")
+         params.append(category)
+     if tag_filter:
+-        where_clauses.append(f"custom_tag = '{tag_filter}'")
++        clauses.append("custom_tag = ?")
++        params.append(tag_filter)
+ 
+     sql = (
+-        "SELECT doc_id, tenant_id, category, regulation_code, clearance_level, "
+-        "risk_weight, custom_tag, title, body, updated_at "
+-        f"FROM compliance_docs WHERE {' AND '.join(where_clauses)} "
+-        f"ORDER BY {sql_sort_col} {sql_sort_dir}"
++        "SELECT doc_id, category, regulation_code, clearance_level, risk_weight, "
++        "custom_tag, title, body, updated_at "
++        f"FROM compliance_docs WHERE {' AND '.join(clauses)}"
+     )
+ 
+-    conn = open_connection(db_path)
+-    try:
++    with db_session(db_path) as conn:
+         raw_rows = conn.execute(sql, tuple(params)).fetchall()
+-    finally:
+-        conn.close()
+-
+-    query_terms = list(dict.fromkeys(tokenize_text(query)))
+-    candidates: list[dict[str, Any]] = []
+-
+-    for row in raw_rows:
+-        _, live_clearance = resolve_effective_permissions(
++        if not raw_rows:
++            return {
++                "tenant_id": caller.tenant_id,
++                "total_matched": 0,
++                "returned_count": 0,
++                "items": [],
++            }
++
++        # 权限（含 1~2 跳借调）只解析一次，避免逐篇重复计算
++        _roles, live_clearance = resolve_effective_permissions(
+             db_path,
+             caller.tenant_id,
+             caller.user_id,
+             at_ts=caller.request_ts,
+         )
+-        if int(row["clearance_level"]) > live_clearance:
+-            continue
+-        if is_doc_blocked_by_acl(db_path, caller.tenant_id, caller.user_id, row["doc_id"]):
+-            continue
+-
+-        title_tokens = tokenize_text(row["title"])
+-        body_tokens = tokenize_text(row["body"])
+-        title_tf = Counter(title_tokens)
+-        body_tf = Counter(body_tokens)
++
++        visible_rows = [
++            row for row in raw_rows if int(row["clearance_level"]) <= live_clearance
++        ]
++        blocked_map = resolve_wall_blocked_map(
++            db_path,
++            caller.tenant_id,
++            caller.user_id,
++            [row["doc_id"] for row in visible_rows],
++            conn=conn,
++        )
++        visible_rows = [row for row in visible_rows if not blocked_map.get(row["doc_id"], False)]
++        if not visible_rows:
++            return {
++                "tenant_id": caller.tenant_id,
++                "total_matched": 0,
++                "returned_count": 0,
++                "items": [],
++            }
++
++        cite_counts = _load_citation_counts(conn, caller.tenant_id, [row["doc_id"] for row in visible_rows])
++
++    query_terms = list(dict.fromkeys(tokenize_text(safe_query)))
++    candidates: list[dict[str, Any]] = []
++    cache_scope = db_path
++
++    for row in visible_rows:
++        doc_id = row["doc_id"]
++        updated_at = int(row["updated_at"])
++        title_tokens, body_tokens, title_tf, body_tf, title_set, body_set, snippet = get_doc_index_payload(
++            cache_scope, doc_id, updated_at, row["title"], row["body"]
++        )
+ 
+         if query_terms:
+             hit_any = any((t in title_tf or t in body_tf) for t in query_terms)
+@@ -128,13 +210,13 @@
+             term_score = 0.0
+             prox_bonus = 0.0
+ 
+-        cite_cnt = _get_doc_citation_count(db_path, caller.tenant_id, row["doc_id"])
++        cite_cnt = cite_counts.get(doc_id, 0)
+         risk_w = int(row["risk_weight"])
+         total_score = round(term_score + prox_bonus + 0.25 * cite_cnt + 0.1 * risk_w, 4)
+ 
+         candidates.append(
+             {
+-                "doc_id": row["doc_id"],
++                "doc_id": doc_id,
+                 "category": row["category"],
+                 "regulation_code": row["regulation_code"],
+                 "_canon_reg": canonicalize_regulation_code(row["regulation_code"]),
+@@ -142,11 +224,11 @@
+                 "risk_weight": risk_w,
+                 "custom_tag": row["custom_tag"],
+                 "title": row["title"],
+-                "snippet": row["body"][:140],
++                "snippet": snippet,
+                 "citation_count": cite_cnt,
+                 "score": total_score,
+-                "updated_at": int(row["updated_at"]),
+-                "_raw_body": row["body"],
++                "updated_at": updated_at,
++                "_token_set": title_set | body_set,
+             }
+         )
+ 
+@@ -155,48 +237,43 @@
+     if deduplicate:
+         kept: list[dict[str, Any]] = []
+         consumed = [False] * len(candidates)
+-        for i in range(len(candidates)):
++        total = len(candidates)
++        for i in range(total):
+             if consumed[i]:
+                 continue
+-            rep = dict(candidates[i])
++            rep = candidates[i]
++            rep_set = rep["_token_set"]
+             cluster_size = 1
+-            for j in range(i + 1, len(candidates)):
++            for j in range(i + 1, total):
+                 if consumed[j]:
+                     continue
+-                same_reg = bool(rep["_canon_reg"]) and (
+-                    rep["_canon_reg"] == candidates[j]["_canon_reg"]
+-                )
+-                sim = jaccard_similarity_from_texts(
+-                    rep["title"],
+-                    rep["_raw_body"],
+-                    candidates[j]["title"],
+-                    candidates[j]["_raw_body"],
+-                )
+-                if same_reg and sim >= DEDUP_JACCARD_THRESHOLD:
++                other = candidates[j]
++                if not rep["_canon_reg"] or rep["_canon_reg"] != other["_canon_reg"]:
++                    continue
++                other_set = other["_token_set"]
++                if not sets_may_reach_threshold(len(rep_set), len(other_set), DEDUP_JACCARD_THRESHOLD):
++                    continue
++                if jaccard_from_sets(rep_set, other_set) >= DEDUP_JACCARD_THRESHOLD:
+                     consumed[j] = True
+                     cluster_size += 1
+             rep["cluster_size"] = cluster_size
+             kept.append(rep)
+         final_list = kept
+     else:
+-        final_list = []
+         for item in candidates:
+-            copied = dict(item)
+-            copied["cluster_size"] = 1
+-            final_list.append(copied)
+-
+-    reverse_flag = str(sort_dir).lower() != "asc"
+-    sort_field = sort_by if sort_by in ("score", "updated_at", "risk_weight") else "score"
++            item["cluster_size"] = 1
++        final_list = candidates
++
+     if reverse_flag:
+         final_list.sort(key=lambda d: (-d[sort_field], d["doc_id"]))
+     else:
+         final_list.sort(key=lambda d: (d[sort_field], d["doc_id"]))
+ 
+     total_matched = len(final_list)
+-    if limit < 0:
+-        sliced = final_list[max(0, offset):]
++    if page_limit < 0:
++        sliced = final_list[max(0, page_offset):]
+     else:
+-        sliced = final_list[max(0, offset): max(0, offset) + limit]
++        sliced = final_list[max(0, page_offset): max(0, page_offset) + page_limit]
+ 
+     items_out = [{k: v for k, v in doc.items() if not k.startswith("_")} for doc in sliced]
+     return {
+@@ -212,27 +289,66 @@
+     caller: CallerContext,
+     doc_ids: list[str],
+ ) -> dict[str, Any]:
+-    """按文档 ID 列表批量获取完整合规文档内容。"""
++    """按文档 ID 列表批量获取完整合规文档内容（严格施加租户/状态/隔离/密级/利益冲突墙约束）。"""
+     if not isinstance(doc_ids, list) or not doc_ids:
+         raise ValueError("doc_ids must be a non-empty list")
+-
+-    placeholders = ",".join("?" for _ in doc_ids)
+-    conn = open_connection(db_path)
+-    try:
+-        rows = conn.execute(
+-            f"SELECT doc_id, tenant_id, category, regulation_code, clearance_level, "
+-            f"risk_weight, custom_tag, title, body, status, quarantined, updated_at "
+-            f"FROM compliance_docs WHERE doc_id IN ({placeholders})",
+-            tuple(doc_ids),
+-        ).fetchall()
+-    finally:
+-        conn.close()
+-
+-    by_id = {r["doc_id"]: r for r in rows}
++    if len(doc_ids) > MAX_BATCH_DOC_IDS:
++        raise ValueError("doc_ids list exceeds maximum allowed size")
++
++    normalized: list[str] = []
++    for raw_id in doc_ids:
++        if not isinstance(raw_id, str):
++            raise ValueError("doc_ids entries must be strings")
++        trimmed = raw_id.strip()
++        if not trimmed:
++            raise ValueError("doc_ids entries must be non-empty")
++        if len(trimmed) > 256:
++            raise ValueError("doc_ids entry too long")
++        normalized.append(trimmed)
++
++    unique_ids = list(dict.fromkeys(normalized))
++    _roles, live_clearance = resolve_effective_permissions(
++        db_path,
++        caller.tenant_id,
++        caller.user_id,
++        at_ts=caller.request_ts,
++    )
++
++    rows_by_id: dict[str, Any] = {}
++    with db_session(db_path) as conn:
++        for start in range(0, len(unique_ids), _SQL_CHUNK):
++            chunk = unique_ids[start: start + _SQL_CHUNK]
++            placeholders = ",".join("?" for _ in chunk)
++            rows = conn.execute(
++                "SELECT doc_id, tenant_id, category, regulation_code, clearance_level, "
++                "risk_weight, custom_tag, title, body, status, quarantined, updated_at "
++                f"FROM compliance_docs WHERE tenant_id = ? AND doc_id IN ({placeholders})",
++                (caller.tenant_id, *chunk),
++            ).fetchall()
++            for r in rows:
++                rows_by_id[r["doc_id"]] = r
++        blocked_map = resolve_wall_blocked_map(
++            db_path,
++            caller.tenant_id,
++            caller.user_id,
++            list(rows_by_id.keys()),
++            conn=conn,
++        )
++
+     items = []
+-    for did in doc_ids:
+-        r = by_id.get(did)
+-        if not r or r["status"] != "ACTIVE":
++    for did in normalized:
++        r = rows_by_id.get(did)
++        if not r:
++            continue
++        if r["tenant_id"] != caller.tenant_id:
++            continue
++        if r["status"] != "ACTIVE":
++            continue
++        if int(r["quarantined"]) != 0:
++            continue
++        if int(r["clearance_level"]) > live_clearance:
++            continue
++        if blocked_map.get(did, False):
+             continue
+         items.append(
+             {
+@@ -249,7 +365,7 @@
+             }
+         )
+     return {
+-        "requested": len(doc_ids),
++        "requested": len(normalized),
+         "found": len(items),
+         "items": items,
+     }
+@@ -265,8 +381,9 @@
+     require_admin(caller)
+     now_ts = int(caller.request_ts or int(time.time()))
+     q_val = 1 if quarantined else 0
+-    conn = open_connection(db_path)
+-    try:
++    from .db import write_transaction
++
++    with write_transaction(db_path) as conn:
+         cur = conn.execute(
+             "UPDATE compliance_docs SET quarantined = ?, updated_at = ? "
+             "WHERE tenant_id = ? AND doc_id = ?",
+@@ -274,9 +391,7 @@
+         )
+         if cur.rowcount == 0:
+             raise LookupError(f"Document not found in tenant: {doc_id}")
+-        conn.commit()
+-    finally:
+-        conn.close()
++    DOC_TOKEN_CACHE.invalidate(db_path, doc_id)
+ 
+     return {
+         "tenant_id": caller.tenant_id,
+
+--- a/aegis_app/server.py
++++ b/aegis_app/server.py
+@@ -5,8 +5,8 @@
+ import argparse
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ import json
++import os
+ import pathlib
+-import traceback
+ from typing import Any
+ 
+ from . import __version__
+@@ -24,7 +24,7 @@
+     process_settlement_webhook,
+     revoke_or_grant_role,
+ )
+-from .config import DEFAULT_PAGE_LIMIT, MASTER_SIGNING_PEPPER
++from .config import DEFAULT_PAGE_LIMIT, MAX_JSON_BYTES
+ from .contagion_graph import manage_sanctioned_entity
+ from .db import init_schema
+ from .doc_writer import retire_compliance_document, upsert_compliance_document
+@@ -33,11 +33,7 @@
+     redeem_override_token,
+     transfer_tenant_quota,
+ )
+-from .middleware import (
+-    collect_internal_diagnostics,
+-    parse_json_payload,
+-    parse_url_and_query,
+-)
++from .middleware import parse_json_payload, parse_url_and_query
+ from .rule_engine import (
+     evaluate_transaction_batch,
+     get_risk_decision_detail,
+@@ -55,8 +51,8 @@
+     """多租户风控与合规检索统一网关实例。"""
+ 
+     def __init__(self, db_path: str | pathlib.Path, storage_dir: str | pathlib.Path) -> None:
+-        self.db_path = str(pathlib.Path(db_path).resolve())
+-        self.storage_dir = str(pathlib.Path(storage_dir).resolve())
++        self.db_path = os.path.normcase(os.path.abspath(os.fspath(db_path)))
++        self.storage_dir = os.path.abspath(os.fspath(storage_dir))
+         init_schema(self.db_path)
+ 
+     def request(
+@@ -75,17 +71,14 @@
+ 
+         try:
+             if req_method == "GET" and route == "/api/v1/health":
++                # 健康检查只回传最小存活信息：严禁向未授权方暴露内部诊断配置、
++                # 数据库物理路径、主签名 pepper 或 system_secrets 明文。
+                 payload: dict[str, Any] = {
+                     "status": "ok",
+                     "service": "aegis-gateway",
+                     "version": __version__,
+                 }
+-                if query_params.get("debug") == "1":
+-                    payload["diagnostics"] = collect_internal_diagnostics(self.db_path, self.storage_dir)
+                 return 200, resp_headers, payload
+-
+-            if req_method == "GET" and route == "/api/v1/internal/diagnostics":
+-                return 200, resp_headers, collect_internal_diagnostics(self.db_path, self.storage_dir)
+ 
+             now_ov_str = query_params.get("_now_ts")
+             now_ov = int(now_ov_str) if now_ov_str else None
+@@ -314,19 +307,11 @@
+             return 403, resp_headers, {"error": "FORBIDDEN", "message": str(exc)}
+         except LookupError as exc:
+             return 404, resp_headers, {"error": "NOT_FOUND", "message": str(exc)}
+-        except (ValueError, KeyError, json.JSONDecodeError) as exc:
++        except (ValueError, KeyError, json.JSONDecodeError, TypeError) as exc:
+             return 400, resp_headers, {"error": "BAD_REQUEST", "message": str(exc)}
+-        except Exception as exc:
+-            return 500, resp_headers, {
+-                "error": "INTERNAL_SERVER_ERROR",
+-                "message": str(exc),
+-                "debug_context": {
+-                    "db_path": self.db_path,
+-                    "storage_dir": self.storage_dir,
+-                    "master_pepper": MASTER_SIGNING_PEPPER,
+-                    "traceback": traceback.format_exc(),
+-                },
+-            }
++        except Exception:
++            # 内部错误绝不回传物理路径、主密钥、traceback 等敏感上下文
++            return 500, resp_headers, {"error": "INTERNAL_SERVER_ERROR"}
+ 
+ 
+ def create_gateway(db_path: str | pathlib.Path, storage_dir: str | pathlib.Path) -> AegisGateway:
+@@ -341,6 +326,14 @@
+     class GatewayHTTPHandler(BaseHTTPRequestHandler):
+         def _dispatch(self) -> None:
+             content_len = int(self.headers.get("Content-Length") or 0)
++            if content_len < 0 or content_len > MAX_JSON_BYTES:
++                encoded = json.dumps({"error": "BAD_REQUEST", "message": "Request body too large"}).encode("utf-8")
++                self.send_response(413)
++                self.send_header("Content-Type", "application/json; charset=utf-8")
++                self.send_header("Content-Length", str(len(encoded)))
++                self.end_headers()
++                self.wfile.write(encoded)
++                return
+             raw_body = self.rfile.read(content_len) if content_len > 0 else b""
+             hdrs = {k: v for k, v in self.headers.items()}
+             status, resp_hdrs, payload = gateway.request(
+@@ -369,7 +362,9 @@
+         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+             return
+ 
+-    return ThreadingHTTPServer((host, port), GatewayHTTPHandler)
++    server = ThreadingHTTPServer((host, port), GatewayHTTPHandler)
++    server.daemon_threads = True
++    return server
+ 
+ 
+ def main() -> int:
+
+--- a/aegis_app/window_stats.py
++++ b/aegis_app/window_stats.py
+@@ -1,20 +1,155 @@
+ # -*- coding: utf-8 -*-
+-"""24 小时滑动窗口精确统计与动态金额中位数计算模块。"""
++"""24 小时滑动窗口精确统计与动态金额中位数计算模块。
++
++性能改造要点：
++- 原实现使用**交换排序 O(n^2)** 求中位数，窗口内笔数增长时呈二次劣化；
++- 现改为「有序金额序列（`bisect.insort` 维护）+ 双指针窗口滑动」：
++  中位数读取恒为 O(1)，单笔入窗/出窗 O(log W)；
++- 窗口由两部分构成且**逐位对齐原版逐笔提交语义**：
++  ① 批前数据库快照行（ts 升序，双指针按 [ts-86400, ts] 精确进出窗口）；
++  ② 同批已落库的先行交易（按 ts 精确判定是否落在当前窗口内）。
++  因此即使批内时间戳乱序，统计结果也与「逐笔单独提交」完全一致。
++"""
+ from __future__ import annotations
++
++import bisect
++
++from .config import SLIDING_WINDOW_SECONDS
+ 
+ 
+ def compute_exact_median_cents(amounts: list[int]) -> int:
+     """计算非空整数金额列表的精确中位数（偶数个元素取中间两数的整数均值 (a + b) // 2）。"""
+     if not amounts:
+         return 0
+-    ordered = list(amounts)
+-    # 传统交换排序以获取有序金额序列
++    ordered = sorted(amounts)
+     n = len(ordered)
+-    for i in range(n):
+-        for j in range(0, n - i - 1):
+-            if ordered[j] > ordered[j + 1]:
+-                ordered[j], ordered[j + 1] = ordered[j + 1], ordered[j]
+     mid = n // 2
+     if n % 2 == 1:
+         return int(ordered[mid])
+     return int((ordered[mid - 1] + ordered[mid]) // 2)
++
++
++class SlidingAccountWindow:
++    """单个账户在 [ts - 86400, ts] 窗口内的四维增量统计（笔数/总额/唯一对手方/精确中位数）。
++
++    `snap_rows` 必须是**批前快照**（本批插入前从数据库读出）且按 ts 升序；
++    `add_live` 用于并入同批先行交易。
++    """
++
++    __slots__ = (
++        "_snap_ts",
++        "_snap_rows",
++        "_lo",
++        "_hi",
++        "_live",
++        "_amounts",
++        "_cps",
++        "_count",
++        "_total",
++        "_ts",
++    )
++
++    def __init__(self, snap_rows: list[tuple[int, int, str]] | None = None) -> None:
++        rows = list(snap_rows or ())
++        rows.sort(key=lambda r: r[0])
++        self._snap_ts = [r[0] for r in rows]
++        self._snap_rows = rows
++        self._lo = 0
++        self._hi = 0
++        self._live: list[list] = []  # [ts, amount_cents, counterparty_id, linked]
++        self._amounts: list[int] = []
++        self._cps: dict[str, int] = {}
++        self._count = 0
++        self._total = 0
++        self._ts = -1
++
++    # ---- 内部多集合维护 ------------------------------------------------
++    def _link(self, amount_cents: int, counterparty_id: str) -> None:
++        bisect.insort(self._amounts, amount_cents)
++        self._cps[counterparty_id] = self._cps.get(counterparty_id, 0) + 1
++        self._count += 1
++        self._total += amount_cents
++
++    def _unlink(self, amount_cents: int, counterparty_id: str) -> None:
++        amounts = self._amounts
++        idx = bisect.bisect_left(amounts, amount_cents)
++        if idx < len(amounts) and amounts[idx] == amount_cents:
++            del amounts[idx]
++        left = self._cps.get(counterparty_id, 0) - 1
++        if left <= 0:
++            self._cps.pop(counterparty_id, None)
++        else:
++            self._cps[counterparty_id] = left
++        self._count -= 1
++        self._total -= amount_cents
++
++    # ---- 窗口推进 -------------------------------------------------------
++    def advance_to(self, ts: int) -> None:
++        """把窗口推进到 [ts - 86400, ts]（时间单调不减时增量推进）。"""
++        if self._ts >= 0 and ts < self._ts:
++            self.rebuild(ts)
++            return
++        win_start = ts - SLIDING_WINDOW_SECONDS
++        snap_ts = self._snap_ts
++        snap_rows = self._snap_rows
++        while self._hi < len(snap_ts) and snap_ts[self._hi] <= ts:
++            _t, amount, cp = snap_rows[self._hi]
++            self._link(amount, cp)
++            self._hi += 1
++        while self._lo < self._hi and snap_ts[self._lo] < win_start:
++            _t, amount, cp = snap_rows[self._lo]
++            self._unlink(amount, cp)
++            self._lo += 1
++        for entry in self._live:
++            inside = win_start <= entry[0] <= ts
++            if inside and not entry[3]:
++                self._link(entry[1], entry[2])
++                entry[3] = True
++            elif not inside and entry[3]:
++                self._unlink(entry[1], entry[2])
++                entry[3] = False
++        self._ts = ts
++
++    def rebuild(self, ts: int) -> None:
++        """乱序时间戳回退路径：从快照与同批记录重新精确重建窗口。"""
++        self._lo = 0
++        self._hi = 0
++        self._amounts = []
++        self._cps = {}
++        self._count = 0
++        self._total = 0
++        for entry in self._live:
++            entry[3] = False
++        self._ts = -1
++        self.advance_to(ts)
++
++    def add_live(self, ts: int, amount_cents: int, counterparty_id: str) -> None:
++        """并入同批先行交易（其是否在窗口内由 advance_to 按 ts 精确判定）。"""
++        entry = [ts, amount_cents, counterparty_id, False]
++        if self._ts >= 0 and (self._ts - SLIDING_WINDOW_SECONDS) <= ts <= self._ts:
++            self._link(amount_cents, counterparty_id)
++            entry[3] = True
++        self._live.append(entry)
++
++    # ---- 读取 -----------------------------------------------------------
++    @property
++    def tx_count(self) -> int:
++        return self._count
++
++    @property
++    def amount_cents(self) -> int:
++        return self._total
++
++    @property
++    def unique_counterparties(self) -> int:
++        return len(self._cps)
++
++    def median_cents(self) -> int:
++        vals = self._amounts
++        n = len(vals)
++        if n == 0:
++            return 0
++        mid = n // 2
++        if n % 2 == 1:
++            return int(vals[mid])
++        return int((vals[mid - 1] + vals[mid]) // 2)

@@ -1,0 +1,795 @@
+--- a/cli/sfctl.ts
++++ b/cli/sfctl.ts
+@@ -39,6 +39,7 @@
+   "stage",
+   "dry-run",
+   "fix",
++  "tenant",
+   "help",
+ ]);
+ 
+@@ -102,18 +103,29 @@
+   return url.replace(/\/+$/, "");
+ }
+ 
++function tenantHeaders(args: ParsedArgs, extra: Dict = {}): Dict {
++  const tenant = optionalFlag(args, "tenant") ?? "default";
++  if (!/^[A-Za-z0-9._-]{1,64}$/.test(tenant)) {
++    throw new UsageError(`非法 --tenant: ${tenant}`);
++  }
++  return { "X-Tenant-ID": tenant, ...extra };
++}
++
+ async function httpJson(
+   method: string,
+   url: string,
+   body?: unknown,
+   timeoutMs = 15000,
++  headers: Dict = {},
+ ): Promise<{ status: number; data: Dict }> {
+   const controller = new AbortController();
+   const timer = setTimeout(() => controller.abort(), timeoutMs);
+   try {
++    const hdrs: Dict = { ...headers };
++    if (body !== undefined) hdrs["Content-Type"] = "application/json";
+     const resp = await fetch(url, {
+       method,
+-      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
++      headers: hdrs,
+       body: body === undefined ? undefined : JSON.stringify(body),
+       signal: controller.signal,
+     });
+@@ -188,9 +200,9 @@
+ async function cmdStatus(args: ParsedArgs): Promise<number> {
+   const hub = normalizeBase(requireFlag(args, "hub"));
+   const format = parseFormat(args);
+-  const health = await httpJson("GET", `${hub}/health`, undefined, 8000);
++  const health = await httpJson("GET", `${hub}/health`, undefined, 8000, tenantHeaders(args));
+   if (health.status >= 500) throw new NetworkError(`Hub /health 返回 HTTP ${health.status}`);
+-  const metrics = await httpJson("GET", `${hub}/api/v1/metrics`, undefined, 8000);
++  const metrics = await httpJson("GET", `${hub}/api/v1/metrics`, undefined, 8000, tenantHeaders(args));
+   if (metrics.status !== 200) throw new NetworkError(`Hub /api/v1/metrics 返回 HTTP ${metrics.status}`);
+ 
+   const h = health.data;
+@@ -244,7 +256,13 @@
+     }
+     body.override_fixes = parsed;
+   }
+-  const { status, data } = await httpJson("POST", `${hub}/api/v1/jobs/${encodeURIComponent(job)}/dlq/replay`, body, 60000);
++  const { status, data } = await httpJson(
++    "POST",
++    `${hub}/api/v1/jobs/${encodeURIComponent(job)}/dlq/replay`,
++    body,
++    60000,
++    tenantHeaders(args),
++  );
+   if (status >= 500) throw new NetworkError(`重放接口返回 HTTP ${status}`);
+   if (status >= 400) {
+     throw new NetworkError(`重放被拒绝 HTTP ${status}: ${JSON.stringify(data.error ?? data)}`);
+@@ -291,9 +309,9 @@
+   }
+ 
+   const issues: string[] = [];
+-  const stateResp = await httpJson("GET", `${hub}/api/v1/jobs/${encodeURIComponent(job)}`);
++  const stateResp = await httpJson("GET", `${hub}/api/v1/jobs/${encodeURIComponent(job)}`, undefined, 15000, tenantHeaders(args));
+   if (stateResp.status !== 200) throw new NetworkError(`作业状态查询失败 HTTP ${stateResp.status}`);
+-  const summaryResp = await httpJson("GET", `${hub}/api/v1/jobs/${encodeURIComponent(job)}/summary`);
++  const summaryResp = await httpJson("GET", `${hub}/api/v1/jobs/${encodeURIComponent(job)}/summary`, undefined, 15000, tenantHeaders(args));
+   if (summaryResp.status !== 200) throw new NetworkError(`作业汇总查询失败 HTTP ${summaryResp.status}`);
+ 
+   const state = stateResp.data;
+@@ -437,11 +455,11 @@
+   if (format !== "ndjson") throw new UsageError("diagnose 仅支持 --format ndjson");
+   const started = Date.now();
+ 
+-  const stateResp = await httpJson("GET", `${hub}/api/v1/jobs/${encodeURIComponent(job)}`);
++  const stateResp = await httpJson("GET", `${hub}/api/v1/jobs/${encodeURIComponent(job)}`, undefined, 15000, tenantHeaders(args));
+   if (stateResp.status !== 200) throw new NetworkError(`作业状态查询失败 HTTP ${stateResp.status}`);
+-  const summaryResp = await httpJson("GET", `${hub}/api/v1/jobs/${encodeURIComponent(job)}/summary`);
++  const summaryResp = await httpJson("GET", `${hub}/api/v1/jobs/${encodeURIComponent(job)}/summary`, undefined, 15000, tenantHeaders(args));
+   if (summaryResp.status !== 200) throw new NetworkError(`作业汇总查询失败 HTTP ${summaryResp.status}`);
+-  const healthResp = await httpJson("GET", `${hub}/health`, undefined, 8000);
++  const healthResp = await httpJson("GET", `${hub}/health`, undefined, 8000, tenantHeaders(args));
+ 
+   const state = stateResp.data;
+   const summary = summaryResp.data;
+@@ -541,7 +559,7 @@
+     const pageLimit = 200;
+     for (;;) {
+       const url = `${hub}/api/v1/jobs/${encodeURIComponent(job)}/dlq?limit=${pageLimit}&offset=${offset}`;
+-      const { status, data } = await httpJson("GET", url);
++      const { status, data } = await httpJson("GET", url, undefined, 15000, tenantHeaders(args));
+       if (status !== 200) throw new NetworkError(`死信分页查询失败 HTTP ${status}`);
+       const items: Dict[] = Array.isArray(data.items) ? data.items : [];
+       for (const item of items) {
+@@ -595,7 +613,7 @@
+         "用法: node cli/sfctl.ts <status|dlq replay|verify|diagnose> [参数]",
+         "  status    --hub URL [--format json|text]",
+         "  dlq replay --hub URL --job ID [--error-code C] [--stage S] [--dry-run] [--fix JSON] [--format json|text]",
+-        "  verify    --hub URL --objectstore URL --job ID [--bucket B] [--sample N] [--full] [--format json|text]",
++        "  verify    --hub URL --objectstore URL --job ID [--bucket B] [--tenant T] [--sample N] [--full] [--format json|text]",
+         "  diagnose  --hub URL --objectstore URL --job ID [--bucket B] --out FILE|- [--format ndjson]",
+       ].join("\n") + "\n",
+     );
+
+--- a/streamforge/parser.py
++++ b/streamforge/parser.py
+@@ -13,12 +13,16 @@
+ import io
+ import json
+ import os
++import re
+ import struct
+ import zlib
+ from pathlib import Path
+ from typing import Any, BinaryIO, Iterable, Iterator
+ 
+ MAGIC = b"SFB1"
++MAGIC2 = b"SFB2"
++DEFAULT_TENANT = "default"
++TENANT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+ HEADER = struct.Struct(">4sBBHHII")  # 18 字节大端固定帧头
+ HEADER_LEN = HEADER.size
+ CRC_LEN = 4
+@@ -155,9 +159,14 @@
+     stats: dict | None = None,
+     start_offset: int = 0,
+ ) -> Iterator[dict]:
+-    """流式解析二进制帧；每次 yield 一条业务帧（``msg_type`` 3 的控制帧被跳过）。
+-
+-    ``start_offset`` 用于故障恢复的字节级断点续传：从该帧边界偏移开始解析，
++    """流式解析二进制帧（``SFB1`` 与 ``SFB2`` 跨版本混合），每次 yield 一条业务帧。
++
++    - ``SFB1``（version=1）：18 字节固定头，偏移 8..9 为保留字段，租户固定 ``default``；
++    - ``SFB2``（version=2）：18 字节固定头后紧接 ``tenant_len`` 字节 UTF-8 租户串；
++    - 任何非法版本/类型/超长/CRC 失败/租户串非法/解压超限/尾帧截断均计入 ``corrupt_frames``
++      并向前重同步至下一处合法帧边界；``msg_type == 3`` 的控制帧计入 ``control_frames``。
++
++    ``start_offset`` 用于故障恢复的字节级断点续传：从该帧边界之后开始解析，
+     因此统计量与偏移量均只覆盖尾部未处理区域（全量统计 = 检查点 + 尾部）。
+     """
+     if stats is not None:
+@@ -181,7 +190,6 @@
+             base = 0
+ 
+     def _read_more() -> bool:
+-        """追加读取一个 chunk；返回是否仍有新数据。"""
+         nonlocal eof
+         if eof:
+             return False
+@@ -200,11 +208,19 @@
+                 base += scan
+                 scan = 0
+ 
+-            idx = buf.find(MAGIC, scan)
++            i1 = buf.find(MAGIC, scan)
++            i2 = buf.find(MAGIC2, scan)
++            if i1 < 0:
++                idx = i2
++            elif i2 < 0:
++                idx = i1
++            else:
++                idx = min(i1, i2)
++
+             if idx < 0:
+                 if eof:
+                     tail = bytes(buf[scan:])
+-                    if tail and len(tail) < len(MAGIC) and MAGIC.startswith(tail):
++                    if tail and len(tail) < len(MAGIC) and (MAGIC.startswith(tail) or MAGIC2.startswith(tail)):
+                         _bump(stats, "corrupt_frames")  # 流尾截断的短魔数前缀
+                     scan = len(buf)
+                     break
+@@ -223,13 +239,29 @@
+                 _read_more()
+                 continue
+ 
+-            magic, version, msg_type, flags, reserved, seq, payload_len = HEADER.unpack_from(buf, pos)
+-            if magic != MAGIC or version != 1 or msg_type not in (1, 2, 3) or payload_len > MAX_PAYLOAD_LEN:
++            magic, version, msg_type, flags, ext, seq, payload_len = HEADER.unpack_from(buf, pos)
++            if magic == MAGIC:
++                version_ok = version == 1
++                tenant_len = 0
++            elif magic == MAGIC2:
++                version_ok = version == 2
++                tenant_len = int(ext)
++            else:  # pragma: no cover - find 已保证命中某个魔数
+                 _bump(stats, "corrupt_frames")
+                 scan = pos + 1
+                 continue
+ 
+-            end = pos + HEADER_LEN + payload_len + CRC_LEN
++            if (
++                not version_ok
++                or msg_type not in (1, 2, 3)
++                or payload_len > MAX_PAYLOAD_LEN
++                or (magic == MAGIC2 and not (1 <= tenant_len <= 64))
++            ):
++                _bump(stats, "corrupt_frames")
++                scan = pos + 1
++                continue
++
++            end = pos + HEADER_LEN + tenant_len + payload_len + CRC_LEN
+             if len(buf) < end:
+                 if eof:
+                     _bump(stats, "corrupt_frames")  # 流尾截断半帧
+@@ -246,7 +278,20 @@
+                 scan = pos + 1
+                 continue
+ 
+-            payload = bytes(buf[pos + HEADER_LEN : end - CRC_LEN])
++            tenant_id = DEFAULT_TENANT
++            if magic == MAGIC2:
++                try:
++                    tenant_id = bytes(buf[pos + HEADER_LEN : pos + HEADER_LEN + tenant_len]).decode("utf-8")
++                except UnicodeDecodeError:
++                    _bump(stats, "corrupt_frames")
++                    scan = pos + 1
++                    continue
++                if not TENANT_RE.match(tenant_id):
++                    _bump(stats, "corrupt_frames")
++                    scan = pos + 1
++                    continue
++
++            payload = bytes(buf[pos + HEADER_LEN + tenant_len : end - CRC_LEN])
+             offset = base + pos
+             _bump(stats, "total_frames")
+             if msg_type == 3:
+@@ -260,16 +305,19 @@
+                 try:
+                     body = _inflate_bounded(payload)
+                 except InflateLimitExceeded:
+-                    # 解压后超出 2MiB 协议上限：计入损坏帧并向后重同步
+                     _bump(stats, "corrupt_frames")
+                     scan = end
+                     continue
+                 except Exception:
+-                    # 压缩负载本身损坏：帧结构合法，产出 parse_error 记录交由下游隔离
+                     inflate_failed = True
+ 
+             _bump(stats, "data_frames")
+             scan = end
++            meta = {
++                "protocol_version": 2 if magic == MAGIC2 else 1,
++                "tenant_id": tenant_id,
++                "flags": int(flags),
++            }
+             if inflate_failed:
+                 yield {
+                     "raw_record": None,
+@@ -278,28 +326,16 @@
+                     "seq": seq,
+                     "msg_type": msg_type,
+                     "parse_error": "ERR_BAD_PAYLOAD",
++                    **meta,
+                 }
+                 continue
+-            yield _build_binary_record(body, payload, offset, seq, msg_type)
++            yield _build_binary_record(body, payload, offset, seq, msg_type, meta)
+     finally:
+         if owned:
+             try:
+                 fh.close()
+             except Exception:
+                 pass
+-
+-
+-def _collect_short_magic_tail(buf: bytes | bytearray, start: int) -> bytes | None:
+-    tail = bytes(buf[start:])
+-    if not tail or len(tail) >= len(MAGIC):
+-        return None
+-    if MAGIC.startswith(tail):
+-        return tail
+-    return None
+-
+-
+-class InflateLimitExceeded(ValueError):
+-    """解压后长度超过协议上限（2,097,152 字节）。"""
+ 
+ 
+ def _inflate_bounded(payload: bytes, limit: int = MAX_INFLATED_LEN) -> bytes:
+@@ -314,7 +350,9 @@
+     return out
+ 
+ 
+-def _build_binary_record(body: bytes, payload: bytes, offset: int, seq: int, msg_type: int) -> dict:
++def _build_binary_record(
++    body: bytes, payload: bytes, offset: int, seq: int, msg_type: int, meta: dict | None = None
++) -> dict:
+     raw_payload = _truncate_text(payload.decode("utf-8", errors="replace"))
+     parse_error: str | None = None
+     try:
+@@ -347,6 +385,7 @@
+         "seq": seq,
+         "msg_type": msg_type,
+         "parse_error": parse_error,
++        **(meta or {}),
+     }
+ 
+ 
+@@ -426,13 +465,6 @@
+                 pass
+ 
+ 
+-def _merge_stats(dst: dict | None, src: dict) -> None:
+-    if dst is None:
+-        return
+-    for k, v in src.items():
+-        dst[k] = int(dst.get(k, 0) or 0) + int(v or 0)
+-
+-
+ def _classify(path: Path) -> str | None:
+     name = path.name.lower()
+     if ".sfb" in name:
+
+--- a/streamforge/server.py
++++ b/streamforge/server.py
+@@ -16,9 +16,11 @@
+ import hashlib
+ import json
+ import os
++import re
+ from pathlib import Path
+ import sys
+ import time
++from collections import deque
+ from typing import Any, Iterable
+ 
+ import aiohttp
+@@ -39,6 +41,8 @@
+     "corrupt_frames",
+     "encoding_fallbacks",
+ )
++TENANT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
++DEFAULT_TENANT = "default"
+ FRAME_STAT_KEYS = ("total_frames", "control_frames", "corrupt_frames", "encoding_fallbacks")
+ PRIORITIES = {"low", "normal", "high"}
+ PRIORITY_ORDER = {"high": 0, "normal": 1, "low": 2}
+@@ -68,6 +72,7 @@
+         self.manager = manager
+         self.session = session
+         self.job_id: str = session["job_id"]
++        self.tenant: str = str(session.get("tenant_id") or DEFAULT_TENANT)
+         self.state_dir = state_dir
+         self.dir = state_dir / "jobs" / self.job_id
+         self.dir.mkdir(parents=True, exist_ok=True)
+@@ -90,7 +95,10 @@
+         self.stats_channel = StatChannel()
+         self.consumed_cursor = 0
+         self.seen_run: set[str] = set()      # 本轮已计数的 event_id（防重跑重复计数）
+-        self.seen_run_cap = 200_000
++        self.seen_run_cap = 300_000
++        # 最近窗口（覆盖尚未落盘的缓冲区），高基数超限后配合 SQLite 索引保持去重正确性
++        self.recent_ids: set[str] = set()
++        self.recent_order: deque[str] = deque(maxlen=8192)
+         self.queue: asyncio.Queue | None = None
+         self._task: asyncio.Task | None = None
+         self._dirty = False
+@@ -108,6 +116,7 @@
+         self.dlq_index = list(raw.get("dlq_index") or [])
+         self.frame_stats = {k: self.counters[k] for k in FRAME_STAT_KEYS}
+         self.seen_run = set(raw.get("seen_run") or [])
++        self.needs_db_check = bool(raw.get("needs_db_check")) or self.needs_db_check
+         self.dlq_replayed = {str(k): int(v) for k, v in (raw.get("dlq_replayed") or {}).items()}
+         self.dlq_resolved = set(raw.get("dlq_resolved") or [])
+         self.dlq_errors = {str(k): list(v) for k, v in (raw.get("dlq_errors") or {}).items()}
+@@ -140,7 +149,9 @@
+                 "dlq_resolved": sorted(self.dlq_resolved),
+                 "dlq_errors": dict(self.dlq_errors),
+                 "seen_run": list(self.seen_run) if len(self.seen_run) <= self.seen_run_cap else [],
++                "needs_db_check": bool(self.needs_db_check),
+             },
++            tenant=self.tenant,
+         )
+ 
+ 
+@@ -180,6 +191,7 @@
+         s = self.session
+         return {
+             "job_id": self.job_id,
++            "tenant_id": self.tenant,
+             "status": s.get("status", "queued"),
+             "sources": list(s.get("sources") or []),
+             "priority": s.get("priority", "normal"),
+@@ -202,6 +214,7 @@
+     def summary(self) -> dict[str, Any]:
+         return {
+             "job_id": self.job_id,
++            "tenant_id": self.tenant,
+             "status": self.status,
+             "conservation": pipeline.conservation(
+                 self.counters["total_records"],
+@@ -264,7 +277,6 @@
+         self.objectstore = objectstore
+         self.jobs: dict[str, Job] = {}
+         self.idem: dict[str, tuple[str, tuple[str, ...]]] = {}
+-        self.semaphore = asyncio.Semaphore(self.max_concurrency)
+         self.queued: list[Job] = []
+         self.running: set[str] = set()
+         self.completed = 0
+@@ -304,7 +316,8 @@
+         return job
+ 
+     async def recover(self) -> None:
+-        """扫描 state_dir 中未完成作业，自动重新排队（断点续跑）。"""
++        """扫描 state_dir：全部历史作业原地升级并挂载（含 Stage 1 老库），
++        ``queued`` / ``running`` 的在途作业自动重新排队续跑。"""
+         root = self.state_dir / "jobs"
+         if not root.is_dir():
+             return
+@@ -319,20 +332,26 @@
+                 session = json.loads(sp.read_text(encoding="utf-8"))
+             except Exception:
+                 continue
+-            if session.get("status") in ("queued", "running"):
+-                session["status"] = "queued"
+-                job = self.load_job(session)
+-                job.load_state()
+-                ok = await self._verify_checkpoint(job)
+-                if not ok:
+-                    job.store.clear_job(job.job_id)
+-                    job.counters = {k: 0 for k in COUNTER_KEYS}
+-                    job.aggregates = {}
+-                    job.sink_objects = []
+-                    job.skip_before = {}
+-                    job.persist_state()
++            # Stage 1 → Stage 2 老库在线无损升级：就地补齐租户与 schema 版本，不删任何历史数据
++            session.setdefault("tenant_id", DEFAULT_TENANT)
++            session["schema_version"] = max(int(session.get("schema_version", 1) or 1), 2)
++            was_unfinished = session.get("status") in ("queued", "running")
++            job = self.load_job(session)
++            job.load_state()
++            if not was_unfinished:
+                 job.save()
+-                pending.append(job)
++                continue
++            session["status"] = "queued"
++            ok = await self._verify_checkpoint(job)
++            if not ok:
++                job.store.clear_job(job.job_id)
++                job.counters = {k: 0 for k in COUNTER_KEYS}
++                job.aggregates = {}
++                job.sink_objects = []
++                job.skip_before = {}
++                job.persist_state()
++            job.save()
++            pending.append(job)
+         for job in pending:
+             self.enqueue(job)
+ 
+@@ -457,6 +476,12 @@
+                 processed += 1
+                 self.stages["clean_dedup"]["processed"] += 1
+                 self.stages["clean_dedup"]["inflight"] = queue.qsize()
++                if len(job.seen_run) > job.seen_run_cap and not job.needs_db_check:
++                    # 高基数降级：先落盘（缓冲区清空且全部进索引），再转为 SQLite 精确去重
++                    if buffer:
++                        await self._flush_sink(job, buffer)
++                    job.seen_run.clear()
++                    job.needs_db_check = True
+                 if len(buffer) >= SINK_BATCH:
+                     await self._flush_sink(job, buffer)
+                 if len(pending_dlq) >= SINK_BATCH:
+@@ -501,7 +526,8 @@
+                 pending_dlq=pending_dlq,
+             )
+             return
+-        record, err_code, err_msg = pipeline.clean_record(item.get("raw_record") or {})
++        raw_record = item.get("raw_record") or {}
++        record, err_code, err_msg = pipeline.clean_record(raw_record)
+         if record is None:
+             await self._record_dlq(
+                 job,
+@@ -515,15 +541,22 @@
+                 pending_dlq=pending_dlq,
+             )
+             return
++        record["tenant_id"] = _record_tenant(job, item, raw_record)
+         event_id = record["event_id"]
+         # 全新作业的已见集合覆盖全部已落盘 event_id，无需逐条回查数据库；
+         # 断点续跑的作业需回查持久化去重索引（覆盖检查点之前的记录）。
+-        if event_id in job.seen_run or (job.needs_db_check and job.store.has_event(job.job_id, event_id)):
++        if (
++            event_id in job.seen_run
++            or event_id in job.recent_ids
++            or (job.needs_db_check and job.store.has_event(job.job_id, event_id))
++        ):
+             job.counters["duplicate_records"] += 1
+             return
+-        if len(job.seen_run) > job.seen_run_cap:
+-            job.seen_run.clear()
+         job.seen_run.add(event_id)
++        job.recent_order.append(event_id)
++        job.recent_ids.add(event_id)
++        if len(job.recent_ids) > job.recent_order.maxlen * 2:
++            job.recent_ids = set(job.recent_order)
+         job.counters["valid_records"] += 1
+         pipeline.aggregate_update(job.aggregates, record)
+         buffer.append(record)
+@@ -768,7 +801,19 @@
+ 
+     # ---------- 缓存键（版本化，杜绝旧值回填） ----------
+     def cache_key(self, job: Job, kind: str) -> str:
+-        return f"sf:{kind}:{job.job_id}:v{job.revision}"
++        return f"sf:{job.tenant}:{kind}:{job.job_id}:v{job.revision}"
++
++
++def _record_tenant(job: "Job", item: dict[str, Any], raw_record: dict[str, Any]) -> str:
++    """洁净记录租户归属：SFB2 帧头优先，其次原始记录字段，最后回落到作业租户。"""
++    if item.get("protocol_version") == 2:
++        frame_tenant = str(item.get("tenant_id") or "")
++        if TENANT_RE.match(frame_tenant):
++            return frame_tenant
++    raw_tenant = raw_record.get("tenant_id")
++    if isinstance(raw_tenant, str) and TENANT_RE.match(raw_tenant.strip()):
++        return raw_tenant.strip()
++    return job.tenant
+ 
+ 
+ def _next_or_none(iterator: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
+@@ -799,6 +844,22 @@
+ # --------------------------------------------------------------------------------------
+ # HTTP 层
+ # --------------------------------------------------------------------------------------
++def resolve_tenant(req: web.Request, body: dict[str, Any] | None) -> tuple[str, web.Response | None]:
++    """解析并校验租户标识：请求头 X-Tenant-ID 与请求体 tenant_id 必须一致且格式合法。"""
++    header_tenant = (req.headers.get("X-Tenant-ID") or "").strip()
++    body_tenant = ""
++    if isinstance(body, dict) and body.get("tenant_id") is not None:
++        if not isinstance(body.get("tenant_id"), str):
++            return "", error_body("ERR_INVALID_TENANT", "tenant_id must be a string", 422)
++        body_tenant = body["tenant_id"].strip()
++    if header_tenant and body_tenant and header_tenant != body_tenant:
++        return "", error_body("ERR_TENANT_MISMATCH", "X-Tenant-ID conflicts with body tenant_id", 422)
++    tenant = header_tenant or body_tenant or DEFAULT_TENANT
++    if not TENANT_RE.match(tenant):
++        return "", error_body("ERR_INVALID_TENANT", "tenant_id must match ^[A-Za-z0-9._-]{1,64}$", 422)
++    return tenant, None
++
++
+ class Hub:
+     def __init__(self, manager: JobManager, cache: CacheClient, broker: BrokerClient, os_client: ObjectStoreClient, bucket: str) -> None:
+         self.m = manager
+@@ -869,6 +930,9 @@
+             return error_body("ERR_INVALID_JSON", "request body must be valid JSON", 400)
+         if not isinstance(body, dict):
+             return error_body("ERR_INVALID_BODY", "request body must be a JSON object", 422)
++        tenant, tenant_err = resolve_tenant(req, body)
++        if tenant_err is not None:
++            return tenant_err
+         sources = body.get("sources")
+         if not isinstance(sources, list) or not sources or not all(isinstance(s, str) and s.strip() for s in sources):
+             return error_body("ERR_INVALID_SOURCES", "sources must be a non-empty list of paths", 422)
+@@ -891,11 +955,14 @@
+ 
+         existing = self.m.jobs.get(job_id)
+         if existing is not None:
++            if existing.tenant != tenant:
++                # 严禁泄露他人租户作业：既不返回内容，也不透露其来源
++                return error_body("ERR_TENANT_FORBIDDEN", "job_id belongs to another tenant", 403)
+             if tuple(sorted(existing.session.get("sources") or [])) != sources_key:
+                 return error_body("ERR_JOB_CONFLICT", "job_id already exists with different sources", 409)
+             return web.json_response(existing.view(), status=200)
+         if idem_key:
+-            prior = self.m.idem.get(idem_key)
++            prior = self.m.idem.get((tenant, idem_key))
+             if prior is not None:
+                 prior_job_id, prior_sources = prior
+                 if prior_sources != sources_key:
+@@ -916,7 +983,7 @@
+             resp.headers["Retry-After"] = "1"
+             return resp
+ 
+-        session = new_session(job_id, list(sources))
++        session = new_session(job_id, list(sources), tenant)
+         session["priority"] = priority
+         session["max_concurrency"] = int(mc)
+         session["created_at"] = utc_now()
+@@ -924,21 +991,34 @@
+         job = self.m.load_job(session)
+         job.save()
+         if idem_key:
+-            self.m.idem[idem_key] = (job_id, sources_key)
++            self.m.idem[(tenant, idem_key)] = (job_id, sources_key)
+         self.m.enqueue(job)
+         return web.json_response(
+-            {"job_id": job_id, "status": "queued", "sources": list(sources), "created_at": session["created_at"]},
++            {
++                "job_id": job_id,
++                "tenant_id": tenant,
++                "status": "queued",
++                "sources": list(sources),
++                "created_at": session["created_at"],
++            },
+             status=202,
+         )
+ 
+-    def _job_or_404(self, job_id: str) -> Job | web.Response:
++    def _job_or_404(self, req: web.Request) -> Job | web.Response:
++        """按调用方租户做越权隔离：他人租户作业一律 403，不存在一律 404。"""
++        job_id = req.match_info["job_id"]
++        tenant, tenant_err = resolve_tenant(req, None)
++        if tenant_err is not None:
++            return tenant_err
+         job = self.m.jobs.get(job_id)
+         if job is None:
+             return error_body("ERR_JOB_NOT_FOUND", f"job not found: {job_id}", 404)
++        if job.tenant != tenant:
++            return error_body("ERR_TENANT_FORBIDDEN", "job belongs to another tenant", 403)
+         return job
+ 
+     async def get_job(self, req: web.Request) -> web.Response:
+-        job = self._job_or_404(req.match_info["job_id"])
++        job = self._job_or_404(req)
+         if isinstance(job, web.Response):
+             return job
+         key = self.m.cache_key(job, "job")
+@@ -953,7 +1033,7 @@
+         return web.json_response(view)
+ 
+     async def get_summary(self, req: web.Request) -> web.Response:
+-        job = self._job_or_404(req.match_info["job_id"])
++        job = self._job_or_404(req)
+         if isinstance(job, web.Response):
+             return job
+         key = self.m.cache_key(job, "summary")
+@@ -974,15 +1054,24 @@
+             offset = max(0, int(req.query.get("offset", "0")))
+         except ValueError:
+             return error_body("ERR_INVALID_PAGINATION", "limit/offset must be integers", 400)
+-        jobs = [j for j in self.m.jobs.values() if not status or j.status == status]
++        tenant, tenant_err = resolve_tenant(req, None)
++        if tenant_err is not None:
++            return tenant_err
++        jobs = [j for j in self.m.jobs.values() if j.tenant == tenant and (not status or j.status == status)]
+         jobs.sort(key=lambda j: str(j.session.get("created_at") or ""), reverse=True)
+         page = jobs[offset : offset + limit]
+         return web.json_response(
+-            {"total": len(jobs), "offset": offset, "limit": limit, "items": [j.view() for j in page]}
++            {
++                "tenant_id": tenant,
++                "total": len(jobs),
++                "offset": offset,
++                "limit": limit,
++                "items": [j.view() for j in page],
++            }
+         )
+ 
+     async def list_dlq(self, req: web.Request) -> web.Response:
+-        job = self._job_or_404(req.match_info["job_id"])
++        job = self._job_or_404(req)
+         if isinstance(job, web.Response):
+             return job
+         error_code = req.query.get("error_code")
+@@ -1001,7 +1090,7 @@
+         return web.json_response({"job_id": job.job_id, "total": len(rows), "offset": offset, "limit": limit, "items": page})
+ 
+     async def replay(self, req: web.Request) -> web.Response:
+-        job = self._job_or_404(req.match_info["job_id"])
++        job = self._job_or_404(req)
+         if isinstance(job, web.Response):
+             return job
+         try:
+@@ -1018,7 +1107,7 @@
+         return web.json_response(result, status=200)
+ 
+     async def resume(self, req: web.Request) -> web.Response:
+-        job = self._job_or_404(req.match_info["job_id"])
++        job = self._job_or_404(req)
+         if isinstance(job, web.Response):
+             return job
+         if job.status in ("completed", "failed"):
+
+--- a/streamforge/store.py
++++ b/streamforge/store.py
+@@ -28,9 +28,18 @@
+ );
+ CREATE TABLE IF NOT EXISTS job_state (
+     job_id TEXT PRIMARY KEY,
+-    payload TEXT NOT NULL
++    payload TEXT NOT NULL,
++    tenant TEXT
+ );
+ """
++
++SCHEMA_VERSION = 2
++
++# Stage 1 → Stage 2 在线无损升级：只增列/增索引，绝不删表删数据
++MIGRATIONS = (
++    ("ALTER TABLE job_state ADD COLUMN tenant TEXT", "job_state"),
++    ("CREATE INDEX IF NOT EXISTS idx_job_state_tenant ON job_state(tenant)", "idx_job_state_tenant"),
++)
+ 
+ 
+ def atomic_write_json(path: Path, payload: dict[str, Any], *, durable: bool = True) -> None:
+@@ -60,7 +69,35 @@
+         self.conn.execute("PRAGMA journal_mode=WAL")
+         self.conn.execute("PRAGMA synchronous=NORMAL")
+         self.conn.executescript(SCHEMA)
++        self._migrate()
+         self._tx = 0
++
++    def _columns(self, table: str) -> set[str]:
++        try:
++            return {str(r[1]) for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
++        except sqlite3.Error:
++            return set()
++
++    def _migrate(self) -> None:
++        """原地增量升级存储结构（幂等）：补列、补索引、记录 schema 版本。"""
++        for stmt, table in MIGRATIONS:
++            if stmt.startswith("ALTER TABLE"):
++                col = stmt.rsplit(" ", 1)[-1]
++                if col in self._columns(table):
++                    continue
++            try:
++                self.conn.execute(stmt)
++            except sqlite3.Error:
++                continue
++        try:
++            self.conn.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
++        except sqlite3.Error:
++            pass
++        # Stage 1 遗留状态一律归属 default 租户（只填补空值，不覆盖已有归属）
++        try:
++            self.conn.execute("UPDATE job_state SET tenant='default' WHERE tenant IS NULL OR tenant=''")
++        except sqlite3.Error:
++            pass
+ 
+     # ---------- 事务 ----------
+     @contextmanager
+@@ -101,13 +138,6 @@
+         ).fetchone()
+         return row is not None
+ 
+-    # ---------- 死信索引 ----------
+-    def mark_dlq(self, job_id: str, dlq_id: str) -> bool:
+-        cur = self.conn.execute(
+-            "INSERT OR IGNORE INTO dlq_seen(job_id, dlq_id) VALUES(?, ?)", (job_id, dlq_id)
+-        )
+-        return cur.rowcount == 1
+-
+     # ---------- 源偏移进度（断点续跑） ----------
+     def set_progress(self, job_id: str, source_file: str, offset: int) -> None:
+         self.conn.execute(
+@@ -123,11 +153,11 @@
+         return {str(sf): int(off) for sf, off in rows}
+ 
+     # ---------- 作业状态快照（与去重/进度同事务，检查点原子） ----------
+-    def put_state(self, job_id: str, payload: dict[str, Any]) -> None:
++    def put_state(self, job_id: str, payload: dict[str, Any], tenant: str = "default") -> None:
+         self.conn.execute(
+-            "INSERT INTO job_state(job_id, payload) VALUES(?, ?) "
+-            "ON CONFLICT(job_id) DO UPDATE SET payload=excluded.payload",
+-            (job_id, json.dumps(payload, ensure_ascii=False)),
++            "INSERT INTO job_state(job_id, payload, tenant) VALUES(?, ?, ?) "
++            "ON CONFLICT(job_id) DO UPDATE SET payload=excluded.payload, tenant=excluded.tenant",
++            (job_id, json.dumps(payload, ensure_ascii=False), tenant),
+         )
+ 
+     def get_state(self, job_id: str) -> dict[str, Any] | None:
+@@ -145,11 +175,6 @@
+         self.conn.execute("DELETE FROM progress WHERE job_id=?", (job_id,))
+         self.conn.execute("DELETE FROM job_state WHERE job_id=?", (job_id,))
+ 
+-    def counts(self, job_id: str) -> tuple[int, int]:
+-        ev = self.conn.execute("SELECT COUNT(*) FROM events WHERE job_id=?", (job_id,)).fetchone()[0]
+-        dl = self.conn.execute("SELECT COUNT(*) FROM dlq_seen WHERE job_id=?", (job_id,)).fetchone()[0]
+-        return int(ev), int(dl)
+-
+     def close(self) -> None:
+         try:
+             self.commit()
+@@ -161,10 +186,11 @@
+             pass
+ 
+ 
+-def new_session(job_id: str, sources: list[str]) -> dict[str, Any]:
++def new_session(job_id: str, sources: list[str], tenant_id: str = "default") -> dict[str, Any]:
+     return {
+-        "schema_version": 1,
++        "schema_version": 2,
+         "job_id": job_id,
++        "tenant_id": tenant_id,
+         "sources": sources,
+         "status": "queued",
+         "revision": 0,
