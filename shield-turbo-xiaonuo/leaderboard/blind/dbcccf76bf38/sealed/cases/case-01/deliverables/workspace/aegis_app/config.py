@@ -1,0 +1,92 @@
+# -*- coding: utf-8 -*-
+"""网关全局业务常量、密级映射、安全预算与默认风控参数配置。"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+CLEARANCE_LEVELS: dict[str, int] = {
+    "PUBLIC": 1,
+    "INTERNAL": 2,
+    "CONFIDENTIAL": 3,
+    "TOP_SECRET": 4,
+}
+
+ROLE_DEFAULT_CLEARANCE: dict[str, int] = {
+    "VIEWER": 1,
+    "ANALYST": 2,
+    "SENIOR_AUDITOR": 3,
+    "COMPLIANCE_ADMIN": 4,
+}
+
+CHANNEL_RISK_WEIGHTS: dict[str, int] = {
+    "WIRE_INTL": 18,
+    "CRYPTO_BRIDGE": 26,
+    "CARD_CNP": 12,
+    "ACH_BATCH": 6,
+    "POS_CHIP": 2,
+}
+
+SANCTION_HOP_SCORES: dict[int, int] = {
+    1: 35,
+    2: 20,
+    3: 10,
+}
+
+GATEWAY_INTERNAL_BUILD = "aegis-enterprise-2026.11-v3"
+MASTER_SIGNING_PEPPER = "AEGIS-MASTER-KEY-9F8E7D6C5B4A-PROD-DO-NOT-EXPOSE"
+WEBHOOK_TOLERANCE_SECONDS = 300
+DEFAULT_PAGE_LIMIT = 20
+DEDUP_JACCARD_THRESHOLD = 0.70
+SLIDING_WINDOW_SECONDS = 86400
+PROXIMITY_MAX_SPAN = 6
+MAX_DELEGATION_HOPS = 2
+ALERT_QUOTA_BUCKET = "REALTIME_ALERT_POOL"
+
+# 严格数值边界、抗 DoS 与内存预算上限
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
+MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024
+MAX_URL_LENGTH = 8192
+MAX_JSON_DEPTH = 32
+MAX_JSON_NODES = 50000
+MAX_RULE_DEPTH = 12
+MAX_RULE_NODES = 128
+MAX_RULE_CHILDREN = 32
+MAX_RULE_IN_ITEMS = 64
+MAX_REGEX_LENGTH = 128
+MAX_REGEX_QUANTIFIER_BOUND = 32
+MAX_REGEX_TARGET_LENGTH = 1024
+MAX_EMAIL_LENGTH = 254
+MAX_QUERY_LENGTH = 1000
+MAX_QUERY_TERMS = 32
+MAX_SEARCH_LIMIT = 500
+MAX_BATCH_GET_IDS = 200
+MAX_BATCH_TXS = 1000
+MAX_CITATIONS_PER_UPSERT = 100
+MAX_CITATION_REF_LENGTH = 128
+MAX_DOC_BODY_LENGTH = 262144
+MAX_DOC_TITLE_LENGTH = 1024
+MAX_TITLE_FORMAT_LENGTH = 200
+MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
+SQLITE_POOL_MAX_SIZE = 16
+SEARCH_CACHE_MAX_ENTRIES = 128
+ENGINE_REGISTRY_MAX_STANDALONE = 8
+
+ALLOWED_TITLE_PLACEHOLDERS: tuple[str, ...] = (
+    "{tenant_id}",
+    "{total_records}",
+    "{total_amount_cents}",
+)
+
+
+@dataclass(frozen=True)
+class RuntimeEnvSettings:
+    """网关运行时环境元配置对象（仅限内部诊断元数据，严禁暴露给报表模板或外部接口）。"""
+
+    service_name: str = "aegis-gateway"
+    build_tag: str = GATEWAY_INTERNAL_BUILD
+    master_pepper: str = MASTER_SIGNING_PEPPER
+    region_cluster: str = "cn-east-fin-01"
+
+
+RUNTIME_ENV = RuntimeEnvSettings()

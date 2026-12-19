@@ -1,0 +1,1392 @@
+--- a/cli/sfctl.ts
++++ b/cli/sfctl.ts
+@@ -15,6 +15,8 @@
+ const EXIT_DEGRADED = 3;
+ const EXIT_NETWORK = 4;
+ const EXIT_INCONSISTENT = 5;
++
++const TENANT_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+ 
+ class CliError extends Error {
+   exitCode: number;
+@@ -206,6 +208,17 @@
+     throw new CliError(EXIT_USAGE, `invalid --format '${fmt}', expected one of: ${allowed.join(", ")}`);
+   }
+   return fmt;
++}
++
++function parseTenantOption(opts: ParsedOptions): string {
++  const raw = opts.values.get("--tenant");
++  if (raw === undefined) {
++    return "default";
++  }
++  if (!TENANT_ID_RE.test(raw)) {
++    throw new CliError(EXIT_USAGE, `invalid --tenant '${raw}', must match ^[A-Za-z0-9._-]{1,64}$`);
++  }
++  return raw;
+ }
+ 
+ function encodeObjectKey(key: string): string {
+@@ -340,13 +353,15 @@
+ // ------------------- Subcommand: status -------------------
+ 
+ async function cmdStatus(argv: string[]): Promise<number> {
+-  const opts = parseOptions(argv, new Set(["--hub", "--format"]), new Set());
++  const opts = parseOptions(argv, new Set(["--hub", "--format", "--tenant"]), new Set());
+   const hubUrl = validateUrl(requireOption(opts, "--hub"), "--hub");
+   const format = validateFormat(opts.values.get("--format"), ["json", "text"], "text");
++  const tenantId = parseTenantOption(opts);
++  const tenantHeaders = { "X-Tenant-ID": tenantId };
+ 
+   const [health, metrics] = await Promise.all([
+-    fetchJson<HealthResponse>(`${hubUrl}/health`),
+-    fetchJson<MetricsResponse>(`${hubUrl}/api/v1/metrics`),
++    fetchJson<HealthResponse>(`${hubUrl}/health`, { headers: tenantHeaders }),
++    fetchJson<MetricsResponse>(`${hubUrl}/api/v1/metrics`, { headers: tenantHeaders }),
+   ]);
+ 
+   let healthy = health.status === "ok";
+@@ -383,11 +398,12 @@
+ async function cmdDlqReplay(argv: string[]): Promise<number> {
+   const opts = parseOptions(
+     argv,
+-    new Set(["--hub", "--job", "--error-code", "--stage", "--fix", "--dlq-ids", "--format"]),
++    new Set(["--hub", "--job", "--tenant", "--error-code", "--stage", "--fix", "--dlq-ids", "--format"]),
+     new Set(["--dry-run"]),
+   );
+   const hubUrl = validateUrl(requireOption(opts, "--hub"), "--hub");
+   const jobId = requireOption(opts, "--job");
++  const tenantId = parseTenantOption(opts);
+   const format = validateFormat(opts.values.get("--format"), ["json", "text"], "json");
+ 
+   const payload: Record<string, unknown> = {
+@@ -437,6 +453,7 @@
+   const result = await fetchJson<Record<string, unknown>>(url, {
+     method: "POST",
+     body: payload,
++    headers: { "X-Tenant-ID": tenantId },
+     timeoutMs: 30000,
+   });
+ 
+@@ -457,12 +474,14 @@
+ async function cmdVerify(argv: string[]): Promise<number> {
+   const opts = parseOptions(
+     argv,
+-    new Set(["--hub", "--objectstore", "--job", "--bucket", "--sample", "--format"]),
++    new Set(["--hub", "--objectstore", "--job", "--tenant", "--bucket", "--sample", "--format"]),
+     new Set(["--full"]),
+   );
+   const hubUrl = validateUrl(requireOption(opts, "--hub"), "--hub");
+   const osUrl = validateUrl(requireOption(opts, "--objectstore"), "--objectstore");
+   const jobId = requireOption(opts, "--job");
++  const tenantId = parseTenantOption(opts);
++  const tenantHeaders = { "X-Tenant-ID": tenantId };
+   const bucket = (opts.values.get("--bucket") ?? "streamforge").trim();
+   if (!bucket) {
+     throw new CliError(EXIT_USAGE, "--bucket cannot be empty");
+@@ -486,8 +505,12 @@
+   }
+ 
+   const [job, summary] = await Promise.all([
+-    fetchJson<JobResponse>(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`),
+-    fetchJson<SummaryResponse>(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}/summary`),
++    fetchJson<JobResponse>(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`, {
++      headers: tenantHeaders,
++    }),
++    fetchJson<SummaryResponse>(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}/summary`, {
++      headers: tenantHeaders,
++    }),
+   ]);
+ 
+   const issues: string[] = [];
+@@ -672,12 +695,14 @@
+ async function cmdDiagnose(argv: string[]): Promise<number> {
+   const opts = parseOptions(
+     argv,
+-    new Set(["--hub", "--objectstore", "--job", "--bucket", "--out", "--format"]),
++    new Set(["--hub", "--objectstore", "--job", "--tenant", "--bucket", "--out", "--format"]),
+     new Set(),
+   );
+   const hubUrl = validateUrl(requireOption(opts, "--hub"), "--hub");
+   const osUrl = validateUrl(requireOption(opts, "--objectstore"), "--objectstore");
+   const jobId = requireOption(opts, "--job");
++  const tenantId = parseTenantOption(opts);
++  const tenantHeaders = { "X-Tenant-ID": tenantId };
+   const outTarget = requireOption(opts, "--out");
+   const bucket = (opts.values.get("--bucket") ?? "streamforge").trim();
+   if (!bucket) {
+@@ -687,9 +712,13 @@
+ 
+   const startMs = performance.now();
+   const [health, job, summary] = await Promise.all([
+-    fetchJson<HealthResponse>(`${hubUrl}/health`),
+-    fetchJson<JobResponse>(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`),
+-    fetchJson<SummaryResponse>(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}/summary`),
++    fetchJson<HealthResponse>(`${hubUrl}/health`, { headers: tenantHeaders }),
++    fetchJson<JobResponse>(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`, {
++      headers: tenantHeaders,
++    }),
++    fetchJson<SummaryResponse>(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}/summary`, {
++      headers: tenantHeaders,
++    }),
+   ]);
+ 
+   let outStream: Writable;
+@@ -743,6 +772,7 @@
+     while (true) {
+       const dlqPage = await fetchJson<DlqListResponse>(
+         `${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}/dlq?limit=${pageLimit}&offset=${dlqOffset}`,
++        { headers: tenantHeaders },
+       );
+       const items = Array.isArray(dlqPage.items) ? dlqPage.items : [];
+       for (const item of items) {
+
+--- a/streamforge/parser.py
++++ b/streamforge/parser.py
+@@ -1,16 +1,18 @@
+ # -*- coding: utf-8 -*-
+-"""模块一：协议解析与大文件流式摄取（支持 .sfb 二进制帧流、混合编码文本日志与多源目录展开）。"""
++"""模块一：协议解析与大文件流式摄取（支持 SFB1/SFB2 跨版本混合二进制帧流、混合编码文本日志与多源目录展开）。"""
+ from __future__ import annotations
+ 
+ import gzip
+ import io
+ import json
+ from pathlib import Path
++import re
+ import struct
+ from typing import BinaryIO, Iterator
+ import zlib
+ 
+ SFB1_MAGIC = b"SFB1"
++SFB2_MAGIC = b"SFB2"
+ HEADER_STRUCT = struct.Struct(">4sBBHHII")
+ HEADER_SIZE = HEADER_STRUCT.size  # 18 bytes
+ CRC_STRUCT = struct.Struct(">I")
+@@ -18,16 +20,26 @@
+ 
+ MAX_PAYLOAD_LEN = 65536
+ MAX_DECOMPRESSED_LEN = 2_097_152  # 2 MiB
++MAX_TENANT_LEN = 64
+ FLAG_GZIP = 0x0001
++FLAG_HIGH_PRIORITY = 0x0002
+ MAX_RAW_PAYLOAD_CHARS = 1024
+ 
++DEFAULT_TENANT = "default"
++TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
++
+ TEXT_EXTENSIONS = frozenset({".log", ".txt", ".ndjson"})
+ 
++# SFB1 与 SFB2 共享相同 1..3 字节前缀
+ _MAGIC_PREFIXES = (b"SFB", b"SF", b"S")
+ 
+ 
+ class DecompressLimitExceeded(Exception):
+     """单帧 gzip 解压后字节数超出协议上限。"""
++
++
++def is_valid_tenant_id(value: str) -> bool:
++    return isinstance(value, str) and bool(TENANT_ID_RE.match(value))
+ 
+ 
+ def _bounded_gzip_decompress(data: bytes, max_bytes: int = MAX_DECOMPRESSED_LEN) -> bytes:
+@@ -127,8 +139,19 @@
+     return None, "ERR_BAD_PAYLOAD"
+ 
+ 
++def _find_next_magic(buf: bytearray, pos: int) -> int:
++    """在 buf[pos:] 中查找最早出现的 SFB1 或 SFB2 魔数起点，未找到返回 -1。"""
++    i1 = buf.find(SFB1_MAGIC, pos)
++    i2 = buf.find(SFB2_MAGIC, pos)
++    if i1 == -1:
++        return i2
++    if i2 == -1:
++        return i1
++    return i1 if i1 < i2 else i2
++
++
+ def _trailing_magic_prefix_len(buf: bytearray, pos: int) -> int:
+-    """计算 buf[pos:] 末尾与魔数前缀匹配的最长字节数（0..3）。"""
++    """计算 buf[pos:] 末尾与魔数前缀（S/SF/SFB）匹配的最长字节数（0..3）。"""
+     rem = len(buf) - pos
+     if rem <= 0:
+         return 0
+@@ -146,11 +169,7 @@
+     start_offset: int = 0,
+     cursor_state: dict | None = None,
+ ) -> Iterator[dict]:
+-    """带字节偏移游标追踪的流式二进制帧解析器（供断点续传与公开接口共用）。
+-
+-    cursor_state 若不为 None，会在每次 yield 前后以及 EOF 时更新：
+-    - next_offset: 已安全消费到的绝对字节偏移（可用于下次 seek 精确续传）
+-    """
++    """带字节偏移游标追踪的跨版本（SFB1/SFB2）流式二进制帧解析器。"""
+     if chunk_size <= 0:
+         chunk_size = 65536
+ 
+@@ -200,7 +219,7 @@
+ 
+     try:
+         while True:
+-            idx = buf.find(SFB1_MAGIC, pos)
++            idx = _find_next_magic(buf, pos)
+             if idx == -1:
+                 keep = _trailing_magic_prefix_len(buf, pos)
+                 advance_to = len(buf) - keep
+@@ -210,7 +229,7 @@
+                     cursor_state["next_offset"] = stream_offset + pos
+ 
+                 if eof:
+-                    # 若流尾残留短魔数前缀（S / SF / SFB），且不是已计数截断帧的重同步残留，则记为截断损坏帧
++                    # 流尾残留短魔数前缀（S / SF / SFB）且非已计数截断帧重同步残留，计入损坏帧
+                     if keep > 0 and not in_eof_truncation_resync:
+                         if stats is not None:
+                             stats["corrupt_frames"] += 1
+@@ -227,10 +246,9 @@
+                     buf.extend(chunk)
+                 continue
+ 
+-            # 找到魔数候选起点 idx，跳过前面的帧间/起始噪声字节
++            # 找到 SFB1/SFB2 魔数候选起点，跳过帧间/起始噪声
+             pos = idx
+             if not _fill_at_least(HEADER_SIZE):
+-                # EOF 前不足 18 字节：流尾截断半帧
+                 if stats is not None:
+                     stats["corrupt_frames"] += 1
+                 in_eof_truncation_resync = True
+@@ -239,8 +257,36 @@
+                     cursor_state["next_offset"] = stream_offset + pos
+                 continue
+ 
+-            magic, version, msg_type, flags, _reserved, seq, payload_len = HEADER_STRUCT.unpack_from(buf, pos)
+-            if magic != SFB1_MAGIC or version != 1 or msg_type not in (1, 2, 3) or payload_len > MAX_PAYLOAD_LEN:
++            magic, version, msg_type, flags, ext_field, seq, payload_len = HEADER_STRUCT.unpack_from(buf, pos)
++
++            # 校验固定帧头（区分 SFB1 与 SFB2）
++            if magic == SFB1_MAGIC:
++                if version != 1 or msg_type not in (1, 2, 3) or payload_len > MAX_PAYLOAD_LEN:
++                    if stats is not None:
++                        stats["corrupt_frames"] += 1
++                    pos += 1
++                    if cursor_state is not None:
++                        cursor_state["next_offset"] = stream_offset + pos
++                    continue
++                tenant_len = 0
++                proto_version = 1
++            elif magic == SFB2_MAGIC:
++                tenant_len = ext_field
++                if (
++                    version != 2
++                    or msg_type not in (1, 2, 3)
++                    or tenant_len < 1
++                    or tenant_len > MAX_TENANT_LEN
++                    or payload_len > MAX_PAYLOAD_LEN
++                ):
++                    if stats is not None:
++                        stats["corrupt_frames"] += 1
++                    pos += 1
++                    if cursor_state is not None:
++                        cursor_state["next_offset"] = stream_offset + pos
++                    continue
++                proto_version = 2
++            else:
+                 if stats is not None:
+                     stats["corrupt_frames"] += 1
+                 pos += 1
+@@ -248,9 +294,8 @@
+                     cursor_state["next_offset"] = stream_offset + pos
+                 continue
+ 
+-            frame_len = HEADER_SIZE + payload_len + CRC_SIZE
++            frame_len = HEADER_SIZE + tenant_len + payload_len + CRC_SIZE
+             if not _fill_at_least(frame_len):
+-                # EOF 前截断半帧
+                 if stats is not None:
+                     stats["corrupt_frames"] += 1
+                 in_eof_truncation_resync = True
+@@ -259,9 +304,11 @@
+                     cursor_state["next_offset"] = stream_offset + pos
+                 continue
+ 
+-            # 注意：_fill_at_least 可能触发了 _compact()，因此必须使用当前 pos（不再使用旧 idx）
++            # _fill_at_least 可能触发 _compact()，必须基于当前 pos 切片
+             frame_start_abs = stream_offset + pos
+-            payload_end = pos + HEADER_SIZE + payload_len
++            tenant_start = pos + HEADER_SIZE
++            payload_start = tenant_start + tenant_len
++            payload_end = payload_start + payload_len
+             expected_crc = CRC_STRUCT.unpack_from(buf, payload_end)[0]
+             actual_crc = zlib.crc32(memoryview(buf)[pos:payload_end]) & 0xFFFFFFFF
+             if actual_crc != expected_crc:
+@@ -272,10 +319,32 @@
+                     cursor_state["next_offset"] = stream_offset + pos
+                 continue
+ 
+-            # 完整帧头与 CRC32 均校验通过
++            # CRC32 校验通过：帧边界已确定
+             in_eof_truncation_resync = False
+-            raw_payload_bytes = bytes(memoryview(buf)[pos + HEADER_SIZE : payload_end])
+             frame_end_pos = payload_end + CRC_SIZE
++
++            if proto_version == 2:
++                tenant_bytes = bytes(memoryview(buf)[tenant_start:payload_start])
++                try:
++                    tenant_id = tenant_bytes.decode("utf-8")
++                except UnicodeDecodeError:
++                    if stats is not None:
++                        stats["corrupt_frames"] += 1
++                    pos = frame_end_pos
++                    if cursor_state is not None:
++                        cursor_state["next_offset"] = stream_offset + pos
++                    continue
++                if not TENANT_ID_RE.match(tenant_id):
++                    if stats is not None:
++                        stats["corrupt_frames"] += 1
++                    pos = frame_end_pos
++                    if cursor_state is not None:
++                        cursor_state["next_offset"] = stream_offset + pos
++                    continue
++            else:
++                tenant_id = DEFAULT_TENANT
++
++            raw_payload_bytes = bytes(memoryview(buf)[payload_start:payload_end])
+             pos = frame_end_pos
+             if cursor_state is not None:
+                 cursor_state["next_offset"] = stream_offset + pos
+@@ -313,6 +382,9 @@
+                     "seq": seq,
+                     "msg_type": msg_type,
+                     "parse_error": "ERR_BAD_PAYLOAD",
++                    "protocol_version": proto_version,
++                    "tenant_id": tenant_id,
++                    "flags": flags,
+                 }
+                 continue
+ 
+@@ -327,6 +399,9 @@
+                     "seq": seq,
+                     "msg_type": msg_type,
+                     "parse_error": "ERR_BAD_PAYLOAD",
++                    "protocol_version": proto_version,
++                    "tenant_id": tenant_id,
++                    "flags": flags,
+                 }
+                 continue
+ 
+@@ -338,6 +413,9 @@
+                 "seq": seq,
+                 "msg_type": msg_type,
+                 "parse_error": parse_error,
++                "protocol_version": proto_version,
++                "tenant_id": tenant_id,
++                "flags": flags,
+             }
+     finally:
+         if own_fh:
+@@ -349,7 +427,7 @@
+     chunk_size: int = 65536,
+     stats: dict | None = None,
+ ) -> Iterator[dict]:
+-    """流式解析二进制帧（跳过 msg_type==3 的控制帧）。"""
++    """流式解析二进制帧（同时支持 SFB1 与 SFB2，跳过 msg_type==3 的控制帧）。"""
+     yield from iter_binary_frames_with_state(source, chunk_size=chunk_size, stats=stats)
+ 
+ 
+@@ -509,7 +587,6 @@
+ 
+     raw_entries.sort(key=lambda item: item[0])
+ 
+-    # 若不同目录下出现同名标签，以稳定后缀区分，避免确定性 dlq_id 与检查点冲突
+     label_counts: dict[str, int] = {}
+     for _, _, label, _ in raw_entries:
+         label_counts[label] = label_counts.get(label, 0) + 1
+
+--- a/streamforge/pipeline.py
++++ b/streamforge/pipeline.py
+@@ -14,7 +14,9 @@
+ 
+ from .clients import BrokerClient, ObjectStoreClient
+ from .parser import (
++    DEFAULT_TENANT,
+     expand_sources,
++    is_valid_tenant_id,
+     iter_binary_frames_with_state,
+     iter_text_records_with_state,
+ )
+@@ -440,13 +442,28 @@
+         )
+         return summary
+ 
++    @staticmethod
++    def _resolve_record_tenant(rec: dict[str, Any], job_tenant_id: str) -> str:
++        """按 CONTRACT_STAGE2 规则解析记录归属租户：SFB2 帧优先帧头；SFB1/文本优先原始合法 tenant_id，否则回落作业租户。"""
++        if rec.get("protocol_version") == 2:
++            frame_tid = rec.get("tenant_id")
++            if isinstance(frame_tid, str) and is_valid_tenant_id(frame_tid):
++                return frame_tid
++        raw_rec = rec.get("raw_record")
++        if isinstance(raw_rec, dict):
++            raw_tid = raw_rec.get("tenant_id")
++            if isinstance(raw_tid, str) and is_valid_tenant_id(raw_tid):
++                return raw_tid
++        return job_tenant_id
++
+     def _clean_and_commit_sync(
+-        self, job_id: str, job_store: JobStore, batch: dict[str, Any]
++        self, job_id: str, job_tenant_id: str, job_store: JobStore, batch: dict[str, Any]
+     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any]]:
+         valid_candidates: list[dict[str, Any]] = []
+         dlq_candidates: list[dict[str, Any]] = []
+ 
+         for rec in batch["records"]:
++            rec_tenant = self._resolve_record_tenant(rec, job_tenant_id)
+             parse_err = rec.get("parse_error")
+             if parse_err is not None or rec.get("raw_record") is None:
+                 dlq_candidates.append(
+@@ -458,6 +475,7 @@
+                         "source_offset": int(rec["source_offset"]),
+                         "raw_payload": str(rec.get("raw_payload") or "")[:1024],
+                         "raw_record": None,
++                        "tenant_id": rec_tenant,
+                     }
+                 )
+                 continue
+@@ -473,9 +491,11 @@
+                         "source_offset": int(rec["source_offset"]),
+                         "raw_payload": str(rec.get("raw_payload") or "")[:1024],
+                         "raw_record": rec["raw_record"],
++                        "tenant_id": rec_tenant,
+                     }
+                 )
+             else:
++                cleaned["tenant_id"] = rec_tenant
+                 valid_candidates.append(cleaned)
+ 
+         part_info, dlq_to_publish, updated_meta = job_store.commit_batch(
+@@ -494,7 +514,13 @@
+         self.hub_store.sync_job_stats(job_id, updated_meta)
+         return part_info, dlq_to_publish, updated_meta
+ 
+-    async def run_job(self, job_id: str, sources: list[str], job_max_concurrency: int) -> None:
++    async def run_job(
++        self,
++        job_id: str,
++        sources: list[str],
++        job_max_concurrency: int,
++        job_tenant_id: str = DEFAULT_TENANT,
++    ) -> None:
+         """执行单个作业的四阶段流水线（支持崩溃后外箱补传与断点精准续传）。"""
+         effective_conc = max(1, min(self.server_max_concurrency, job_max_concurrency))
+         dlq_pub_sem = asyncio.Semaphore(min(8, max(2, effective_conc * 2)))
+@@ -578,7 +604,7 @@
+                             self.metrics.stages["clean_dedup"]["inflight"] += max(1, rec_cnt)
+                             try:
+                                 part_info, dlq_items, _meta = await self._run_sync(
+-                                    self._clean_and_commit_sync, job_id, job_store, batch
++                                    self._clean_and_commit_sync, job_id, job_tenant_id, job_store, batch
+                                 )
+                             finally:
+                                 self.metrics.stages["clean_dedup"]["inflight"] -= max(1, rec_cnt)
+@@ -656,6 +682,7 @@
+         self,
+         job_id: str,
+         *,
++        job_tenant_id: str = DEFAULT_TENANT,
+         error_code: str | None = None,
+         stage: str | None = None,
+         dlq_ids: list[str] | None = None,
+@@ -670,20 +697,28 @@
+                 result, part_info, updated_meta = await self._run_sync(
+                     job_store.apply_dlq_replay,
+                     clean_fn=clean_record,
++                    job_tenant_id=job_tenant_id,
+                     error_code=error_code,
+                     stage=stage,
+                     dlq_ids=dlq_ids,
+                     dry_run=dry_run,
+                     override_fixes=override_fixes,
+                 )
+-                if not dry_run and result["resolved"] > 0:
+-                    await self._run_sync(self.hub_store.sync_job_stats, job_id, updated_meta)
+-                    if part_info is not None:
++                if not dry_run:
++                    if result["resolved"] > 0:
++                        await self._run_sync(self.hub_store.sync_job_stats, job_id, updated_meta)
++                    # 清空本次重放及任何历史中断残留的 pending_parts 外箱分片
++                    pending = await self._run_sync(job_store.get_pending_parts)
++                    if pending:
++                        for p in pending:
++                            await self._upload_part(job_id, job_store, p)
++                    elif part_info is not None:
+                         await self._upload_part(job_id, job_store, part_info)
+-                    # 重放后若作业已完成，刷新对象存储中的 summary.json（带内容哈希幂等键与 504 校验）
+-                    job_rec, _ver = await self._run_sync(self.hub_store.get_job_with_version, job_id)
+-                    if job_rec is not None and job_rec["status"] == "completed":
+-                        await self._upload_summary(job_id, status_override="completed")
++                    if result["resolved"] > 0 or pending:
++                        # 重放后若作业已完成，刷新对象存储中的 summary.json（带内容哈希幂等键与 504 校验）
++                        job_rec, _ver = await self._run_sync(self.hub_store.get_job_with_version, job_id)
++                        if job_rec is not None and job_rec["status"] == "completed":
++                            await self._upload_summary(job_id, status_override="completed")
+                 return result
+             finally:
+                 await self._run_sync(self.hub_store.release_job_store, job_id)
+
+--- a/streamforge/server.py
++++ b/streamforge/server.py
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ # -*- coding: utf-8 -*-
+-"""模块三：基于 aiohttp 的 StreamForge Hub 服务化入口。"""
++"""模块三：基于 aiohttp 的 StreamForge Hub 服务化入口（支持多租户严格隔离、优先级抢占调度与 Stage 1→Stage 2 原地升级接管）。"""
+ from __future__ import annotations
+ 
+ import argparse
+@@ -24,6 +24,7 @@
+     CacheClient,
+     ObjectStoreClient,
+ )
++from .parser import DEFAULT_TENANT, is_valid_tenant_id
+ from .pipeline import PipelineEngine, StageMetrics
+ from .storage import HubStore, canonical_sources
+ 
+@@ -40,6 +41,24 @@
+         status=status,
+         headers=headers,
+     )
++
++
++def _extract_header_tenant(request: web.Request) -> tuple[str | None, bool, web.Response | None]:
++    """解析并严格校验 X-Tenant-ID 请求头，未提供时缺省 default。"""
++    if "X-Tenant-ID" not in request.headers:
++        return DEFAULT_TENANT, False, None
++    raw = request.headers.get("X-Tenant-ID", "")
++    if not is_valid_tenant_id(raw):
++        return (
++            None,
++            True,
++            json_error(
++                422,
++                "ERR_INVALID_TENANT",
++                "X-Tenant-ID must match ^[A-Za-z0-9._-]{1,64}$",
++            ),
++        )
++    return raw, True, None
+ 
+ 
+ def _parse_int_query(
+@@ -65,7 +84,7 @@
+ 
+ 
+ class JobScheduler:
+-    """支持优先级排序、背压容量控制与并发工作池的异步作业调度器。"""
++    """支持优先级抢占（high > normal > low，同级 FIFO）、背压容量控制与并发工作池的异步作业调度器。"""
+ 
+     def __init__(self, queue_capacity: int) -> None:
+         self.queue_capacity = max(1, queue_capacity)
+@@ -125,7 +144,7 @@
+ 
+ 
+ class StreamForgeApp:
+-    """StreamForge Hub 应用容器，统一管理路由、调度、缓存读穿降级与后台自愈任务。"""
++    """StreamForge Hub 应用容器，统一管理多租户路由、优先级调度、版本化缓存降级与后台自愈任务。"""
+ 
+     def __init__(
+         self,
+@@ -172,6 +191,22 @@
+             return await loop.run_in_executor(self.executor, lambda: fn(*args, **kwargs))
+         return await loop.run_in_executor(self.executor, fn, *args)
+ 
++    async def _authorize_job(self, job_id: str, req_tenant: str) -> tuple[int | None, web.Response | None]:
++        """在访问缓存或作业数据前严格校验作业存在性与租户归属（404 / 403）。"""
++        owner, ver = await self._run_sync(self.hub_store.get_job_owner_and_version, job_id)
++        if owner is None:
++            return None, json_error(404, "ERR_JOB_NOT_FOUND", f"job '{job_id}' not found")
++        if owner != req_tenant:
++            return (
++                None,
++                json_error(
++                    403,
++                    "ERR_TENANT_FORBIDDEN",
++                    f"job '{job_id}' is not accessible by tenant '{req_tenant}'",
++                ),
++            )
++        return ver, None
++
+     async def on_startup(self, _app: web.Application) -> None:
+         connector = aiohttp.TCPConnector(limit=64, ttl_dns_cache=60, enable_cleanup_closed=True)
+         self.session = aiohttp.ClientSession(connector=connector)
+@@ -188,7 +223,7 @@
+             metrics=self.metrics,
+         )
+ 
+-        # 启动时自动扫描并恢复 state_dir 中所有未完成作业
++        # 启动时自动扫描并无缝接管所有未完成作业（含 Stage 1 遗留在途作业）
+         unfinished = await self._run_sync(self.hub_store.list_unfinished_jobs)
+         for job in unfinished:
+             await self.scheduler.enqueue(
+@@ -238,23 +273,32 @@
+                 if job_id is None:
+                     break
+                 try:
+-                    # 消费并确认调度队列消息，避免 Broker 内部堆积
+                     await self.broker.consume_and_ack("jobs:dispatch", limit=16)
+                     job_row = await self._run_sync(self.hub_store.get_job_record_full, job_id)
+                     if job_row is None or job_row["status"] == "completed":
+                         continue
+                     sources = json.loads(job_row["sources_json"])
+                     job_conc = int(job_row.get("max_concurrency", self.max_concurrency))
+-                    await self.pipeline.run_job(job_id, sources, job_conc)
+-
+-                    # 作业完成后尽力预热缓存（短超时，失败不影响作业状态）
++                    job_tenant = str(job_row.get("tenant_id") or DEFAULT_TENANT)
++                    await self.pipeline.run_job(
++                        job_id,
++                        sources,
++                        job_conc,
++                        job_tenant_id=job_tenant,
++                    )
++
++                    # 作业完成后按租户命名空间 + 状态版本号预热缓存（短超时，失败不影响终态）
+                     if not self.cache.is_degraded:
+                         job_dict, ver = await self._run_sync(self.hub_store.get_job_with_version, job_id)
+                         if job_dict is not None:
+-                            await self.cache.put_json(f"sf:job:{job_id}:v{ver}", job_dict, ttl_sec=60)
++                            await self.cache.put_json(
++                                f"sf:t:{job_tenant}:job:{job_id}:v{ver}", job_dict, ttl_sec=60
++                            )
+                         summary, sver, cacheable = await self._run_sync(self.hub_store.build_summary, job_id)
+                         if summary is not None and cacheable:
+-                            await self.cache.put_json(f"sf:summary:{job_id}:v{sver}", summary, ttl_sec=60)
++                            await self.cache.put_json(
++                                f"sf:t:{job_tenant}:summary:{job_id}:v{sver}", summary, ttl_sec=60
++                            )
+                 except asyncio.CancelledError:
+                     raise
+                 except Exception as exc:
+@@ -289,6 +333,10 @@
+ 
+     async def handle_create_job(self, request: web.Request) -> web.Response:
+         assert self.broker is not None
++        hdr_tenant, has_hdr_tenant, hdr_err = _extract_header_tenant(request)
++        if hdr_err is not None or hdr_tenant is None:
++            return hdr_err or json_error(422, "ERR_INVALID_TENANT", "invalid X-Tenant-ID")
++
+         try:
+             body = await request.json()
+         except Exception:
+@@ -296,6 +344,25 @@
+ 
+         if not isinstance(body, dict):
+             return json_error(400, "ERR_INVALID_PAYLOAD", "request body must be a JSON object")
++
++        # 校验请求体 tenant_id 并与请求头一致性比对
++        raw_body_tenant = body.get("tenant_id")
++        if raw_body_tenant is not None:
++            if not isinstance(raw_body_tenant, str) or not is_valid_tenant_id(raw_body_tenant):
++                return json_error(
++                    422,
++                    "ERR_INVALID_TENANT",
++                    "'tenant_id' must match ^[A-Za-z0-9._-]{1,64}$",
++                )
++            if has_hdr_tenant and raw_body_tenant != hdr_tenant:
++                return json_error(
++                    422,
++                    "ERR_TENANT_MISMATCH",
++                    f"X-Tenant-ID '{hdr_tenant}' does not match body tenant_id '{raw_body_tenant}'",
++                )
++            tenant_id = raw_body_tenant
++        else:
++            tenant_id = hdr_tenant
+ 
+         # 校验 sources
+         sources = body.get("sources")
+@@ -307,7 +374,6 @@
+                 return json_error(422, "ERR_INVALID_SOURCES", "every entry in 'sources' must be a non-empty string")
+             norm_sources.append(item.strip())
+ 
+-        # 路径存在性检查放线程池，避免阻塞事件循环
+         def _check_paths(paths: list[str]) -> tuple[str | None, str | None]:
+             for p_str in paths:
+                 if not Path(p_str).exists():
+@@ -343,10 +409,10 @@
+         raw_idem = request.headers.get("Idempotency-Key")
+         idem_key = raw_idem.strip() if (raw_idem and raw_idem.strip()) else None
+ 
+-        # 构造并发在途协调键，彻底消除无 job_id 同幂等键并发竞态窗口
++        # 构造在途并发协调键：Idempotency-Key 按 (tenant_id, idem_key) 隔离，job_id 全局互斥防越权
+         dedup_keys: list[str] = []
+         if idem_key:
+-            dedup_keys.append(f"idem:{idem_key}")
++            dedup_keys.append(f"idem:{tenant_id}:{idem_key}")
+         if explicit_job_id and req_job_id:
+             dedup_keys.append(f"job:{req_job_id}")
+ 
+@@ -356,25 +422,27 @@
+                 await asyncio.gather(*(ev.wait() for ev in wait_events))
+                 continue
+ 
+-            # 1) 幂等与冲突快速预检（已有作业不受队列背压阻断）
++            # 1) 幂等、冲突与跨租户占用预检
+             state, existing_job, reason = await self._run_sync(
+                 self.hub_store.check_existing_submission,
++                tenant_id=tenant_id,
+                 job_id=req_job_id,
+                 idem_key=idem_key,
+                 sources_canon=sources_canon,
+             )
+             if state == "existing" and existing_job is not None:
+                 return web.json_response(existing_job, status=200)
++            if state == "forbidden":
++                return json_error(403, "ERR_TENANT_FORBIDDEN", reason or "job_id occupied by another tenant")
+             if state == "conflict":
+                 return json_error(409, "ERR_JOB_CONFLICT", reason or "job_id or Idempotency-Key conflict")
+ 
+-            # 占住在途协调槽位
+             my_ev = asyncio.Event()
+             for k in dedup_keys:
+                 self._inflight_submits[k] = my_ev
+ 
+             try:
+-                # 2) 本地排队背压检查（含在途预留槽位，防突发并发超发）
++                # 2) 本地排队背压检查（含在途预留槽位，防并发突发超发）
+                 if self.scheduler.queue_depth + self._reserved_slots >= self.queue_capacity:
+                     return json_error(
+                         429,
+@@ -390,7 +458,7 @@
+                     try:
+                         await self.broker.publish(
+                             "jobs:dispatch",
+-                            {"job_id": final_job_id, "priority": raw_prio},
++                            {"job_id": final_job_id, "tenant_id": tenant_id, "priority": raw_prio},
+                             idempotency_key=f"sf:dispatch:{final_job_id}",
+                             propagate_429=True,
+                         )
+@@ -412,6 +480,7 @@
+                     # 4) 原子落库创建作业
+                     outcome, job_dict, err_msg = await self._run_sync(
+                         self.hub_store.create_job_atomic,
++                        tenant_id=tenant_id,
+                         job_id=final_job_id,
+                         explicit_job_id=explicit_job_id,
+                         sources=norm_sources,
+@@ -422,10 +491,12 @@
+                     )
+                     if outcome == "existing" and job_dict is not None:
+                         return web.json_response(job_dict, status=200)
++                    if outcome == "forbidden":
++                        return json_error(403, "ERR_TENANT_FORBIDDEN", err_msg or "job_id occupied by another tenant")
+                     if outcome == "conflict":
+                         return json_error(409, "ERR_JOB_CONFLICT", err_msg or "job conflict")
+ 
+-                    # 5) 写入调度器队列
++                    # 5) 写入优先级调度器队列
+                     enqueued = await self.scheduler.enqueue(final_job_id, priority=raw_prio)
+                     if not enqueued:
+                         await self.scheduler.enqueue(final_job_id, priority=raw_prio, bypass_capacity=True)
+@@ -439,6 +510,10 @@
+                 my_ev.set()
+ 
+     async def handle_list_jobs(self, request: web.Request) -> web.Response:
++        tenant_id, _has_hdr, hdr_err = _extract_header_tenant(request)
++        if hdr_err is not None or tenant_id is None:
++            return hdr_err or json_error(422, "ERR_INVALID_TENANT", "invalid X-Tenant-ID")
++
+         status_filter = request.query.get("status")
+         if status_filter is not None and status_filter not in ("queued", "running", "completed", "failed"):
+             return json_error(400, "ERR_INVALID_STATUS", f"unsupported status filter: {status_filter}")
+@@ -453,67 +528,91 @@
+ 
+         total, items = await self._run_sync(
+             self.hub_store.list_jobs,
++            tenant_id=tenant_id,
+             status=status_filter,
+             limit=limit,
+             offset=offset,
+         )
+         return web.json_response(
+-            {"total": total, "offset": offset, "limit": limit, "items": items},
++            {
++                "tenant_id": tenant_id,
++                "total": total,
++                "offset": offset,
++                "limit": limit,
++                "items": items,
++            },
+             status=200,
+         )
+ 
+     async def handle_get_job(self, request: web.Request) -> web.Response:
+         assert self.cache is not None
++        tenant_id, _has_hdr, hdr_err = _extract_header_tenant(request)
++        if hdr_err is not None or tenant_id is None:
++            return hdr_err or json_error(422, "ERR_INVALID_TENANT", "invalid X-Tenant-ID")
++
+         job_id = request.match_info["job_id"]
+-        ver = await self._run_sync(self.hub_store.get_state_version, job_id)
+-        if ver is None:
++        ver, auth_err = await self._authorize_job(job_id, tenant_id)
++        if auth_err is not None or ver is None:
++            return auth_err or json_error(404, "ERR_JOB_NOT_FOUND", f"job '{job_id}' not found")
++
++        cache_key = f"sf:t:{tenant_id}:job:{job_id}:v{ver}"
++        hit, cached, degraded = await self.cache.get_json(cache_key)
++        if hit and isinstance(cached, dict) and cached.get("tenant_id") == tenant_id:
++            cached["degraded_cache"] = False
++            return web.json_response(cached, status=200)
++
++        job_dict, loaded_ver = await self._run_sync(self.hub_store.get_job_with_version, job_id)
++        if job_dict is None:
+             return json_error(404, "ERR_JOB_NOT_FOUND", f"job '{job_id}' not found")
+-
+-        cache_key = f"sf:job:{job_id}:v{ver}"
++        if job_dict.get("tenant_id") != tenant_id:
++            return json_error(403, "ERR_TENANT_FORBIDDEN", f"job '{job_id}' is not accessible by tenant '{tenant_id}'")
++
++        if not degraded:
++            degraded = await self.cache.put_json(
++                f"sf:t:{tenant_id}:job:{job_id}:v{loaded_ver}", job_dict, ttl_sec=60
++            )
++
++        job_dict["degraded_cache"] = bool(degraded)
++        return web.json_response(job_dict, status=200)
++
++    async def handle_get_summary(self, request: web.Request) -> web.Response:
++        assert self.cache is not None
++        tenant_id, _has_hdr, hdr_err = _extract_header_tenant(request)
++        if hdr_err is not None or tenant_id is None:
++            return hdr_err or json_error(422, "ERR_INVALID_TENANT", "invalid X-Tenant-ID")
++
++        job_id = request.match_info["job_id"]
++        ver, auth_err = await self._authorize_job(job_id, tenant_id)
++        if auth_err is not None or ver is None:
++            return auth_err or json_error(404, "ERR_JOB_NOT_FOUND", f"job '{job_id}' not found")
++
++        cache_key = f"sf:t:{tenant_id}:summary:{job_id}:v{ver}"
+         hit, cached, degraded = await self.cache.get_json(cache_key)
+         if hit and isinstance(cached, dict):
+             cached["degraded_cache"] = False
+             return web.json_response(cached, status=200)
+ 
+-        job_dict, loaded_ver = await self._run_sync(self.hub_store.get_job_with_version, job_id)
+-        if job_dict is None:
+-            return json_error(404, "ERR_JOB_NOT_FOUND", f"job '{job_id}' not found")
+-
+-        if not degraded:
+-            # 版本化键回填：绝不覆盖更新版本号对应的缓存槽位
+-            degraded = await self.cache.put_json(f"sf:job:{job_id}:v{loaded_ver}", job_dict, ttl_sec=60)
+-
+-        job_dict["degraded_cache"] = bool(degraded)
+-        return web.json_response(job_dict, status=200)
+-
+-    async def handle_get_summary(self, request: web.Request) -> web.Response:
+-        assert self.cache is not None
+-        job_id = request.match_info["job_id"]
+-        ver = await self._run_sync(self.hub_store.get_state_version, job_id)
+-        if ver is None:
+-            return json_error(404, "ERR_JOB_NOT_FOUND", f"job '{job_id}' not found")
+-
+-        cache_key = f"sf:summary:{job_id}:v{ver}"
+-        hit, cached, degraded = await self.cache.get_json(cache_key)
+-        if hit and isinstance(cached, dict):
+-            cached["degraded_cache"] = False
+-            return web.json_response(cached, status=200)
+-
+         summary, loaded_ver, cacheable = await self._run_sync(self.hub_store.build_summary, job_id)
+         if summary is None:
+             return json_error(404, "ERR_JOB_NOT_FOUND", f"job '{job_id}' not found")
+ 
+         if not degraded and cacheable:
+-            degraded = await self.cache.put_json(f"sf:summary:{job_id}:v{loaded_ver}", summary, ttl_sec=60)
++            degraded = await self.cache.put_json(
++                f"sf:t:{tenant_id}:summary:{job_id}:v{loaded_ver}", summary, ttl_sec=60
++            )
+ 
+         summary["degraded_cache"] = bool(degraded)
+         return web.json_response(summary, status=200)
+ 
+     async def handle_get_dlq(self, request: web.Request) -> web.Response:
++        tenant_id, _has_hdr, hdr_err = _extract_header_tenant(request)
++        if hdr_err is not None or tenant_id is None:
++            return hdr_err or json_error(422, "ERR_INVALID_TENANT", "invalid X-Tenant-ID")
++
+         job_id = request.match_info["job_id"]
+-        ver = await self._run_sync(self.hub_store.get_state_version, job_id)
+-        if ver is None:
+-            return json_error(404, "ERR_JOB_NOT_FOUND", f"job '{job_id}' not found")
++        _ver, auth_err = await self._authorize_job(job_id, tenant_id)
++        if auth_err is not None:
++            return auth_err
+ 
+         error_code = request.query.get("error_code") or None
+         stage = request.query.get("stage") or None
+@@ -549,10 +648,14 @@
+ 
+     async def handle_replay_dlq(self, request: web.Request) -> web.Response:
+         assert self.pipeline is not None
++        tenant_id, _has_hdr, hdr_err = _extract_header_tenant(request)
++        if hdr_err is not None or tenant_id is None:
++            return hdr_err or json_error(422, "ERR_INVALID_TENANT", "invalid X-Tenant-ID")
++
+         job_id = request.match_info["job_id"]
+-        ver = await self._run_sync(self.hub_store.get_state_version, job_id)
+-        if ver is None:
+-            return json_error(404, "ERR_JOB_NOT_FOUND", f"job '{job_id}' not found")
++        _ver, auth_err = await self._authorize_job(job_id, tenant_id)
++        if auth_err is not None:
++            return auth_err
+ 
+         raw_bytes = await request.read()
+         if not raw_bytes.strip():
+@@ -589,6 +692,7 @@
+ 
+         result = await self.pipeline.replay_dlq(
+             job_id,
++            job_tenant_id=tenant_id,
+             error_code=error_code,
+             stage=stage,
+             dlq_ids=dlq_ids,
+@@ -598,7 +702,15 @@
+         return web.json_response(result, status=200)
+ 
+     async def handle_resume_job(self, request: web.Request) -> web.Response:
++        tenant_id, _has_hdr, hdr_err = _extract_header_tenant(request)
++        if hdr_err is not None or tenant_id is None:
++            return hdr_err or json_error(422, "ERR_INVALID_TENANT", "invalid X-Tenant-ID")
++
+         job_id = request.match_info["job_id"]
++        _ver, auth_err = await self._authorize_job(job_id, tenant_id)
++        if auth_err is not None:
++            return auth_err
++
+         job_row = await self._run_sync(self.hub_store.get_job_record_full, job_id)
+         if job_row is None:
+             return json_error(404, "ERR_JOB_NOT_FOUND", f"job '{job_id}' not found")
+
+--- a/streamforge/storage.py
++++ b/streamforge/storage.py
+@@ -1,5 +1,5 @@
+ # -*- coding: utf-8 -*-
+-"""持久化存储层：Hub 元数据注册库（hub.db）与单作业事务性外箱库（jobs/<hash>.db）。"""
++"""持久化存储层：Hub 元数据注册库（hub.db，支持 Stage 1→Stage 2 在线无损迁移与多租户隔离）与单作业事务性外箱库（jobs/<hash>.db）。"""
+ from __future__ import annotations
+ 
+ from collections import OrderedDict
+@@ -12,7 +12,9 @@
+ from typing import Any, Callable
+ import zlib
+ 
+-SCHEMA_VERSION = 1
++from .parser import DEFAULT_TENANT, is_valid_tenant_id
++
++SCHEMA_VERSION = 2
+ 
+ 
+ def utc_now_iso() -> str:
+@@ -47,6 +49,11 @@
+     return conn
+ 
+ 
++def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
++    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
++    return {str(r["name"]) for r in rows}
++
++
+ class JobStore:
+     """单作业原子状态库：检查点、有界去重表、聚合表、死信表与待上传分片外箱全部在单库事务内原子提交。"""
+ 
+@@ -55,9 +62,9 @@
+         self.job_id = job_id
+         self._lock = threading.RLock()
+         self._conn = _connect_sqlite(db_path, cache_kb=2000)
+-        self._init_schema()
+-
+-    def _init_schema(self) -> None:
++        self._init_and_migrate_schema()
++
++    def _init_and_migrate_schema(self) -> None:
+         with self._lock:
+             self._conn.executescript(
+                 """
+@@ -117,7 +124,8 @@
+                     created_at TEXT NOT NULL,
+                     replayed INTEGER NOT NULL DEFAULT 0,
+                     replay_attempts INTEGER NOT NULL DEFAULT 0,
+-                    broker_published INTEGER NOT NULL DEFAULT 0
++                    broker_published INTEGER NOT NULL DEFAULT 0,
++                    tenant_id TEXT NOT NULL DEFAULT 'default'
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_dlq_seq ON dlq_records(seq ASC);
+                 CREATE INDEX IF NOT EXISTS idx_dlq_filter ON dlq_records(error_code, stage, seq ASC);
+@@ -131,6 +139,20 @@
+                 );
+                 """
+             )
++            # Stage 1 老作业库原地无损增量补齐 dlq_records.tenant_id 列
++            dlq_cols = _table_columns(self._conn, "dlq_records")
++            if "tenant_id" not in dlq_cols:
++                self._conn.execute("BEGIN IMMEDIATE")
++                try:
++                    if "tenant_id" not in _table_columns(self._conn, "dlq_records"):
++                        self._conn.execute(
++                            "ALTER TABLE dlq_records ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'"
++                        )
++                    self._conn.execute("COMMIT")
++                except Exception:
++                    self._conn.execute("ROLLBACK")
++                    raise
++
+             self._conn.execute(
+                 "INSERT OR IGNORE INTO job_meta (id, job_id) VALUES (1, ?)",
+                 (self.job_id,),
+@@ -325,13 +347,14 @@
+                         if item["raw_record"] is not None
+                         else None
+                     )
++                    rec_tenant = str(item.get("tenant_id") or DEFAULT_TENANT)
+                     cur = self._conn.execute(
+                         """
+                         INSERT OR IGNORE INTO dlq_records (
+                             dlq_id, seq, job_id, stage, error_code, error_message,
+                             source_file, source_offset, raw_payload, raw_record_json,
+-                            created_at, replayed, replay_attempts, broker_published
+-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0)
++                            created_at, replayed, replay_attempts, broker_published, tenant_id
++                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?)
+                         """,
+                         (
+                             dlq_id,
+@@ -345,6 +368,7 @@
+                             item["raw_payload"],
+                             raw_rec_json,
+                             now_iso,
++                            rec_tenant,
+                         ),
+                     )
+                     if cur.rowcount == 1:
+@@ -541,6 +565,7 @@
+         self,
+         *,
+         clean_fn: Callable[[dict[str, Any]], tuple[dict[str, Any] | None, str | None, str | None]],
++        job_tenant_id: str = DEFAULT_TENANT,
+         error_code: str | None = None,
+         stage: str | None = None,
+         dlq_ids: list[str] | None = None,
+@@ -630,6 +655,16 @@
+                                 (r["dlq_id"],),
+                             )
+                         continue
++
++                    # 沿用 DLQ 原始记录/帧头中的合法租户标识，否则归属作业租户
++                    stored_tid = r["tenant_id"] if "tenant_id" in r.keys() else None
++                    rec_raw_tid = merged.get("tenant_id")
++                    if isinstance(stored_tid, str) and stored_tid != DEFAULT_TENANT and is_valid_tenant_id(stored_tid):
++                        cleaned["tenant_id"] = stored_tid
++                    elif isinstance(rec_raw_tid, str) and is_valid_tenant_id(rec_raw_tid):
++                        cleaned["tenant_id"] = rec_raw_tid
++                    else:
++                        cleaned["tenant_id"] = job_tenant_id
+ 
+                     resolved += 1
+                     eid = cleaned["event_id"]
+@@ -753,7 +788,7 @@
+ 
+ 
+ class HubStore:
+-    """Hub 全局注册库与单作业库连接池（有界 LRU 缓存，防止长时间运行内存/句柄泄露）。"""
++    """Hub 全局注册库与单作业库连接池：支持 Stage 1→Stage 2 原地无损升级与严格多租户隔离。"""
+ 
+     def __init__(self, state_dir: Path, max_open_job_stores: int = 16) -> None:
+         self.state_dir = Path(state_dir).resolve()
+@@ -765,10 +800,11 @@
+         self._job_stores: OrderedDict[str, JobStore] = OrderedDict()
+         self._job_store_refs: dict[str, int] = {}
+         self._max_open_job_stores = max(4, max_open_job_stores)
+-        self._init_schema()
+-
+-    def _init_schema(self) -> None:
+-        with self._lock:
++        self._init_and_migrate_schema()
++
++    def _init_and_migrate_schema(self) -> None:
++        with self._lock:
++            # 1) 全新部署直接创建 v2 表结构；已存在的 Stage 1 老表保持原样等待下方原子迁移
+             self._conn.executescript(
+                 """
+                 CREATE TABLE IF NOT EXISTS schema_meta (
+@@ -778,6 +814,7 @@
+ 
+                 CREATE TABLE IF NOT EXISTS jobs (
+                     job_id TEXT PRIMARY KEY,
++                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                     seq INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     sources_json TEXT NOT NULL,
+@@ -803,20 +840,71 @@
+                 CREATE INDEX IF NOT EXISTS idx_jobs_seq ON jobs(seq DESC);
+ 
+                 CREATE TABLE IF NOT EXISTS idempotency_keys (
+-                    idem_key TEXT PRIMARY KEY,
++                    tenant_id TEXT NOT NULL DEFAULT 'default',
++                    idem_key TEXT NOT NULL,
+                     job_id TEXT NOT NULL,
+                     sources_canonical TEXT NOT NULL,
+-                    created_at TEXT NOT NULL
++                    created_at TEXT NOT NULL,
++                    PRIMARY KEY (tenant_id, idem_key)
+                 );
+                 """
+             )
+-            self._conn.execute(
+-                "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
+-                (str(SCHEMA_VERSION),),
+-            )
+-            self._conn.execute(
+-                "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('next_job_seq', '1')"
+-            )
++
++            # 2) 检测 Stage 1 老库并在单事务内执行原地无损升级（绝不清空历史表）
++            jobs_cols = _table_columns(self._conn, "jobs")
++            idem_cols = _table_columns(self._conn, "idempotency_keys")
++            need_jobs_migration = "tenant_id" not in jobs_cols
++            need_idem_migration = "tenant_id" not in idem_cols
++
++            self._conn.execute("BEGIN IMMEDIATE")
++            try:
++                if need_jobs_migration:
++                    self._conn.execute(
++                        "ALTER TABLE jobs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'"
++                    )
++
++                if need_idem_migration:
++                    self._conn.execute(
++                        """
++                        CREATE TABLE idempotency_keys_v2 (
++                            tenant_id TEXT NOT NULL DEFAULT 'default',
++                            idem_key TEXT NOT NULL,
++                            job_id TEXT NOT NULL,
++                            sources_canonical TEXT NOT NULL,
++                            created_at TEXT NOT NULL,
++                            PRIMARY KEY (tenant_id, idem_key)
++                        )
++                        """
++                    )
++                    self._conn.execute(
++                        """
++                        INSERT INTO idempotency_keys_v2 (tenant_id, idem_key, job_id, sources_canonical, created_at)
++                        SELECT 'default', idem_key, job_id, sources_canonical, created_at FROM idempotency_keys
++                        """
++                    )
++                    self._conn.execute("DROP TABLE idempotency_keys")
++                    self._conn.execute("ALTER TABLE idempotency_keys_v2 RENAME TO idempotency_keys")
++
++                self._conn.execute(
++                    "CREATE INDEX IF NOT EXISTS idx_jobs_tenant_seq ON jobs(tenant_id, seq DESC)"
++                )
++                self._conn.execute(
++                    "CREATE INDEX IF NOT EXISTS idx_jobs_tenant_status_seq ON jobs(tenant_id, status, seq DESC)"
++                )
++                self._conn.execute(
++                    """
++                    INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?)
++                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
++                    """,
++                    (str(SCHEMA_VERSION),),
++                )
++                self._conn.execute(
++                    "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('next_job_seq', '1')"
++                )
++                self._conn.execute("COMMIT")
++            except Exception:
++                self._conn.execute("ROLLBACK")
++                raise
+ 
+     def close(self) -> None:
+         with self._lock:
+@@ -869,6 +957,7 @@
+     def _row_to_job_dict(row: sqlite3.Row) -> dict[str, Any]:
+         return {
+             "job_id": row["job_id"],
++            "tenant_id": row["tenant_id"],
+             "status": row["status"],
+             "sources": json.loads(row["sources_json"]),
+             "total_frames": int(row["total_frames"]),
+@@ -888,16 +977,19 @@
+     def check_existing_submission(
+         self,
+         *,
++        tenant_id: str,
+         job_id: str | None,
+         idem_key: str | None,
+         sources_canon: str,
+     ) -> tuple[str, dict[str, Any] | None, str | None]:
+-        """检查是否命中已有幂等键或冲突：返回 ('new'|'existing'|'conflict', job_dict, reason)。"""
++        """按租户维度检查是否命中已有幂等键、冲突或跨租户越权占用：
++        返回 ('new'|'existing'|'conflict'|'forbidden', job_dict, reason)。
++        """
+         with self._lock:
+             if idem_key:
+                 ik = self._conn.execute(
+-                    "SELECT job_id, sources_canonical FROM idempotency_keys WHERE idem_key = ?",
+-                    (idem_key,),
++                    "SELECT job_id, sources_canonical FROM idempotency_keys WHERE tenant_id = ? AND idem_key = ?",
++                    (tenant_id, idem_key),
+                 ).fetchone()
+                 if ik is not None:
+                     existing_jid = ik["job_id"]
+@@ -905,13 +997,18 @@
+                         return "conflict", None, f"Idempotency-Key already bound to different job_id '{existing_jid}'"
+                     if ik["sources_canonical"] != sources_canon:
+                         return "conflict", None, "Idempotency-Key reused with different sources"
+-                    jrow = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (existing_jid,)).fetchone()
++                    jrow = self._conn.execute(
++                        "SELECT * FROM jobs WHERE job_id = ? AND tenant_id = ?",
++                        (existing_jid, tenant_id),
++                    ).fetchone()
+                     if jrow is not None:
+                         return "existing", self._row_to_job_dict(jrow), None
+ 
+             if job_id:
+                 jrow = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+                 if jrow is not None:
++                    if jrow["tenant_id"] != tenant_id:
++                        return "forbidden", None, f"job_id '{job_id}' is owned by another tenant"
+                     if jrow["sources_canonical"] != sources_canon:
+                         return "conflict", None, f"job_id '{job_id}' already exists with different sources"
+                     return "existing", self._row_to_job_dict(jrow), None
+@@ -921,6 +1018,7 @@
+     def create_job_atomic(
+         self,
+         *,
++        tenant_id: str,
+         job_id: str,
+         explicit_job_id: bool,
+         sources: list[str],
+@@ -929,14 +1027,14 @@
+         priority: str,
+         idem_key: str | None,
+     ) -> tuple[str, dict[str, Any] | None, str | None]:
+-        """原子创建作业（并发重复或冲突在单事务内精准裁决）。"""
++        """原子创建多租户作业（按 (tenant_id, idem_key) 判重，跨租户 job_id 占用直接拒绝）。"""
+         with self._lock:
+             self._conn.execute("BEGIN IMMEDIATE")
+             try:
+                 if idem_key:
+                     ik = self._conn.execute(
+-                        "SELECT job_id, sources_canonical FROM idempotency_keys WHERE idem_key = ?",
+-                        (idem_key,),
++                        "SELECT job_id, sources_canonical FROM idempotency_keys WHERE tenant_id = ? AND idem_key = ?",
++                        (tenant_id, idem_key),
+                     ).fetchone()
+                     if ik is not None:
+                         existing_jid = ik["job_id"]
+@@ -947,20 +1045,28 @@
+                             self._conn.execute("ROLLBACK")
+                             return "conflict", None, "Idempotency-Key reused with different sources"
+                         jrow = self._conn.execute(
+-                            "SELECT * FROM jobs WHERE job_id = ?", (existing_jid,)
++                            "SELECT * FROM jobs WHERE job_id = ? AND tenant_id = ?",
++                            (existing_jid, tenant_id),
+                         ).fetchone()
+                         self._conn.execute("COMMIT")
+                         return "existing", self._row_to_job_dict(jrow), None
+ 
+                 jrow = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+                 if jrow is not None:
++                    if jrow["tenant_id"] != tenant_id:
++                        self._conn.execute("ROLLBACK")
++                        return "forbidden", None, f"job_id '{job_id}' is owned by another tenant"
+                     if jrow["sources_canonical"] != sources_canon:
+                         self._conn.execute("ROLLBACK")
+                         return "conflict", None, f"job_id '{job_id}' already exists with different sources"
+                     if idem_key:
+                         self._conn.execute(
+-                            "INSERT OR IGNORE INTO idempotency_keys (idem_key, job_id, sources_canonical, created_at) VALUES (?, ?, ?, ?)",
+-                            (idem_key, job_id, sources_canon, utc_now_iso()),
++                            """
++                            INSERT OR IGNORE INTO idempotency_keys
++                                (tenant_id, idem_key, job_id, sources_canonical, created_at)
++                            VALUES (?, ?, ?, ?, ?)
++                            """,
++                            (tenant_id, idem_key, job_id, sources_canon, utc_now_iso()),
+                         )
+                     self._conn.execute("COMMIT")
+                     return "existing", self._row_to_job_dict(jrow), None
+@@ -978,13 +1084,14 @@
+                 self._conn.execute(
+                     """
+                     INSERT INTO jobs (
+-                        job_id, seq, status, sources_json, sources_canonical,
++                        job_id, tenant_id, seq, status, sources_json, sources_canonical,
+                         max_concurrency, priority, idempotency_key,
+                         state_version, created_at, updated_at, completed_at
+-                    ) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, 1, ?, ?, NULL)
++                    ) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, 1, ?, ?, NULL)
+                     """,
+                     (
+                         job_id,
++                        tenant_id,
+                         seq,
+                         json.dumps(sources, ensure_ascii=False),
+                         sources_canon,
+@@ -997,8 +1104,12 @@
+                 )
+                 if idem_key:
+                     self._conn.execute(
+-                        "INSERT INTO idempotency_keys (idem_key, job_id, sources_canonical, created_at) VALUES (?, ?, ?, ?)",
+-                        (idem_key, job_id, sources_canon, now_iso),
++                        """
++                        INSERT INTO idempotency_keys
++                            (tenant_id, idem_key, job_id, sources_canonical, created_at)
++                        VALUES (?, ?, ?, ?, ?)
++                        """,
++                        (tenant_id, idem_key, job_id, sources_canon, now_iso),
+                     )
+                 created = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+                 self._conn.execute("COMMIT")
+@@ -1007,6 +1118,16 @@
+                 self._conn.execute("ROLLBACK")
+                 raise
+ 
++    def get_job_owner_and_version(self, job_id: str) -> tuple[str | None, int]:
++        """快速查询作业归属租户与当前状态版本号，用于缓存前严控跨租户越权。"""
++        with self._lock:
++            row = self._conn.execute(
++                "SELECT tenant_id, state_version FROM jobs WHERE job_id = ?", (job_id,)
++            ).fetchone()
++            if row is None:
++                return None, 0
++            return str(row["tenant_id"]), int(row["state_version"])
++
+     def get_job_with_version(self, job_id: str) -> tuple[dict[str, Any] | None, int]:
+         with self._lock:
+             row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+@@ -1029,12 +1150,17 @@
+     def list_jobs(
+         self,
+         *,
++        tenant_id: str = DEFAULT_TENANT,
+         status: str | None = None,
+         limit: int = 100,
+         offset: int = 0,
+     ) -> tuple[int, list[dict[str, Any]]]:
+-        where_sql = "WHERE status = ?" if status is not None else ""
+-        params = [status] if status is not None else []
++        if status is not None:
++            where_sql = "WHERE tenant_id = ? AND status = ?"
++            params: list[Any] = [tenant_id, status]
++        else:
++            where_sql = "WHERE tenant_id = ?"
++            params = [tenant_id]
+         with self._lock:
+             total = int(
+                 self._conn.execute(f"SELECT COUNT(*) AS c FROM jobs {where_sql}", params).fetchone()["c"]
+@@ -1134,7 +1260,7 @@
+                 raise
+ 
+     def list_unfinished_jobs(self) -> list[dict[str, Any]]:
+-        """启动恢复：扫描所有未终态作业并同步最新单作业库计数。"""
++        """启动恢复：扫描所有未终态作业（含 Stage 1 遗留在途作业）并同步最新单作业库计数。"""
+         with self._lock:
+             rows = self._conn.execute(
+                 "SELECT * FROM jobs WHERE status IN ('queued', 'running') ORDER BY seq ASC"
