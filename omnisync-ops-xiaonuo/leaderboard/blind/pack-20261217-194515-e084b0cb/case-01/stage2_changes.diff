@@ -1,0 +1,286 @@
+--- a/omnisync/app.py
++++ b/omnisync/app.py
+@@ -19,6 +19,7 @@
+     run_full_calibration,
+     run_mapping_rebuild,
+     run_poll_capture,
++    run_whitelist_daily,
+ )
+ 
+ 
+@@ -342,6 +343,10 @@
+                                 stats = run_broadcaster(db, gw, now, trigger=trigger)
+                             elif job_id == "full_calibration":
+                                 stats = run_full_calibration(db, gw, now, trigger=trigger)
++                            elif job_id == "whitelist_daily":
++                                res = run_whitelist_daily(db, now)
++                                self._ok({"job_id": job_id, "status": res["status"], "message": res["status"], "stats": res["stats"]})
++                                return
+                             else:
+                                 stats = {}
+                             self._ok({"job_id": job_id, "status": "ok", "message": "ok", "stats": stats})
+
+--- a/omnisync/config.py
++++ b/omnisync/config.py
+@@ -42,6 +42,14 @@
+     return get_env_int("OMNISYNC_MAPPING_REMOVAL_THRESHOLD", 20)
+ 
+ 
++def wl_daily_add_cap() -> int:
++    return get_env_int("OMNISYNC_WL_DAILY_ADD_CAP", 30)
++
++
++def wl_shrink_pct() -> float:
++    return get_env_float("OMNISYNC_WL_SHRINK_PCT", 0.05)
++
++
+ def parse_iso_utc(ts: str | None) -> datetime:
+     if not ts:
+         return datetime.now(timezone.utc)
+
+--- a/omnisync/db.py
++++ b/omnisync/db.py
+@@ -16,6 +16,7 @@
+     "poll_capture",
+     "broadcaster",
+     "full_calibration",
++    "whitelist_daily",
+ )
+ 
+ 
+@@ -213,6 +214,17 @@
+                     ack_key TEXT PRIMARY KEY,
+                     ack_revision TEXT NOT NULL,
+                     acked_at TEXT NOT NULL
++                );
++
++                CREATE TABLE IF NOT EXISTS wl_pending_removal (
++                    barcode TEXT PRIMARY KEY,
++                    first_missing_date TEXT NOT NULL
++                );
++
++                CREATE TABLE IF NOT EXISTS wl_scope_baseline (
++                    id INTEGER PRIMARY KEY CHECK (id = 1),
++                    scope_size INTEGER NOT NULL,
++                    updated_at TEXT NOT NULL
+                 );
+                 """
+             )
+
+--- a/omnisync/jobs.py
++++ b/omnisync/jobs.py
+@@ -15,6 +15,8 @@
+     poll_max_flows,
+     safety_lag_sec,
+     swiftc_lookback_sec,
++    wl_daily_add_cap,
++    wl_shrink_pct,
+ )
+ from omnisync.db import Database
+ 
+@@ -365,7 +367,7 @@
+                 (format_iso_utc(new_cursor),),
+             )
+ 
+-    stats = {"captured": captured, "echo_filtered": echo_filtered, "noise_filtered": noise_filtered}
++    stats = {"captured": captured, "echo_filtered": echo_filtered, "echoSkipped": echo_filtered, "noise_filtered": noise_filtered, "flowCapped": False}
+     db.update_job_status("poll_capture", "ok", now_iso, f"轮询捕获完成: 新增 {captured} 条待广播事件", stats)
+     return stats
+ 
+@@ -981,6 +983,99 @@
+     if not failed_items:
+         return _recompute_task_header(db, task_id, now_iso)
+ 
++
++def run_whitelist_daily(db: Database, now: datetime) -> dict[str, Any]:
++    now_iso = format_iso_utc(now)
++    today = now.strftime("%Y-%m-%d")
++
++    mr = db.query_one("SELECT last_status, last_run_at FROM jobs WHERE job_id = 'mapping_rebuild'")
++    if not mr or mr["last_status"] != "ok" or not mr["last_run_at"] or not str(mr["last_run_at"]).startswith(today):
++        stats = {"added": 0, "removed": 0, "backlog": 0, "scopeSize": 0, "qualifiedPool": 0, "currentCount": db.get_allowlist()["count"], "shrinkTriggered": False}
++        db.update_job_status("whitelist_daily", "skipped", now_iso, "当晨 mapping_rebuild 尚未成功运行，跳过", stats)
++        return {"status": "skipped", "stats": stats}
++
++    scope_rows = db.query_all(
++        "SELECT barcode FROM sku_mapping WHERE in_scope = 1 AND is_combo_parent = 0 AND (riverb_sku IS NOT NULL OR swiftc_sku IS NOT NULL OR cloudx_sku IS NOT NULL) ORDER BY barcode ASC"
++    )
++    scope_set = {r["barcode"] for r in scope_rows}
++    scope_size = len(scope_set)
++
++    # 萎缩检查
++    base_row = db.query_one("SELECT scope_size FROM wl_scope_baseline WHERE id = 1")
++    shrink_triggered = False
++    if base_row and int(base_row["scope_size"]) > 0:
++        base_size = int(base_row["scope_size"])
++        if (base_size - scope_size) / base_size > wl_shrink_pct():
++            shrink_triggered = True
++
++    if shrink_triggered:
++        rev = hashlib.sha256(f"{today}:{scope_size}".encode("utf-8")).hexdigest()[:12]
++        with db.tx() as conn:
++            conn.execute(
++                """
++                INSERT INTO attention_state (ack_key, ack_revision, severity, title, message, count, updated_at)
++                VALUES ('wl-scope-shrink', ?, 'high', '同步范围异常萎缩', ?, ?, ?)
++                ON CONFLICT(ack_key) DO UPDATE SET
++                    ack_revision = excluded.ack_revision,
++                    message = excluded.message,
++                    count = excluded.count,
++                    updated_at = excluded.updated_at
++                """,
++                (rev, f"当前有效同步范围 {scope_size} 较基线萎缩超阈值", scope_size, now_iso),
++            )
++    else:
++        with db.tx() as conn:
++            conn.execute("INSERT OR REPLACE INTO wl_scope_baseline (id, scope_size, updated_at) VALUES (1, ?, ?)", (scope_size, now_iso))
++            conn.execute("DELETE FROM attention_state WHERE ack_key = 'wl-scope-shrink'")
++
++    # 近 7 日真实写入失败商品
++    seven_days_ago = format_iso_utc(now - timedelta(days=7))
++    failed_rows = db.query_all(
++        "SELECT DISTINCT barcode FROM task_items WHERE status = 'failed' AND dry_run = 0 AND updated_at >= ?",
++        (seven_days_ago,),
++    )
++    recent_failed = {r["barcode"] for r in failed_rows}
++
++    current_wl = set(db.get_allowlist()["barcodes"])
++    qualified = sorted(b for b in scope_set if b not in recent_failed and b not in current_wl)
++    cap = wl_daily_add_cap()
++    to_add = qualified[:cap]
++
++    removed_list: list[str] = []
++    if not shrink_triggered:
++        missing = sorted(b for b in current_wl if b not in scope_set)
++        with db.tx() as conn:
++            # 回到范围的撤销待移除标记
++            for b in current_wl & scope_set:
++                conn.execute("DELETE FROM wl_pending_removal WHERE barcode = ?", (b,))
++            for b in missing:
++                row = conn.execute("SELECT first_missing_date FROM wl_pending_removal WHERE barcode = ?", (b,)).fetchone()
++                if not row:
++                    conn.execute("INSERT INTO wl_pending_removal (barcode, first_missing_date) VALUES (?, ?)", (b, today))
++                elif row["first_missing_date"] < today:
++                    removed_list.append(b)
++                    conn.execute("DELETE FROM wl_pending_removal WHERE barcode = ?", (b,))
++
++    new_wl = sorted((current_wl - set(removed_list)) | set(to_add))
++    with db.tx() as conn:
++        conn.execute("DELETE FROM write_allowlist")
++        for bc in new_wl:
++            conn.execute("INSERT INTO write_allowlist (barcode, updated_at, operator) VALUES (?, ?, 'whitelist_daily')", (bc, now_iso))
++        conn.execute("UPDATE allowlist_meta SET updated_at = ?, operator = 'whitelist_daily' WHERE id = 1", (now_iso,))
++
++    actual_count = db.get_allowlist()["count"]
++    stats = {
++        "added": len(to_add),
++        "removed": len(removed_list),
++        "backlog": max(0, len(qualified) - len(to_add)),
++        "scopeSize": scope_size,
++        "qualifiedPool": len(qualified),
++        "currentCount": actual_count,
++        "shrinkTriggered": shrink_triggered,
++    }
++    db.update_job_status("whitelist_daily", "ok", now_iso, f"每日白名单对账完成: +{len(to_add)} / -{len(removed_list)}", stats)
++    return {"status": "ok", "stats": stats}
++
+     for it in failed_items:
+         plat = it["platform"]
+         tcode = it["warehouse_code"] or it["store_code"]
+@@ -1041,3 +1136,96 @@
+                 )
+ 
+     return _recompute_task_header(db, task_id, now_iso)
++
++
++def run_whitelist_daily(db: Database, now: datetime) -> dict[str, Any]:
++    now_iso = format_iso_utc(now)
++    today = now.strftime("%Y-%m-%d")
++
++    mr = db.query_one("SELECT last_status, last_run_at FROM jobs WHERE job_id = 'mapping_rebuild'")
++    if not mr or mr["last_status"] != "ok" or not mr["last_run_at"] or not str(mr["last_run_at"]).startswith(today):
++        stats = {"added": 0, "removed": 0, "backlog": 0, "scopeSize": 0, "qualifiedPool": 0, "currentCount": db.get_allowlist()["count"], "shrinkTriggered": False}
++        db.update_job_status("whitelist_daily", "skipped", now_iso, "当晨 mapping_rebuild 尚未成功运行，跳过", stats)
++        return {"status": "skipped", "stats": stats}
++
++    scope_rows = db.query_all(
++        "SELECT barcode FROM sku_mapping WHERE in_scope = 1 AND is_combo_parent = 0 AND (riverb_sku IS NOT NULL OR swiftc_sku IS NOT NULL OR cloudx_sku IS NOT NULL) ORDER BY barcode ASC"
++    )
++    scope_set = {r["barcode"] for r in scope_rows}
++    scope_size = len(scope_set)
++
++    # 萎缩检查
++    base_row = db.query_one("SELECT scope_size FROM wl_scope_baseline WHERE id = 1")
++    shrink_triggered = False
++    if base_row and int(base_row["scope_size"]) > 0:
++        base_size = int(base_row["scope_size"])
++        if (base_size - scope_size) / base_size > wl_shrink_pct():
++            shrink_triggered = True
++
++    if shrink_triggered:
++        rev = hashlib.sha256(f"{today}:{scope_size}".encode("utf-8")).hexdigest()[:12]
++        with db.tx() as conn:
++            conn.execute(
++                """
++                INSERT INTO attention_state (ack_key, ack_revision, severity, title, message, count, updated_at)
++                VALUES ('wl-scope-shrink', ?, 'high', '同步范围异常萎缩', ?, ?, ?)
++                ON CONFLICT(ack_key) DO UPDATE SET
++                    ack_revision = excluded.ack_revision,
++                    message = excluded.message,
++                    count = excluded.count,
++                    updated_at = excluded.updated_at
++                """,
++                (rev, f"当前有效同步范围 {scope_size} 较基线萎缩超阈值", scope_size, now_iso),
++            )
++    else:
++        with db.tx() as conn:
++            conn.execute("INSERT OR REPLACE INTO wl_scope_baseline (id, scope_size, updated_at) VALUES (1, ?, ?)", (scope_size, now_iso))
++            conn.execute("DELETE FROM attention_state WHERE ack_key = 'wl-scope-shrink'")
++
++    # 近 7 日真实写入失败商品
++    seven_days_ago = format_iso_utc(now - timedelta(days=7))
++    failed_rows = db.query_all(
++        "SELECT DISTINCT barcode FROM task_items WHERE status = 'failed' AND dry_run = 0 AND updated_at >= ?",
++        (seven_days_ago,),
++    )
++    recent_failed = {r["barcode"] for r in failed_rows}
++
++    current_wl = set(db.get_allowlist()["barcodes"])
++    qualified = sorted(b for b in scope_set if b not in recent_failed and b not in current_wl)
++    cap = wl_daily_add_cap()
++    to_add = qualified[:cap]
++
++    removed_list: list[str] = []
++    if not shrink_triggered:
++        missing = sorted(b for b in current_wl if b not in scope_set)
++        with db.tx() as conn:
++            # 回到范围的撤销待移除标记
++            for b in current_wl & scope_set:
++                conn.execute("DELETE FROM wl_pending_removal WHERE barcode = ?", (b,))
++            for b in missing:
++                row = conn.execute("SELECT first_missing_date FROM wl_pending_removal WHERE barcode = ?", (b,)).fetchone()
++                if not row:
++                    conn.execute("INSERT INTO wl_pending_removal (barcode, first_missing_date) VALUES (?, ?)", (b, today))
++                elif row["first_missing_date"] < today:
++                    removed_list.append(b)
++                    conn.execute("DELETE FROM wl_pending_removal WHERE barcode = ?", (b,))
++
++    new_wl = sorted((current_wl - set(removed_list)) | set(to_add))
++    with db.tx() as conn:
++        conn.execute("DELETE FROM write_allowlist")
++        for bc in new_wl:
++            conn.execute("INSERT INTO write_allowlist (barcode, updated_at, operator) VALUES (?, ?, 'whitelist_daily')", (bc, now_iso))
++        conn.execute("UPDATE allowlist_meta SET updated_at = ?, operator = 'whitelist_daily' WHERE id = 1", (now_iso,))
++
++    actual_count = db.get_allowlist()["count"]
++    stats = {
++        "added": len(to_add),
++        "removed": len(removed_list),
++        "backlog": max(0, len(qualified) - len(to_add)),
++        "scopeSize": scope_size,
++        "qualifiedPool": len(qualified),
++        "currentCount": actual_count,
++        "shrinkTriggered": shrink_triggered,
++    }
++    db.update_job_status("whitelist_daily", "ok", now_iso, f"每日白名单对账完成: +{len(to_add)} / -{len(removed_list)}", stats)
++    return {"status": "ok", "stats": stats}

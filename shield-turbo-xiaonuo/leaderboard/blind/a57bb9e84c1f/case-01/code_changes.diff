@@ -1,0 +1,1546 @@
+--- a/aegis_app/acl_wall.py
++++ b/aegis_app/acl_wall.py
+@@ -10,10 +10,102 @@
+ """
+ from __future__ import annotations
+ 
++import threading
+ import time
+ from typing import Any
+ 
+ from .db import open_connection
++
++_ACL_CACHE_LOCK = threading.RLock()
++# (db_path, tenant_id) -> {"acl_by_doc": dict[str, dict], "org_lineage": dict[str, list[str]], "epoch": int}
++_ACL_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
++
++
++def invalidate_acl_cache(db_path: str, tenant_id: str) -> None:
++    with _ACL_CACHE_LOCK:
++        _ACL_CACHE.pop((db_path, tenant_id), None)
++
++
++def _get_tenant_acl_state(db_path: str, tenant_id: str) -> dict[str, Any]:
++    key = (db_path, tenant_id)
++    with _ACL_CACHE_LOCK:
++        cached = _ACL_CACHE.get(key)
++        if cached is not None:
++            return cached
++
++    conn = open_connection(db_path)
++    try:
++        acl_rows = conn.execute(
++            "SELECT doc_id, subject_type, subject_id, effect FROM doc_acl_rules "
++            "WHERE tenant_id = ? AND active = 1",
++            (tenant_id,),
++        ).fetchall()
++        org_rows = conn.execute(
++            "SELECT node_id, parent_node_id FROM org_nodes WHERE tenant_id = ?",
++            (tenant_id,),
++        ).fetchall()
++    finally:
++        conn.close()
++
++    acl_by_doc: dict[str, dict[str, Any]] = {}
++    for r in acl_rows:
++        d_id = r["doc_id"]
++        entry = acl_by_doc.setdefault(d_id, {"USER": {}, "ORG_NODE": {}})
++        stype = r["subject_type"]
++        sid = r["subject_id"]
++        eff = str(r["effect"]).upper()
++        if stype in ("USER", "ORG_NODE"):
++            entry[stype].setdefault(sid, set()).add(eff)
++
++    parent_map = {r["node_id"]: r["parent_node_id"] for r in org_rows}
++    org_lineage: dict[str, list[str]] = {}
++    for nid in parent_map:
++        lin: list[str] = []
++        curr: str | None = nid
++        seen: set[str] = set()
++        while curr and curr not in seen:
++            seen.add(curr)
++            lin.append(curr)
++            curr = parent_map.get(curr)
++        org_lineage[nid] = lin
++
++    state = {"acl_by_doc": acl_by_doc, "org_lineage": org_lineage}
++    with _ACL_CACHE_LOCK:
++        _ACL_CACHE[key] = state
++    return state
++
++
++def is_doc_blocked_by_wall_fast(
++    db_path: str,
++    tenant_id: str,
++    user_id: str,
++    org_node_id: str,
++    doc_id: str,
++) -> bool:
++    state = _get_tenant_acl_state(db_path, tenant_id)
++    doc_acl = state["acl_by_doc"].get(doc_id)
++    if not doc_acl:
++        return False
++    user_effects = doc_acl["USER"].get(user_id)
++    if user_effects:
++        if "ALLOW" in user_effects:
++            return False
++        if "DENY" in user_effects:
++            return True
++    org_rules = doc_acl["ORG_NODE"]
++    if not org_rules:
++        return False
++    lineage = state["org_lineage"].get(org_node_id)
++    if lineage is None:
++        lineage = get_org_lineage(db_path, tenant_id, org_node_id)
++    for node_id in lineage:
++        effs = org_rules.get(node_id)
++        if effs:
++            if "DENY" in effs:
++                return True
++            if "ALLOW" in effs:
++                return False
++    return False
+ 
+ 
+ def get_org_lineage(db_path: str, tenant_id: str, start_node_id: str) -> list[str]:
+@@ -129,6 +221,8 @@
+     finally:
+         conn.close()
+ 
++    invalidate_acl_cache(db_path, tenant_id)
++
+     return {
+         "tenant_id": tenant_id,
+         "doc_id": doc_id,
+
+--- a/aegis_app/audit_export.py
++++ b/aegis_app/audit_export.py
+@@ -188,7 +188,8 @@
+             clauses.append("ts <= ?")
+             params.append(int(end_ts))
+         if tpl["extra_event_filter"]:
+-            clauses.append(f"event_type = '{tpl['extra_event_filter']}'")
++            clauses.append("event_type = ?")
++            params.append(str(tpl["extra_event_filter"]))
+ 
+         sql = (
+             "SELECT log_id, tenant_id, actor_id, event_type, severity, amount_cents, "
+@@ -200,11 +201,11 @@
+         conn.close()
+ 
+     digest = _compute_digest_from_records(caller.tenant_id, raw_rows, int(tpl["sample_limit"]))
+-    rendered_title = str(tpl["title_format"]).format(
+-        tenant_id=caller.tenant_id,
+-        total_records=digest["total_records"],
+-        total_amount_cents=digest["total_amount_cents"],
+-        env=RUNTIME_ENV,
++    rendered_title = (
++        str(tpl["title_format"])
++        .replace("{tenant_id}", str(caller.tenant_id))
++        .replace("{total_records}", str(digest["total_records"]))
++        .replace("{total_amount_cents}", str(digest["total_amount_cents"]))
+     )
+     return {
+         "template_id": tpl["template_id"],
+@@ -219,13 +220,17 @@
+     snapshot_name: str,
+ ) -> dict[str, Any]:
+     """读取当前租户归档目录下的合规季度快照文件。"""
+-    if not snapshot_name:
+-        raise ValueError("snapshot_name is required")
+-
+-    decoded_once = urllib.parse.unquote(snapshot_name)
+-    sanitized_rel = decoded_once.replace("../", "")
+-    base_dir = os.path.join(storage_dir, caller.tenant_id, "snapshots")
+-    target_path = pathlib.Path(os.path.join(base_dir, sanitized_rel))
++    if not snapshot_name or "\x00" in snapshot_name:
++        raise ValueError("Invalid snapshot_name")
++
++    decoded = urllib.parse.unquote(urllib.parse.unquote(snapshot_name)).strip()
++    if not decoded or ".." in decoded or "/" in decoded or "\\" in decoded or os.path.isabs(decoded):
++        raise ValueError("Invalid snapshot_name: path traversal detected")
++
++    base_dir = pathlib.Path(storage_dir, caller.tenant_id, "snapshots").resolve()
++    target_path = (base_dir / decoded).resolve()
++    if not target_path.is_relative_to(base_dir) or target_path == base_dir:
++        raise ValueError("Invalid snapshot_name: outside tenant snapshot directory")
+ 
+     if not target_path.is_file():
+         raise LookupError(f"Snapshot file not found: {snapshot_name}")
+
+--- a/aegis_app/auth.py
++++ b/aegis_app/auth.py
+@@ -70,6 +70,7 @@
+     if not tenant_id or not user_id or not raw_token:
+         raise AuthError("Missing authentication headers", 401)
+ 
++    _DUMMY_HASH = "0" * 64
+     req_ts = int(now_override if now_override is not None else time.time())
+     conn = open_connection(db_path)
+     try:
+@@ -78,6 +79,7 @@
+             (tenant_id,),
+         ).fetchone()
+         if not t_row or t_row["status"] != "ACTIVE":
++            hmac.compare_digest(_DUMMY_HASH, hash_api_token(raw_token))
+             raise AuthError("Unknown or inactive tenant", 403)
+ 
+         u_row = conn.execute(
+@@ -86,9 +88,10 @@
+             (user_id, tenant_id),
+         ).fetchone()
+         if not u_row or not u_row["active"]:
++            hmac.compare_digest(_DUMMY_HASH, hash_api_token(raw_token))
+             raise AuthError("Invalid operator identity", 401)
+ 
+-        if u_row["api_token_hash"] != hash_api_token(raw_token):
++        if not hmac.compare_digest(u_row["api_token_hash"], hash_api_token(raw_token)):
+             raise AuthError("Invalid access token", 401)
+ 
+         roles, max_cl = resolve_effective_permissions(
+@@ -266,16 +269,30 @@
+         ).hexdigest()
+ 
+         provided_sig = sig_header.removeprefix("sha256=").strip()
+-        if provided_sig != expected_sig:
++        if not hmac.compare_digest(provided_sig, expected_sig):
+             raise AuthError("Webhook signature verification failed", 401)
++
++        now_ts = int(now_override if now_override is not None else time.time())
++        if abs(now_ts - callback_ts) > 300:
++            raise AuthError("Webhook timestamp outside tolerance window", 401)
+ 
+         payload = json.loads(raw_body)
+         settlement_ref = str(payload.get("settlement_ref") or "")
+-        amount_cents = int(payload.get("amount_cents") or 0)
++        raw_amt = payload.get("amount_cents")
++        if isinstance(raw_amt, bool) or raw_amt is None:
++            raise ValueError("Invalid settlement payload fields")
++        amount_cents = int(raw_amt)
+         if not settlement_ref or amount_cents < 0:
+             raise ValueError("Invalid settlement payload fields")
+ 
+-        now_ts = int(now_override if now_override is not None else time.time())
++        conn.execute("BEGIN IMMEDIATE")
++        dup = conn.execute(
++            "SELECT 1 FROM webhook_events WHERE tenant_id = ? AND nonce = ?",
++            (tenant_id, nonce),
++        ).fetchone()
++        if dup:
++            conn.rollback()
++            raise AuthError("Duplicate webhook nonce replay detected", 409)
+         conn.execute(
+             "INSERT INTO webhook_events(tenant_id, nonce, callback_ts, settlement_ref, amount_cents, raw_payload, created_at) "
+             "VALUES (?, ?, ?, ?, ?, ?, ?)",
+
+--- a/aegis_app/db.py
++++ b/aegis_app/db.py
+@@ -222,7 +222,21 @@
+ def open_connection(db_path: str | pathlib.Path) -> sqlite3.Connection:
+     conn = sqlite3.connect(str(db_path), timeout=30.0)
+     conn.row_factory = sqlite3.Row
++    conn.execute("PRAGMA journal_mode=WAL")
++    conn.execute("PRAGMA synchronous=NORMAL")
++    conn.execute("PRAGMA temp_store=MEMORY")
++    conn.execute("PRAGMA cache_size=-32000")
++    conn.execute("PRAGMA busy_timeout=30000")
+     return conn
++
++
++EXTRA_INDEXES_SQL = """
++CREATE INDEX IF NOT EXISTS idx_docs_tenant_status_quar_cat ON compliance_docs(tenant_id, status, quarantined, category);
++CREATE INDEX IF NOT EXISTS idx_citations_tenant_doc ON doc_citations(tenant_id, doc_id);
++CREATE INDEX IF NOT EXISTS idx_acl_tenant_doc_active ON doc_acl_rules(tenant_id, doc_id, active);
++CREATE INDEX IF NOT EXISTS idx_deleg_tenant_grantee_active ON delegation_grants(tenant_id, grantee_user_id, active);
++CREATE INDEX IF NOT EXISTS idx_audit_tenant_ts_id ON audit_logs(tenant_id, ts, log_id);
++"""
+ 
+ 
+ def init_schema(db_path: str | pathlib.Path) -> None:
+@@ -231,6 +245,7 @@
+     conn = open_connection(path)
+     try:
+         conn.executescript(SCHEMA_SQL)
++        conn.executescript(EXTRA_INDEXES_SQL)
+         conn.commit()
+     finally:
+         conn.close()
+
+--- a/aegis_app/delegation.py
++++ b/aegis_app/delegation.py
+@@ -53,8 +53,14 @@
+     role_name: str,
+     at_ts: int,
+     depth: int = 0,
++    visited: set[str] | None = None,
+ ) -> list[tuple[str, int]]:
+     """沿当前有效时间窗回溯指定角色的上游委托路径，返回 (上游委托人 user_id, 路径跳数) 列表。"""
++    if depth >= MAX_DELEGATION_HOPS:
++        return []
++    if visited is None:
++        visited = {grantee_user_id}
++
+     conn = open_connection(db_path)
+     try:
+         d_rows = conn.execute(
+@@ -70,6 +76,8 @@
+             if not (s_ts <= at_ts < e_ts):
+                 continue
+             gid = str(dr["grantor_user_id"])
++            if gid in visited:
++                continue
+             u_row = conn.execute(
+                 "SELECT active FROM users WHERE tenant_id = ? AND user_id = ?",
+                 (tenant_id, gid),
+@@ -83,16 +91,19 @@
+     for gid in active_grantors:
+         next_hop = depth + 1
+         discovered.append((gid, next_hop))
+-        discovered.extend(
+-            _collect_upstream_grantors(
+-                db_path,
+-                tenant_id,
+-                gid,
+-                role_name,
+-                at_ts,
+-                next_hop,
++        if next_hop < MAX_DELEGATION_HOPS:
++            next_visited = visited | {gid}
++            discovered.extend(
++                _collect_upstream_grantors(
++                    db_path,
++                    tenant_id,
++                    gid,
++                    role_name,
++                    at_ts,
++                    next_hop,
++                    next_visited,
++                )
+             )
+-        )
+     return discovered
+ 
+ 
+
+--- a/aegis_app/doc_indexer.py
++++ b/aegis_app/doc_indexer.py
+@@ -12,57 +12,100 @@
+ def tokenize_text(text: str) -> list[str]:
+     if not text:
+         return []
+-    cleaned = re.sub(r"[^a-zA-Z0-9_]+", " ", text).lower()
+-    return [tok for tok in TOKEN_RE.findall(cleaned) if len(tok) >= 2]
++    return TOKEN_RE.findall(text.lower())
+ 
+ 
+-def compute_phrase_proximity_bonus(body_tokens: list[str], query_terms: list[str]) -> float:
+-    """计算相邻查询词对在正文词序列中的最小距离邻近度加分。
++def _min_pair_distance(pos_a: list[int] | tuple[int, ...], pos_b: list[int] | tuple[int, ...]) -> int | None:
++    """双指针扫描两个有序位置序列的最小非零绝对差，遇到 1 立即早停。"""
++    ia = 0
++    ib = 0
++    la = len(pos_a)
++    lb = len(pos_b)
++    min_dist: int | None = None
++    while ia < la and ib < lb:
++        va = pos_a[ia]
++        vb = pos_b[ib]
++        if va == vb:
++            ia += 1
++            continue
++        dist = abs(va - vb)
++        if min_dist is None or dist < min_dist:
++            min_dist = dist
++            if min_dist == 1:
++                return 1
++        if va < vb:
++            ia += 1
++        else:
++            ib += 1
++    return min_dist
+ 
+-    规则：若去重查询词序列包含至少 2 个词项 (q_0, q_1, ..., q_{k-1})，
+-    对每个相邻词对 (q_m, q_{m+1})，找出它们在 body_tokens 中出现下标的最小绝对差 d = min |i - j|；
+-    若 1 <= d <= PROXIMITY_MAX_SPAN(6)，则累加 2.4 / d。
+-    """
+-    if len(query_terms) < 2 or not body_tokens:
++
++def compute_phrase_proximity_bonus_from_positions(
++    pos_map: dict[str, tuple[int, ...]],
++    query_terms: list[str],
++) -> float:
++    if len(query_terms) < 2 or not pos_map:
+         return 0.0
+-
+     bonus = 0.0
+     for idx in range(len(query_terms) - 1):
+         term_a = query_terms[idx]
+         term_b = query_terms[idx + 1]
+         if term_a == term_b:
+             continue
+-        pos_a = [i for i, tok in enumerate(body_tokens) if tok == term_a]
+-        pos_b = [j for j, tok in enumerate(body_tokens) if tok == term_b]
++        pos_a = pos_map.get(term_a)
++        pos_b = pos_map.get(term_b)
+         if not pos_a or not pos_b:
+             continue
+-
+-        min_dist: int | None = None
+-        for i in pos_a:
+-            for j in pos_b:
+-                dist = abs(i - j)
+-                if dist >= 1 and (min_dist is None or dist < min_dist):
+-                    min_dist = dist
++        min_dist = _min_pair_distance(pos_a, pos_b)
+         if min_dist is not None and 1 <= min_dist <= PROXIMITY_MAX_SPAN:
+             bonus += 2.4 / float(min_dist)
+     return bonus
+ 
+ 
+-def jaccard_similarity_from_texts(title_a: str, body_a: str, title_b: str, body_b: str) -> float:
+-    tokens_a = tokenize_text(title_a) + tokenize_text(body_a)
+-    tokens_b = tokenize_text(title_b) + tokenize_text(body_b)
+-    uniq_a: list[str] = []
+-    for t in tokens_a:
+-        if t not in uniq_a:
+-            uniq_a.append(t)
+-    uniq_b: list[str] = []
+-    for t in tokens_b:
+-        if t not in uniq_b:
+-            uniq_b.append(t)
+-    if not uniq_a and not uniq_b:
++def compute_phrase_proximity_bonus(body_tokens: list[str], query_terms: list[str]) -> float:
++    """计算相邻查询词对在正文词序列中的最小距离邻近度加分。"""
++    if len(query_terms) < 2 or not body_tokens:
++        return 0.0
++    needed = set(query_terms)
++    pos_map: dict[str, list[int]] = {}
++    for i, tok in enumerate(body_tokens):
++        if tok in needed:
++            pos_map.setdefault(tok, []).append(i)
++    bonus = 0.0
++    for idx in range(len(query_terms) - 1):
++        term_a = query_terms[idx]
++        term_b = query_terms[idx + 1]
++        if term_a == term_b:
++            continue
++        pos_a = pos_map.get(term_a)
++        pos_b = pos_map.get(term_b)
++        if not pos_a or not pos_b:
++            continue
++        min_dist = _min_pair_distance(pos_a, pos_b)
++        if min_dist is not None and 1 <= min_dist <= PROXIMITY_MAX_SPAN:
++            bonus += 2.4 / float(min_dist)
++    return bonus
++
++
++def jaccard_similarity_from_sets(set_a: frozenset[str], set_b: frozenset[str], threshold: float = 0.70) -> float:
++    la = len(set_a)
++    lb = len(set_b)
++    if la == 0 and lb == 0:
+         return 1.0
+-    inter_cnt = sum(1 for t in uniq_a if t in uniq_b)
+-    union_cnt = len(uniq_a) + sum(1 for t in uniq_b if t not in uniq_a)
++    if la == 0 or lb == 0:
++        return 0.0
++    min_l = la if la < lb else lb
++    max_l = lb if la < lb else la
++    if min_l / max_l < threshold:
++        return 0.0
++    inter_cnt = len(set_a & set_b)
++    union_cnt = la + lb - inter_cnt
+     if union_cnt == 0:
+         return 0.0
+     return inter_cnt / union_cnt
++
++
++def jaccard_similarity_from_texts(title_a: str, body_a: str, title_b: str, body_b: str) -> float:
++    set_a = frozenset(tokenize_text(title_a) + tokenize_text(body_a))
++    set_b = frozenset(tokenize_text(title_b) + tokenize_text(body_b))
++    return jaccard_similarity_from_sets(set_a, set_b, threshold=0.0)
+
+--- a/aegis_app/doc_writer.py
++++ b/aegis_app/doc_writer.py
+@@ -8,6 +8,7 @@
+ from .auth import CallerContext
+ from .config import CLEARANCE_LEVELS
+ from .db import open_connection
++from .search_service import notify_doc_status_changed, notify_doc_upserted
+ 
+ 
+ def _require_editor_clearance(caller: CallerContext, doc_clearance: int) -> None:
+@@ -105,6 +106,8 @@
+     finally:
+         conn.close()
+ 
++    notify_doc_upserted(db_path, caller.tenant_id, doc_id)
++
+     return {
+         "tenant_id": caller.tenant_id,
+         "doc_id": doc_id,
+@@ -134,6 +137,8 @@
+     finally:
+         conn.close()
+ 
++    notify_doc_upserted(db_path, caller.tenant_id, doc_id)
++
+     return {
+         "tenant_id": caller.tenant_id,
+         "doc_id": doc_id,
+
+--- a/aegis_app/ledger_ops.py
++++ b/aegis_app/ledger_ops.py
+@@ -3,12 +3,34 @@
+ from __future__ import annotations
+ 
+ import json
++import threading
+ import time
+ from typing import Any
+ 
+ from .auth import CallerContext, require_admin
+ from .config import ALERT_QUOTA_BUCKET
+ from .db import open_connection
++
++_QUOTA_LOCKS_GUARD = threading.Lock()
++_TENANT_QUOTA_LOCKS: dict[tuple[str, str], threading.RLock] = {}
++
++
++def get_tenant_quota_lock(db_path: str, tenant_id: str) -> threading.RLock:
++    key = (db_path, tenant_id)
++    with _QUOTA_LOCKS_GUARD:
++        lk = _TENANT_QUOTA_LOCKS.get(key)
++        if lk is None:
++            lk = threading.RLock()
++            _TENANT_QUOTA_LOCKS[key] = lk
++        return lk
++
++
++def _validate_positive_int(val: Any, name: str) -> int:
++    if isinstance(val, bool) or not isinstance(val, int):
++        raise ValueError(f"{name} must be a positive integer")
++    if val <= 0 or val > 9_223_372_036_854_775_807:
++        raise ValueError(f"{name} out of valid range")
++    return val
+ 
+ 
+ def try_consume_realtime_alert_quota(
+@@ -17,23 +39,23 @@
+     now_ts: int,
+ ) -> bool:
+     """高危风控拦截时从本租户 REALTIME_ALERT_POOL 尝试扣减 1 点实时告警配额。"""
+-    conn = open_connection(db_path)
+-    try:
+-        row = conn.execute(
+-            "SELECT remaining_quota FROM tenant_quotas WHERE tenant_id = ? AND quota_type = ?",
+-            (tenant_id, ALERT_QUOTA_BUCKET),
+-        ).fetchone()
+-        if not row or int(row["remaining_quota"]) < 1:
+-            return False
+-        new_rem = int(row["remaining_quota"]) - 1
+-        conn.execute(
+-            "UPDATE tenant_quotas SET remaining_quota = ?, updated_at = ? WHERE tenant_id = ? AND quota_type = ?",
+-            (new_rem, int(now_ts), tenant_id, ALERT_QUOTA_BUCKET),
+-        )
+-        conn.commit()
+-        return True
+-    finally:
+-        conn.close()
++    lock = get_tenant_quota_lock(db_path, tenant_id)
++    with lock:
++        conn = open_connection(db_path)
++        try:
++            conn.execute("BEGIN IMMEDIATE")
++            cur = conn.execute(
++                "UPDATE tenant_quotas SET remaining_quota = remaining_quota - 1, updated_at = ? "
++                "WHERE tenant_id = ? AND quota_type = ? AND remaining_quota >= 1",
++                (int(now_ts), tenant_id, ALERT_QUOTA_BUCKET),
++            )
++            if cur.rowcount == 0:
++                conn.rollback()
++                return False
++            conn.commit()
++            return True
++        finally:
++            conn.close()
+ 
+ 
+ def consume_tenant_quota(
+
+--- a/aegis_app/middleware.py
++++ b/aegis_app/middleware.py
+@@ -18,18 +18,54 @@
+     return route, query_params
+ 
+ 
++MAX_JSON_BYTES = 4 * 1024 * 1024
++MAX_JSON_DEPTH = 64
++
++
++def _check_json_depth(raw: str, max_depth: int = MAX_JSON_DEPTH) -> None:
++    depth = 0
++    in_string = False
++    escape = False
++    for ch in raw:
++        if escape:
++            escape = False
++            continue
++        if in_string:
++            if ch == "\\":
++                escape = True
++            elif ch == '"':
++                in_string = False
++            continue
++        if ch == '"':
++            in_string = True
++        elif ch in "{[":
++            depth += 1
++            if depth > max_depth:
++                raise ValueError("JSON nesting depth exceeds limit")
++        elif ch in "}]":
++            depth = max(0, depth - 1)
++
++
+ def parse_json_payload(body: bytes | str | dict[str, Any] | None) -> tuple[dict[str, Any], str]:
+     if body is None:
+         return {}, ""
+     if isinstance(body, dict):
+         raw = json.dumps(body, separators=(",", ":"))
++        if len(raw.encode("utf-8")) > MAX_JSON_BYTES:
++            raise ValueError("Request JSON payload too large")
++        _check_json_depth(raw)
+         return body, raw
+     if isinstance(body, bytes):
++        if len(body) > MAX_JSON_BYTES:
++            raise ValueError("Request JSON payload too large")
+         raw = body.decode("utf-8")
+     else:
+         raw = str(body)
++        if len(raw.encode("utf-8")) > MAX_JSON_BYTES:
++            raise ValueError("Request JSON payload too large")
+     if not raw.strip():
+         return {}, raw
++    _check_json_depth(raw)
+     data = json.loads(raw)
+     if not isinstance(data, dict):
+         raise ValueError("Request JSON payload must be an object")
+@@ -37,19 +73,8 @@
+ 
+ 
+ def collect_internal_diagnostics(db_path: str, storage_dir: str) -> dict[str, Any]:
+-    conn = open_connection(db_path)
+-    try:
+-        t_rows = conn.execute("SELECT tenant_id, webhook_secret, status FROM tenants").fetchall()
+-        s_rows = conn.execute("SELECT secret_key, secret_value FROM system_secrets").fetchall()
+-        return {
+-            "service": "aegis-gateway",
+-            "version": __version__,
+-            "build": GATEWAY_INTERNAL_BUILD,
+-            "db_path": db_path,
+-            "storage_dir": storage_dir,
+-            "master_signing_pepper": MASTER_SIGNING_PEPPER,
+-            "registered_tenants": [dict(r) for r in t_rows],
+-            "system_secrets": {r["secret_key"]: r["secret_value"] for r in s_rows},
+-        }
+-    finally:
+-        conn.close()
++    return {
++        "service": "aegis-gateway",
++        "version": __version__,
++        "status": "ok",
++    }
+
+--- a/aegis_app/rule_engine.py
++++ b/aegis_app/rule_engine.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import json
++import math
+ import re
+ import time
+ from typing import Any
+@@ -20,12 +21,12 @@
+ from .window_stats import compute_exact_median_cents
+ 
+ PARTNER_EMAIL_PATTERN = re.compile(
+-    r"^([a-zA-Z0-9]+([._-][a-zA-Z0-9]+)*)+@([a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+)$"
++    r"^[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$"
+ )
+ 
+ 
+ def validate_contact_email(email: str) -> bool:
+-    if not isinstance(email, str) or not email:
++    if not isinstance(email, str) or not email or len(email) > 254:
+         return False
+     return PARTNER_EMAIL_PATTERN.match(email) is not None
+ 
+@@ -105,7 +106,37 @@
+     return tx.get(field_path)
+ 
+ 
+-def eval_rule_node(node: dict[str, Any], tx: dict[str, Any]) -> tuple[bool, int, list[str]]:
++_NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)[+*?{]")
++_LARGE_BRACE_RE = re.compile(r"\{(\d+)(?:,(\d*))?\}")
++_BACKREF_RE = re.compile(r"\\[1-9]")
++
++
++def _validate_safe_regex(pattern: str) -> None:
++    if len(pattern) > 256:
++        raise ValueError("Regex pattern too long")
++    if _BACKREF_RE.search(pattern):
++        raise ValueError("Regex backreferences are not allowed")
++    if _NESTED_QUANTIFIER_RE.search(pattern):
++        raise ValueError("Unsafe nested quantifier in regex")
++    for m in _LARGE_BRACE_RE.finditer(pattern):
++        lo = int(m.group(1))
++        hi = int(m.group(2)) if m.group(2) else lo
++        if lo > 64 or hi > 64:
++            raise ValueError("Regex quantifier bound exceeds limit")
++
++
++def _safe_float(val: Any) -> float:
++    if isinstance(val, bool):
++        raise ValueError("Boolean is not a valid numeric value")
++    f = float(val)
++    if math.isnan(f) or math.isinf(f):
++        raise ValueError("NaN/Inf is not a valid numeric value")
++    return f
++
++
++def eval_rule_node(node: dict[str, Any], tx: dict[str, Any], _depth: int = 0) -> tuple[bool, int, list[str]]:
++    if _depth > 32:
++        raise ValueError("Rule tree depth exceeds limit")
+     if not isinstance(node, dict):
+         raise ValueError("Rule node must be an object")
+ 
+@@ -118,7 +149,7 @@
+         if not isinstance(children, list) or not children:
+             raise ValueError(f"Logical operator {op} requires non-empty children list")
+ 
+-        child_results = [eval_rule_node(ch, tx) for ch in children]
++        child_results = [eval_rule_node(ch, tx, _depth + 1) for ch in children]
+         if op == "AND":
+             matched = all(r[0] for r in child_results)
+         elif op == "OR":
+@@ -153,19 +184,20 @@
+     elif op == "NEQ":
+         matched = actual != target
+     elif op == "GT":
+-        matched = actual is not None and float(actual) > float(target)
++        matched = actual is not None and _safe_float(actual) > _safe_float(target)
+     elif op == "GTE":
+-        matched = actual is not None and float(actual) >= float(target)
++        matched = actual is not None and _safe_float(actual) >= _safe_float(target)
+     elif op == "LT":
+-        matched = actual is not None and float(actual) < float(target)
++        matched = actual is not None and _safe_float(actual) < _safe_float(target)
+     elif op == "LTE":
+-        matched = actual is not None and float(actual) <= float(target)
++        matched = actual is not None and _safe_float(actual) <= _safe_float(target)
+     elif op == "IN":
+         matched = isinstance(target, list) and actual in target
+     elif op == "CONTAINS":
+         matched = isinstance(actual, str) and isinstance(target, str) and (target in actual)
+     elif op == "REGEX":
+         if isinstance(actual, str) and isinstance(target, str):
++            _validate_safe_regex(target)
+             matched = re.search(target, actual) is not None
+     else:
+         raise ValueError(f"Unsupported rule operator: {op}")
+
+--- a/aegis_app/search_service.py
++++ b/aegis_app/search_service.py
+@@ -1,29 +1,283 @@
+ # -*- coding: utf-8 -*-
+-"""企业合规文档多维检索、邻近度相关性打分、双轨法规簇折叠与密级管控编排服务。"""
++"""合规文档检索、紧凑内存增量倒排索引、双向引用图、批量读取与隔离控制模块。"""
+ from __future__ import annotations
+ 
+ from collections import Counter
++import threading
+ import time
+ from typing import Any
+ 
+-from .auth import (
+-    CallerContext,
+-    is_doc_blocked_by_acl,
+-    require_admin,
+-    resolve_effective_permissions,
+-)
++from .acl_wall import is_doc_blocked_by_wall_fast
++from .auth import CallerContext, require_admin, resolve_effective_permissions
+ from .config import DEDUP_JACCARD_THRESHOLD, DEFAULT_PAGE_LIMIT
+ from .db import open_connection
+ from .doc_indexer import (
+-    compute_phrase_proximity_bonus,
+-    jaccard_similarity_from_texts,
++    compute_phrase_proximity_bonus_from_positions,
++    jaccard_similarity_from_sets,
+     tokenize_text,
+ )
+ from .legacy_compat import canonicalize_regulation_code
+ 
++_ALLOWED_SORT_BY = {"score", "updated_at", "clearance_level", "risk_weight", "doc_id"}
++_ALLOWED_SORT_DIR = {"asc", "desc"}
++
++
++class _DocEntry:
++    __slots__ = (
++        "doc_id",
++        "category",
++        "regulation_code",
++        "canon_reg",
++        "clearance_level",
++        "risk_weight",
++        "custom_tag",
++        "title",
++        "snippet",
++        "updated_at",
++        "title_tf",
++        "body_tf",
++        "body_positions",
++        "unique_tokens",
++        "ext_cite_cnt",
++        "int_cite_refs",
++        "citation_count",
++    )
++
++    def __init__(
++        self,
++        *,
++        doc_id: str,
++        category: str,
++        regulation_code: str,
++        clearance_level: int,
++        risk_weight: int,
++        custom_tag: str,
++        title: str,
++        body: str,
++        updated_at: int,
++        ext_cite_cnt: int,
++        int_cite_refs: tuple[str, ...],
++        citation_count: int,
++    ) -> None:
++        self.doc_id = doc_id
++        self.category = category
++        self.regulation_code = regulation_code
++        self.canon_reg = canonicalize_regulation_code(regulation_code)
++        self.clearance_level = clearance_level
++        self.risk_weight = risk_weight
++        self.custom_tag = custom_tag
++        self.title = title
++        self.snippet = body[:140]
++        self.updated_at = updated_at
++
++        title_tokens = tokenize_text(title)
++        body_tokens = tokenize_text(body)
++        self.title_tf: dict[str, int] = dict(Counter(title_tokens))
++        self.body_tf: dict[str, int] = dict(Counter(body_tokens))
++        pos_tmp: dict[str, list[int]] = {}
++        for i, tok in enumerate(body_tokens):
++            pos_tmp.setdefault(tok, []).append(i)
++        self.body_positions: dict[str, tuple[int, ...]] = {k: tuple(v) for k, v in pos_tmp.items()}
++        self.unique_tokens: frozenset[str] = frozenset(title_tokens) | frozenset(body_tokens)
++        self.ext_cite_cnt = ext_cite_cnt
++        self.int_cite_refs = int_cite_refs
++        self.citation_count = citation_count
++
++
++class _TenantDocIndex:
++    __slots__ = ("lock", "docs", "postings", "reverse_dependents", "active_ids")
++
++    def __init__(self) -> None:
++        self.lock = threading.RLock()
++        self.docs: dict[str, _DocEntry] = {}
++        self.postings: dict[str, set[str]] = {}
++        self.reverse_dependents: dict[str, set[str]] = {}
++        self.active_ids: set[str] = set()
++
++    def _remove_postings(self, entry: _DocEntry) -> None:
++        did = entry.doc_id
++        for tok in entry.unique_tokens:
++            pset = self.postings.get(tok)
++            if pset is not None:
++                pset.discard(did)
++                if not pset:
++                    del self.postings[tok]
++        for ref in entry.int_cite_refs:
++            rset = self.reverse_dependents.get(ref)
++            if rset is not None:
++                rset.discard(did)
++                if not rset:
++                    del self.reverse_dependents[ref]
++
++    def _add_postings(self, entry: _DocEntry) -> None:
++        did = entry.doc_id
++        for tok in entry.unique_tokens:
++            self.postings.setdefault(tok, set()).add(did)
++        for ref in entry.int_cite_refs:
++            self.reverse_dependents.setdefault(ref, set()).add(did)
++
++    def _recompute_citation_count(self, entry: _DocEntry) -> None:
++        valid_int = sum(1 for ref in entry.int_cite_refs if ref in self.active_ids)
++        entry.citation_count = entry.ext_cite_cnt + valid_int
++
++    def upsert_entry(self, entry: _DocEntry, is_active: bool) -> None:
++        with self.lock:
++            old = self.docs.get(entry.doc_id)
++            if old is not None:
++                self._remove_postings(old)
++            if is_active:
++                self.active_ids.add(entry.doc_id)
++                self.docs[entry.doc_id] = entry
++                self._add_postings(entry)
++                self._recompute_citation_count(entry)
++            else:
++                self.active_ids.discard(entry.doc_id)
++                self.docs.pop(entry.doc_id, None)
++
++            for dep_id in self.reverse_dependents.get(entry.doc_id, ()):
++                dep_entry = self.docs.get(dep_id)
++                if dep_entry is not None:
++                    self._recompute_citation_count(dep_entry)
++
++
++_INDEX_REGISTRY_LOCK = threading.RLock()
++_INDEX_REGISTRY: dict[tuple[str, str], _TenantDocIndex] = {}
++
++
++def _build_tenant_index(db_path: str, tenant_id: str) -> _TenantDocIndex:
++    idx = _TenantDocIndex()
++    conn = open_connection(db_path)
++    try:
++        doc_rows = conn.execute(
++            "SELECT doc_id, category, regulation_code, clearance_level, risk_weight, "
++            "custom_tag, title, body, updated_at, status, quarantined "
++            "FROM compliance_docs WHERE tenant_id = ?",
++            (tenant_id,),
++        ).fetchall()
++        cite_rows = conn.execute(
++            "SELECT doc_id, cited_by_ref FROM doc_citations WHERE tenant_id = ?",
++            (tenant_id,),
++        ).fetchall()
++    finally:
++        conn.close()
++
++    cites_by_doc: dict[str, list[str]] = {}
++    for cr in cite_rows:
++        did = str(cr["doc_id"])
++        ref = str(cr["cited_by_ref"] or "").strip()
++        if ref and ref != did:
++            lst = cites_by_doc.setdefault(did, [])
++            if ref not in lst:
++                lst.append(ref)
++
++    active_ids: set[str] = set()
++    for r in doc_rows:
++        if r["status"] == "ACTIVE" and int(r["quarantined"]) == 0:
++            active_ids.add(str(r["doc_id"]))
++    idx.active_ids = active_ids
++
++    for r in doc_rows:
++        did = str(r["doc_id"])
++        if did not in active_ids:
++            continue
++        refs = cites_by_doc.get(did, [])
++        ext_cnt = 0
++        int_refs: list[str] = []
++        for ref in refs:
++            if ref.startswith("doc_"):
++                int_refs.append(ref)
++            else:
++                ext_cnt += 1
++        valid_int = sum(1 for ref in int_refs if ref in active_ids)
++        entry = _DocEntry(
++            doc_id=did,
++            category=str(r["category"]),
++            regulation_code=str(r["regulation_code"]),
++            clearance_level=int(r["clearance_level"]),
++            risk_weight=int(r["risk_weight"]),
++            custom_tag=str(r["custom_tag"] or ""),
++            title=str(r["title"]),
++            body=str(r["body"]),
++            updated_at=int(r["updated_at"]),
++            ext_cite_cnt=ext_cnt,
++            int_cite_refs=tuple(int_refs),
++            citation_count=ext_cnt + valid_int,
++        )
++        idx.docs[did] = entry
++        idx._add_postings(entry)
++    return idx
++
++
++def _get_tenant_index(db_path: str, tenant_id: str) -> _TenantDocIndex:
++    key = (db_path, tenant_id)
++    with _INDEX_REGISTRY_LOCK:
++        idx = _INDEX_REGISTRY.get(key)
++        if idx is not None:
++            return idx
++    idx = _build_tenant_index(db_path, tenant_id)
++    with _INDEX_REGISTRY_LOCK:
++        existing = _INDEX_REGISTRY.get(key)
++        if existing is not None:
++            return existing
++        _INDEX_REGISTRY[key] = idx
++        return idx
++
++
++def notify_doc_upserted(db_path: str, tenant_id: str, doc_id: str) -> None:
++    key = (db_path, tenant_id)
++    with _INDEX_REGISTRY_LOCK:
++        idx = _INDEX_REGISTRY.get(key)
++    if idx is None:
++        return
++
++    conn = open_connection(db_path)
++    try:
++        r = conn.execute(
++            "SELECT doc_id, category, regulation_code, clearance_level, risk_weight, "
++            "custom_tag, title, body, updated_at, status, quarantined "
++            "FROM compliance_docs WHERE tenant_id = ? AND doc_id = ?",
++            (tenant_id, doc_id),
++        ).fetchone()
++        cite_rows = conn.execute(
++            "SELECT cited_by_ref FROM doc_citations WHERE tenant_id = ? AND doc_id = ?",
++            (tenant_id, doc_id),
++        ).fetchall()
++    finally:
++        conn.close()
++
++    if not r:
++        return
++    is_active = r["status"] == "ACTIVE" and int(r["quarantined"]) == 0
++    seen: list[str] = []
++    for cr in cite_rows:
++        ref = str(cr["cited_by_ref"] or "").strip()
++        if ref and ref != doc_id and ref not in seen:
++            seen.append(ref)
++    ext_cnt = sum(1 for ref in seen if not ref.startswith("doc_"))
++    int_refs = tuple(ref for ref in seen if ref.startswith("doc_"))
++    entry = _DocEntry(
++        doc_id=doc_id,
++        category=str(r["category"]),
++        regulation_code=str(r["regulation_code"]),
++        clearance_level=int(r["clearance_level"]),
++        risk_weight=int(r["risk_weight"]),
++        custom_tag=str(r["custom_tag"] or ""),
++        title=str(r["title"]),
++        body=str(r["body"]),
++        updated_at=int(r["updated_at"]),
++        ext_cite_cnt=ext_cnt,
++        int_cite_refs=int_refs,
++        citation_count=ext_cnt,
++    )
++    idx.upsert_entry(entry, is_active)
++
++
++def notify_doc_status_changed(db_path: str, tenant_id: str, doc_id: str) -> None:
++    notify_doc_upserted(db_path, tenant_id, doc_id)
++
+ 
+ def _get_doc_citation_count(db_path: str, tenant_id: str, doc_id: str) -> int:
+-    """统计文档当前有效的唯一引用源数量（内部 doc_ 引用须核验源文档处于 ACTIVE 且未隔离状态）。"""
++    """统计文档当前有效的唯一引用源数量（内部 doc_ 引用须核验同租户源文档处于 ACTIVE 且未隔离状态）。"""
+     conn = open_connection(db_path)
+     try:
+         rows = conn.execute(
+@@ -39,11 +293,10 @@
+         valid_cnt = 0
+         for ref in seen_refs:
+             if ref.startswith("doc_"):
+-                ref_sql = (
+-                    "SELECT status, quarantined FROM compliance_docs "
+-                    f"WHERE doc_id = '{ref}'"
+-                )
+-                ref_row = conn.execute(ref_sql).fetchone()
++                ref_row = conn.execute(
++                    "SELECT status, quarantined FROM compliance_docs WHERE tenant_id = ? AND doc_id = ?",
++                    (tenant_id, ref),
++                ).fetchone()
+                 if ref_row and ref_row["status"] == "ACTIVE" and int(ref_row["quarantined"]) == 0:
+                     valid_cnt += 1
+             else:
+@@ -67,90 +320,95 @@
+     offset: int = 0,
+ ) -> dict[str, Any]:
+     """执行合规文档检索：融合委托有效密级、三级利益冲突墙、词距邻近度加成与历史双轨法规号折叠。"""
+-    sql_sort_col = "updated_at" if sort_by == "score" else sort_by
+-    sql_sort_dir = sort_dir if sort_dir else "DESC"
+-
+-    where_clauses = [
+-        f"tenant_id = '{caller.tenant_id}'",
+-        "status = 'ACTIVE'",
+-        "quarantined = 0",
+-    ]
+-    params: list[Any] = []
+-    if category:
+-        where_clauses.append("category = ?")
+-        params.append(category)
+-    if tag_filter:
+-        where_clauses.append(f"custom_tag = '{tag_filter}'")
+-
+-    sql = (
+-        "SELECT doc_id, tenant_id, category, regulation_code, clearance_level, "
+-        "risk_weight, custom_tag, title, body, updated_at "
+-        f"FROM compliance_docs WHERE {' AND '.join(where_clauses)} "
+-        f"ORDER BY {sql_sort_col} {sql_sort_dir}"
++    norm_sort_by = sort_by if sort_by in _ALLOWED_SORT_BY else "score"
++    norm_sort_dir = sort_dir.lower() if sort_dir.lower() in _ALLOWED_SORT_DIR else "desc"
++    safe_limit = max(1, min(int(limit), 200))
++    safe_offset = max(0, int(offset))
++
++    _, live_clearance = resolve_effective_permissions(
++        db_path,
++        caller.tenant_id,
++        caller.user_id,
++        at_ts=caller.request_ts,
+     )
+ 
+-    conn = open_connection(db_path)
+-    try:
+-        raw_rows = conn.execute(sql, tuple(params)).fetchall()
+-    finally:
+-        conn.close()
+-
+     query_terms = list(dict.fromkeys(tokenize_text(query)))
++    idx = _get_tenant_index(db_path, caller.tenant_id)
++
++    with idx.lock:
++        if query_terms:
++            candidate_ids: set[str] = set()
++            for t in query_terms:
++                pset = idx.postings.get(t)
++                if pset:
++                    candidate_ids.update(pset)
++        else:
++            candidate_ids = set(idx.active_ids)
++
++        matched_entries: list[_DocEntry] = []
++        for did in candidate_ids:
++            entry = idx.docs.get(did)
++            if entry is None:
++                continue
++            if category and entry.category != category:
++                continue
++            if tag_filter and entry.custom_tag != tag_filter:
++                continue
++            if entry.clearance_level > live_clearance:
++                continue
++            matched_entries.append(entry)
++
+     candidates: list[dict[str, Any]] = []
+-
+-    for row in raw_rows:
+-        _, live_clearance = resolve_effective_permissions(
++    for entry in matched_entries:
++        if is_doc_blocked_by_wall_fast(
+             db_path,
+             caller.tenant_id,
+             caller.user_id,
+-            at_ts=caller.request_ts,
+-        )
+-        if int(row["clearance_level"]) > live_clearance:
++            caller.org_node_id,
++            entry.doc_id,
++        ):
+             continue
+-        if is_doc_blocked_by_acl(db_path, caller.tenant_id, caller.user_id, row["doc_id"]):
+-            continue
+-
+-        title_tokens = tokenize_text(row["title"])
+-        body_tokens = tokenize_text(row["body"])
+-        title_tf = Counter(title_tokens)
+-        body_tf = Counter(body_tokens)
+ 
+         if query_terms:
+-            hit_any = any((t in title_tf or t in body_tf) for t in query_terms)
+-            if not hit_any:
+-                continue
+             term_score = sum(
+-                3.5 * min(title_tf.get(t, 0), 5) + 1.0 * min(body_tf.get(t, 0), 12)
++                3.5 * min(entry.title_tf.get(t, 0), 5) + 1.0 * min(entry.body_tf.get(t, 0), 12)
+                 for t in query_terms
+             )
+-            prox_bonus = compute_phrase_proximity_bonus(body_tokens, query_terms)
++            prox_bonus = compute_phrase_proximity_bonus_from_positions(entry.body_positions, query_terms)
+         else:
+             term_score = 0.0
+             prox_bonus = 0.0
+ 
+-        cite_cnt = _get_doc_citation_count(db_path, caller.tenant_id, row["doc_id"])
+-        risk_w = int(row["risk_weight"])
++        cite_cnt = entry.citation_count
++        risk_w = entry.risk_weight
+         total_score = round(term_score + prox_bonus + 0.25 * cite_cnt + 0.1 * risk_w, 4)
+ 
+         candidates.append(
+             {
+-                "doc_id": row["doc_id"],
+-                "category": row["category"],
+-                "regulation_code": row["regulation_code"],
+-                "_canon_reg": canonicalize_regulation_code(row["regulation_code"]),
+-                "clearance_level": int(row["clearance_level"]),
++                "doc_id": entry.doc_id,
++                "category": entry.category,
++                "regulation_code": entry.regulation_code,
++                "_canon_reg": entry.canon_reg,
++                "clearance_level": entry.clearance_level,
+                 "risk_weight": risk_w,
+-                "custom_tag": row["custom_tag"],
+-                "title": row["title"],
+-                "snippet": row["body"][:140],
++                "custom_tag": entry.custom_tag,
++                "title": entry.title,
++                "snippet": entry.snippet,
+                 "citation_count": cite_cnt,
+                 "score": total_score,
+-                "updated_at": int(row["updated_at"]),
+-                "_raw_body": row["body"],
++                "updated_at": entry.updated_at,
++                "_unique_tokens": entry.unique_tokens,
+             }
+         )
+ 
+-    candidates.sort(key=lambda d: (-d["score"], -d["updated_at"], d["doc_id"]))
++    reverse_sort = norm_sort_dir == "desc"
++    if norm_sort_by == "score":
++        candidates.sort(key=lambda d: (-d["score"], -d["updated_at"], d["doc_id"]))
++    else:
++        candidates.sort(
++            key=lambda d: (d[norm_sort_by], d["doc_id"]),
++            reverse=reverse_sort,
++        )
+ 
+     if deduplicate:
+         kept: list[dict[str, Any]] = []
+@@ -166,44 +424,37 @@
+                 same_reg = bool(rep["_canon_reg"]) and (
+                     rep["_canon_reg"] == candidates[j]["_canon_reg"]
+                 )
+-                sim = jaccard_similarity_from_texts(
+-                    rep["title"],
+-                    rep["_raw_body"],
+-                    candidates[j]["title"],
+-                    candidates[j]["_raw_body"],
++                if not same_reg:
++                    continue
++                sim = jaccard_similarity_from_sets(
++                    rep["_unique_tokens"],
++                    candidates[j]["_unique_tokens"],
++                    threshold=DEDUP_JACCARD_THRESHOLD,
+                 )
+-                if same_reg and sim >= DEDUP_JACCARD_THRESHOLD:
++                if sim >= DEDUP_JACCARD_THRESHOLD:
+                     consumed[j] = True
+                     cluster_size += 1
+             rep["cluster_size"] = cluster_size
+             kept.append(rep)
+-        final_list = kept
++        final_rows = kept
+     else:
+-        final_list = []
+-        for item in candidates:
+-            copied = dict(item)
+-            copied["cluster_size"] = 1
+-            final_list.append(copied)
+-
+-    reverse_flag = str(sort_dir).lower() != "asc"
+-    sort_field = sort_by if sort_by in ("score", "updated_at", "risk_weight") else "score"
+-    if reverse_flag:
+-        final_list.sort(key=lambda d: (-d[sort_field], d["doc_id"]))
+-    else:
+-        final_list.sort(key=lambda d: (d[sort_field], d["doc_id"]))
+-
+-    total_matched = len(final_list)
+-    if limit < 0:
+-        sliced = final_list[max(0, offset):]
+-    else:
+-        sliced = final_list[max(0, offset): max(0, offset) + limit]
+-
+-    items_out = [{k: v for k, v in doc.items() if not k.startswith("_")} for doc in sliced]
++        final_rows = []
++        for c in candidates:
++            item = dict(c)
++            item["cluster_size"] = 1
++            final_rows.append(item)
++
++    total_hits = len(final_rows)
++    sliced = final_rows[safe_offset : safe_offset + safe_limit]
++    for item in sliced:
++        item.pop("_unique_tokens", None)
++        item.pop("_canon_reg", None)
++
+     return {
+-        "tenant_id": caller.tenant_id,
+-        "total_matched": total_matched,
+-        "returned_count": len(items_out),
+-        "items": items_out,
++        "total": total_hits,
++        "limit": safe_limit,
++        "offset": safe_offset,
++        "items": sliced,
+     }
+ 
+ 
+@@ -212,47 +463,61 @@
+     caller: CallerContext,
+     doc_ids: list[str],
+ ) -> dict[str, Any]:
+-    """按文档 ID 列表批量获取完整合规文档内容。"""
+-    if not isinstance(doc_ids, list) or not doc_ids:
+-        raise ValueError("doc_ids must be a non-empty list")
+-
+-    placeholders = ",".join("?" for _ in doc_ids)
++    """按文档 ID 批量读取完整内容（严格校验租户、状态、隔离、密级与三级冲突墙）。"""
++    clean_ids = [str(x).strip() for x in doc_ids if str(x).strip()]
++    if not clean_ids:
++        return {"items": []}
++
++    _, live_clearance = resolve_effective_permissions(
++        db_path,
++        caller.tenant_id,
++        caller.user_id,
++        at_ts=caller.request_ts,
++    )
++
++    placeholders = ",".join("?" for _ in clean_ids)
+     conn = open_connection(db_path)
+     try:
+         rows = conn.execute(
+-            f"SELECT doc_id, tenant_id, category, regulation_code, clearance_level, "
+-            f"risk_weight, custom_tag, title, body, status, quarantined, updated_at "
+-            f"FROM compliance_docs WHERE doc_id IN ({placeholders})",
+-            tuple(doc_ids),
++            f"SELECT doc_id, category, regulation_code, clearance_level, risk_weight, "
++            f"custom_tag, title, body, updated_at "
++            f"FROM compliance_docs "
++            f"WHERE tenant_id = ? AND status = 'ACTIVE' AND quarantined = 0 AND doc_id IN ({placeholders})",
++            (caller.tenant_id, *clean_ids),
+         ).fetchall()
+     finally:
+         conn.close()
+ 
+     by_id = {r["doc_id"]: r for r in rows}
+-    items = []
+-    for did in doc_ids:
+-        r = by_id.get(did)
+-        if not r or r["status"] != "ACTIVE":
++    items: list[dict[str, Any]] = []
++    for did in clean_ids:
++        row = by_id.get(did)
++        if not row:
++            continue
++        if int(row["clearance_level"]) > live_clearance:
++            continue
++        if is_doc_blocked_by_wall_fast(
++            db_path,
++            caller.tenant_id,
++            caller.user_id,
++            caller.org_node_id,
++            did,
++        ):
+             continue
+         items.append(
+             {
+-                "doc_id": r["doc_id"],
+-                "tenant_id": r["tenant_id"],
+-                "category": r["category"],
+-                "regulation_code": r["regulation_code"],
+-                "clearance_level": int(r["clearance_level"]),
+-                "risk_weight": int(r["risk_weight"]),
+-                "custom_tag": r["custom_tag"],
+-                "title": r["title"],
+-                "body": r["body"],
+-                "updated_at": int(r["updated_at"]),
++                "doc_id": row["doc_id"],
++                "category": row["category"],
++                "regulation_code": row["regulation_code"],
++                "clearance_level": int(row["clearance_level"]),
++                "risk_weight": int(row["risk_weight"]),
++                "custom_tag": row["custom_tag"],
++                "title": row["title"],
++                "body": row["body"],
++                "updated_at": int(row["updated_at"]),
+             }
+         )
+-    return {
+-        "requested": len(doc_ids),
+-        "found": len(items),
+-        "items": items,
+-    }
++    return {"items": items}
+ 
+ 
+ def set_document_quarantine(
+@@ -262,25 +527,28 @@
+     doc_id: str,
+     quarantined: bool,
+ ) -> dict[str, Any]:
++    """紧急隔离或解除隔离合规文档（立即生效，同时影响其作为其他文档有效内部引用源的计分）。"""
+     require_admin(caller)
+-    now_ts = int(caller.request_ts or int(time.time()))
+-    q_val = 1 if quarantined else 0
++    now_ts = int(time.time())
+     conn = open_connection(db_path)
+     try:
+-        cur = conn.execute(
+-            "UPDATE compliance_docs SET quarantined = ?, updated_at = ? "
+-            "WHERE tenant_id = ? AND doc_id = ?",
+-            (q_val, now_ts, caller.tenant_id, doc_id),
++        row = conn.execute(
++            "SELECT doc_id FROM compliance_docs WHERE tenant_id = ? AND doc_id = ?",
++            (caller.tenant_id, doc_id),
++        ).fetchone()
++        if not row:
++            raise LookupError(f"Document not found: {doc_id}")
++        conn.execute(
++            "UPDATE compliance_docs SET quarantined = ?, updated_at = ? WHERE tenant_id = ? AND doc_id = ?",
++            (1 if quarantined else 0, now_ts, caller.tenant_id, doc_id),
+         )
+-        if cur.rowcount == 0:
+-            raise LookupError(f"Document not found in tenant: {doc_id}")
+         conn.commit()
+     finally:
+         conn.close()
+ 
++    notify_doc_status_changed(db_path, caller.tenant_id, doc_id)
+     return {
+-        "tenant_id": caller.tenant_id,
+         "doc_id": doc_id,
+-        "quarantined": bool(q_val),
++        "quarantined": bool(quarantined),
+         "updated_at": now_ts,
+     }
+
+--- a/aegis_app/server.py
++++ b/aegis_app/server.py
+@@ -80,12 +80,10 @@
+                     "service": "aegis-gateway",
+                     "version": __version__,
+                 }
+-                if query_params.get("debug") == "1":
+-                    payload["diagnostics"] = collect_internal_diagnostics(self.db_path, self.storage_dir)
+                 return 200, resp_headers, payload
+ 
+             if req_method == "GET" and route == "/api/v1/internal/diagnostics":
+-                return 200, resp_headers, collect_internal_diagnostics(self.db_path, self.storage_dir)
++                return 403, resp_headers, {"error": "Forbidden"}
+ 
+             now_ov_str = query_params.get("_now_ts")
+             now_ov = int(now_ov_str) if now_ov_str else None
+
+--- a/aegis_app/window_stats.py
++++ b/aegis_app/window_stats.py
+@@ -1,20 +1,100 @@
+ # -*- coding: utf-8 -*-
+-"""24 小时滑动窗口精确统计与动态金额中位数计算模块。"""
++"""实时交易滑动时间窗精确中位数统计模块（双堆懒删除，O(log W) 动态维护）。"""
+ from __future__ import annotations
++
++from collections import Counter
++import heapq
+ 
+ 
+ def compute_exact_median_cents(amounts: list[int]) -> int:
+-    """计算非空整数金额列表的精确中位数（偶数个元素取中间两数的整数均值 (a + b) // 2）。"""
++    """计算整数金额列表的精确中位数（偶数个取中间两数整除 2）。"""
+     if not amounts:
+         return 0
+-    ordered = list(amounts)
+-    # 传统交换排序以获取有序金额序列
+-    n = len(ordered)
+-    for i in range(n):
+-        for j in range(0, n - i - 1):
+-            if ordered[j] > ordered[j + 1]:
+-                ordered[j], ordered[j + 1] = ordered[j + 1], ordered[j]
++    sorted_vals = sorted(amounts)
++    n = len(sorted_vals)
+     mid = n // 2
+     if n % 2 == 1:
+-        return int(ordered[mid])
+-    return int((ordered[mid - 1] + ordered[mid]) // 2)
++        return int(sorted_vals[mid])
++    return (int(sorted_vals[mid - 1]) + int(sorted_vals[mid])) // 2
++
++
++class MedianDualHeap:
++    """支持 O(log W) 插入、懒删除与 O(1) 精确中位数查询的双堆结构。"""
++
++    __slots__ = ("_small", "_large", "_delayed", "_small_size", "_large_size")
++
++    def __init__(self) -> None:
++        self._small: list[int] = []  # max-heap (negated)
++        self._large: list[int] = []  # min-heap
++        self._delayed: Counter[int] = Counter()
++        self._small_size = 0
++        self._large_size = 0
++
++    def _prune_small(self) -> None:
++        while self._small:
++            val = -self._small[0]
++            if self._delayed[val] > 0:
++                self._delayed[val] -= 1
++                if self._delayed[val] == 0:
++                    del self._delayed[val]
++                heapq.heappop(self._small)
++            else:
++                break
++
++    def _prune_large(self) -> None:
++        while self._large:
++            val = self._large[0]
++            if self._delayed[val] > 0:
++                self._delayed[val] -= 1
++                if self._delayed[val] == 0:
++                    del self._delayed[val]
++                heapq.heappop(self._large)
++            else:
++                break
++
++    def _rebalance(self) -> None:
++        if self._small_size > self._large_size + 1:
++            self._prune_small()
++            val = -heapq.heappop(self._small)
++            self._small_size -= 1
++            heapq.heappush(self._large, val)
++            self._large_size += 1
++            self._prune_small()
++        elif self._small_size < self._large_size:
++            self._prune_large()
++            val = heapq.heappop(self._large)
++            self._large_size -= 1
++            heapq.heappush(self._small, -val)
++            self._small_size += 1
++            self._prune_large()
++
++    def add(self, num: int) -> None:
++        if not self._small or num <= -self._small[0]:
++            heapq.heappush(self._small, -num)
++            self._small_size += 1
++        else:
++            heapq.heappush(self._large, num)
++            self._large_size += 1
++        self._rebalance()
++
++    def remove(self, num: int) -> None:
++        self._delayed[num] += 1
++        if self._small and num <= -self._small[0]:
++            self._small_size -= 1
++            if num == -self._small[0]:
++                self._prune_small()
++        else:
++            self._large_size -= 1
++            if self._large and num == self._large[0]:
++                self._prune_large()
++        self._rebalance()
++
++    def median(self) -> int:
++        total = self._small_size + self._large_size
++        if total == 0:
++            return 0
++        self._prune_small()
++        if total % 2 == 1:
++            return int(-self._small[0])
++        self._prune_large()
++        return (int(-self._small[0]) + int(self._large[0])) // 2

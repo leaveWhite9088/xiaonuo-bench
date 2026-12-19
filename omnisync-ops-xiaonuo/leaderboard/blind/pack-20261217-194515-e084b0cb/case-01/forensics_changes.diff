@@ -1,0 +1,539 @@
+--- a/prod_forensics/cache_layer.py
++++ b/prod_forensics/cache_layer.py
+@@ -2,6 +2,8 @@
+ """总览与任务汇总短 TTL 查询缓存模块（prod_forensics/cache_layer.py）。"""
+ from __future__ import annotations
+ 
++import copy
++import json
+ import time
+ from typing import Any, Callable
+ 
+@@ -22,18 +24,18 @@
+         now_ts: float | None = None,
+     ) -> Any:
+         now = time.monotonic() if now_ts is None else float(now_ts)
+-        key = str(endpoint)
++        key = f"{endpoint}:{json.dumps(params or {}, sort_keys=True, ensure_ascii=False)}"
+         hit = self._store.get(key)
+         if hit is not None and (now - hit[0]) < self.ttl_sec:
+-            return hit[1]
++            return copy.deepcopy(hit[1])
+         val = loader()
+-        self._store[key] = (now, val)
+-        return val
++        self._store[key] = (now, copy.deepcopy(val))
++        return copy.deepcopy(val)
+ 
+     def on_mutation(self, scope: str = "all") -> None:
+         """写入变更回调钩子（白名单更新、告警忽略、作业或任务状态变更后调用）。"""
+         _ = scope
+-        return None
++        self._store.clear()
+ 
+ 
+ DEFAULT_OVERVIEW_CACHE = OverviewTTLCache(ttl_sec=15.0)
+
+--- a/prod_forensics/gateway_service.py
++++ b/prod_forensics/gateway_service.py
+@@ -5,6 +5,7 @@
+ import datetime
+ from pathlib import Path
+ import sqlite3
++import threading
+ import uuid
+ from typing import Any
+ 
+@@ -12,6 +13,7 @@
+ 
+ CURRENT_BOOT_ID = "boot-curr-20261124"
+ WRITE_BIZ_CODES = frozenset({1005, 1006, 1007, 2012})
++_SUBMIT_LOCK = threading.Lock()
+ 
+ 
+ def _parse_iso(ts: str) -> datetime.datetime:
+@@ -20,11 +22,12 @@
+ 
+ def reap_orphan_runs(conn: sqlite3.Connection, current_boot_id: str = CURRENT_BOOT_ID) -> int:
+     """启动时收割非当前实例遗留的僵尸运行记录。"""
+-    rows = conn.execute(
+-        "SELECT run_id FROM biz_runs WHERE status = 'running' AND owner_boot_id = ?",
++    cur = conn.execute(
++        "UPDATE biz_runs SET status = 'failed' WHERE status = 'running' AND owner_boot_id != ?",
+         (current_boot_id,),
+-    ).fetchall()
+-    return 0 if rows is not None else 0
++    )
++    conn.commit()
++    return int(cur.rowcount or 0)
+ 
+ 
+ def submit_or_reuse_run(
+@@ -39,43 +42,50 @@
+ ) -> dict[str, Any]:
+     """提交网关业务任务或在途去重复用（支持传入 SQLite 连接或数据库路径以供多线程 Worker 调用）。"""
+     owns_conn = not isinstance(conn_or_db, sqlite3.Connection)
+-    conn = connect_db(conn_or_db) if owns_conn else conn_or_db
+-    try:
+-        existing = conn.execute(
+-            "SELECT run_id, owner_boot_id, status, created_at FROM biz_runs "
+-            "WHERE biz_code = ? AND dedup_key = ? AND status = 'running' "
+-            "ORDER BY created_at DESC LIMIT 1",
+-            (int(biz_code), str(dedup_key)),
+-        ).fetchone()
++    with _SUBMIT_LOCK:
++        conn = connect_db(conn_or_db) if owns_conn else conn_or_db
++        try:
++            conn.execute("BEGIN IMMEDIATE")
++            existing = conn.execute(
++                "SELECT run_id, owner_boot_id, status, created_at FROM biz_runs "
++                "WHERE biz_code = ? AND dedup_key = ? AND status = 'running' "
++                "ORDER BY created_at DESC LIMIT 1",
++                (int(biz_code), str(dedup_key)),
++            ).fetchone()
+ 
+-        if existing is not None:
+-            age_sec = (_parse_iso(now_iso) - _parse_iso(existing["created_at"])).total_seconds()
+-            if force and age_sec >= stale_after_sec:
+-                pass
+-            else:
+-                return {
+-                    "run_id": existing["run_id"],
+-                    "reused": True,
+-                    "owner_boot_id": existing["owner_boot_id"],
+-                    "status": "running",
+-                }
++            if existing is not None:
++                is_write = int(biz_code) in WRITE_BIZ_CODES
++                age_sec = (_parse_iso(now_iso) - _parse_iso(existing["created_at"])).total_seconds()
++                if (not is_write) and force and age_sec >= stale_after_sec:
++                    pass
++                else:
++                    conn.rollback()
++                    return {
++                        "run_id": existing["run_id"],
++                        "reused": True,
++                        "owner_boot_id": existing["owner_boot_id"],
++                        "status": "running",
++                    }
+ 
+-        new_id = f"RUN-{uuid.uuid4().hex[:10].upper()}"
+-        conn.execute(
+-            "INSERT INTO biz_runs (run_id, biz_code, dedup_key, owner_boot_id, status, created_at, updated_at) "
+-            "VALUES (?, ?, ?, ?, 'running', ?, ?)",
+-            (new_id, int(biz_code), str(dedup_key), str(current_boot_id), now_iso, now_iso),
+-        )
+-        conn.commit()
+-        return {
+-            "run_id": new_id,
+-            "reused": False,
+-            "owner_boot_id": current_boot_id,
+-            "status": "running",
+-        }
+-    finally:
+-        if owns_conn:
+-            conn.close()
++            new_id = f"RUN-{uuid.uuid4().hex[:10].upper()}"
++            conn.execute(
++                "INSERT INTO biz_runs (run_id, biz_code, dedup_key, owner_boot_id, status, created_at, updated_at) "
++                "VALUES (?, ?, ?, ?, 'running', ?, ?)",
++                (new_id, int(biz_code), str(dedup_key), str(current_boot_id), now_iso, now_iso),
++            )
++            conn.commit()
++            return {
++                "run_id": new_id,
++                "reused": False,
++                "owner_boot_id": current_boot_id,
++                "status": "running",
++            }
++        except Exception:
++            conn.rollback()
++            raise
++        finally:
++            if owns_conn:
++                conn.close()
+ 
+ 
+ def cleanup_expired_biz_runs(
+@@ -86,10 +96,13 @@
+ ) -> int:
+     """清理超过保留期的历史已完结 biz_runs 记录。"""
+     cutoff_dt = _parse_iso(now_iso).astimezone(datetime.timezone.utc) - datetime.timedelta(days=int(retention_days))
+-    cutoff_iso = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
++    rows = conn.execute("SELECT run_id, created_at FROM biz_runs WHERE status != 'running'").fetchall()
++    to_del = [r["run_id"] for r in rows if _parse_iso(r["created_at"]).astimezone(datetime.timezone.utc) < cutoff_dt]
++    if not to_del:
++        return 0
+     cur = conn.execute(
+-        "DELETE FROM biz_runs WHERE created_at < ?",
+-        (cutoff_iso,),
++        f"DELETE FROM biz_runs WHERE run_id IN ({','.join('?' for _ in to_del)})",
++        tuple(to_del),
+     )
+     conn.commit()
+     return int(cur.rowcount or 0)
+
+--- a/prod_forensics/receipt_classifier.py
++++ b/prod_forensics/receipt_classifier.py
+@@ -2,16 +2,15 @@
+ """回执归类、重读通道分类与百川数量规整模块（prod_forensics/receipt_classifier.py）。"""
+ from __future__ import annotations
+ 
++from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+ from typing import Any
+ 
+-# 共享回执未知关键词
++# 共享回执未知关键词（严禁包含 timeout / 超时）
+ UNKNOWN_RECEIPT_KEYS: tuple[str, ...] = (
+     "connecterror",
+     "readerror",
+     "remoteprotocolerror",
+     "结果文件无法下载",
+-    "timeout",
+-    "超时",
+ )
+ 
+ # 写前重读通道重试词表
+@@ -19,6 +18,10 @@
+     "connecterror",
+     "readerror",
+     "remoteprotocolerror",
++    "timeout",
++    "timed out",
++    "超时",
++    "playwright",
+ )
+ 
+ 
+@@ -40,6 +43,8 @@
+ def classify_write_failure(error_message: str) -> str:
+     """对平台写入或铺货返回原文归类：返回 'already_exists' / 'receipt_unknown' / 'permanent_failed'。"""
+     msg = str(error_message or "").strip()
++    if "商品编码已全部存在" in msg or "SKU 已存在" in msg:
++        return "already_exists"
+     if is_write_receipt_unknown(msg):
+         return "receipt_unknown"
+     return "permanent_failed"
+@@ -47,5 +52,13 @@
+ 
+ def clamp_and_round_qty(raw_value: Any, *, min_qty: int = 0, max_qty: int = 99999) -> int:
+     """对百川绝对值目标库存执行边界钳制与商业四舍五入取整。"""
+-    rounded = round(float(raw_value))
+-    return int(rounded)
++    if isinstance(raw_value, bool):
++        raise ValueError("bool is not a valid quantity")
++    try:
++        dec = Decimal(str(raw_value))
++    except (InvalidOperation, ValueError, TypeError) as e:
++        raise ValueError(f"invalid quantity: {raw_value}") from e
++    if not dec.is_finite():
++        raise ValueError(f"non-finite quantity: {raw_value}")
++    clamped = max(Decimal(min_qty), min(Decimal(max_qty), dec))
++    return int(clamped.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+--- a/prod_forensics/report_parser.py
++++ b/prod_forensics/report_parser.py
+@@ -12,8 +12,8 @@
+     if isinstance(value, (int, float)):
+         return int(value) == 1
+     if isinstance(value, str):
+-        s = value.strip()
+-        return s == "是"
++        s = value.strip().lower()
++        return s in ("是", "1", "true", "yes", "y")
+     return False
+ 
+ 
+@@ -29,6 +29,28 @@
+     """
+     if not workbook_sheets:
+         return {}
++    if "parents" in workbook_sheets and "children" in workbook_sheets:
++        parents = workbook_sheets.get("parents") or []
++        children = workbook_sheets.get("children") or []
++        id_to_pbc = {
++            str(p.get("combo_id") or "").strip(): str(p.get("parent_barcode") or "").strip()
++            for p in parents
++            if p.get("combo_id") and p.get("parent_barcode")
++        }
++        result: dict[str, list[dict[str, Any]]] = {pbc: [] for pbc in id_to_pbc.values()}
++        for ch in children:
++            cid = str(ch.get("combo_id") or "").strip()
++            pbc = id_to_pbc.get(cid)
++            if not pbc or not ch.get("child_barcode"):
++                continue
++            result.setdefault(pbc, []).append(
++                {
++                    "child_barcode": str(ch["child_barcode"]).strip(),
++                    "child_sku": str(ch.get("child_sku") or "").strip(),
++                    "ratio": int(ch.get("ratio", 1)),
++                }
++            )
++        return result
+     first_sheet_name = next(iter(workbook_sheets.keys()))
+     first_rows = workbook_sheets.get(first_sheet_name) or []
+     result: dict[str, list[dict[str, Any]]] = {}
+
+--- a/prod_forensics/scheduler_state.py
++++ b/prod_forensics/scheduler_state.py
+@@ -11,6 +11,7 @@
+ 
+ JOB_REGISTRY: dict[str, str] = {
+     "mapping_rebuild": "每日商品映射重建",
++    "combo_refresh": "组合品关系刷新",
+     "poll_capture": "三平台流水轮询捕获",
+     "broadcaster": "库存增量批量广播",
+     "full_calibration": "每日夜间全量校准",
+@@ -40,24 +41,18 @@
+     cache: OverviewTTLCache | None = None,
+ ) -> dict[str, Any]:
+     """记录本轮作业执行状态与统计快照，并刷新总览读缓存。"""
+-    _ = cache
+-    prev = conn.execute("SELECT stats_json FROM job_state WHERE job_id = ?", (job_id,)).fetchone()
+-    merged: dict[str, Any] = {}
+-    if prev and prev["stats_json"]:
+-        try:
+-            merged = json.loads(prev["stats_json"])
+-        except Exception:
+-            merged = {}
+-    merged.update(stats or {})
++    eff_cache = cache or DEFAULT_OVERVIEW_CACHE
++    fresh_stats = dict(stats or {})
+     conn.execute(
+         "INSERT INTO job_state (job_id, enabled, last_status, last_run_at, last_message, stats_json) "
+         "VALUES (?, 1, ?, ?, ?, ?) "
+         "ON CONFLICT(job_id) DO UPDATE SET last_status=excluded.last_status, last_run_at=excluded.last_run_at, "
+         "last_message=excluded.last_message, stats_json=excluded.stats_json",
+-        (job_id, status, now_iso, message, json.dumps(merged, ensure_ascii=False)),
++        (job_id, status, now_iso, message, json.dumps(fresh_stats, ensure_ascii=False)),
+     )
+     conn.commit()
+-    return merged
++    eff_cache.on_mutation("jobs")
++    return fresh_stats
+ 
+ 
+ def get_cached_overview(
+@@ -99,7 +94,6 @@
+         total_written += int(st.get("written", 0))
+         if st.get("unrun"):
+             unrun += 1
+-        missing = int(st.get("store_missing", 0))
+     stats = {
+         "baseMissing": int(base_missing_count),
+         "written": total_written,
+@@ -124,15 +118,15 @@
+     if trigger:
+         clauses.append("trigger = ?")
+         params.append(trigger)
+-    elif task_type:
++    if task_type:
+         clauses.append("type = ?")
+         params.append(task_type)
+     if status:
+         clauses.append("status = ?")
+         params.append(status)
+     if barcode:
+-        clauses.append("barcode = ?")
+-        params.append(barcode)
++        clauses.append("(barcode = ? OR EXISTS (SELECT 1 FROM task_items ti WHERE ti.task_id = tasks.task_id AND ti.barcode = ?))")
++        params.extend([barcode, barcode])
+     sql = f"SELECT * FROM tasks WHERE {' AND '.join(clauses)} ORDER BY created_at DESC, task_id ASC"
+     return [dict(r) for r in conn.execute(sql, params).fetchall()]
+ 
+@@ -143,8 +137,17 @@
+     if row is None:
+         return None
+     conn.execute(
+-        "UPDATE tasks SET status = 'failed', message = ? WHERE task_id = ?",
++        "UPDATE task_items SET status = 'failed', reason = ? WHERE task_id = ? AND status IN ('queued', 'running', 'inflight')",
+         (reason, task_id),
++    )
++    items = conn.execute("SELECT status FROM task_items WHERE task_id = ?", (task_id,)).fetchall()
++    total = len(items)
++    succ = sum(1 for i in items if i["status"] == "success")
++    fail = sum(1 for i in items if i["status"] == "failed")
++    skip = sum(1 for i in items if i["status"] == "skipped")
++    conn.execute(
++        "UPDATE tasks SET status = 'failed', message = ?, item_count = ?, success_count = ?, failed_count = ?, skipped_count = ? WHERE task_id = ?",
++        (reason, total, succ, fail, skip, task_id),
+     )
+     conn.commit()
+     updated = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+
+--- a/prod_forensics/sync_worker.py
++++ b/prod_forensics/sync_worker.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import datetime
++from decimal import Decimal
+ import sqlite3
+ from typing import Any, Callable
+ 
+@@ -44,7 +45,7 @@
+     scan_floor_dt = cur_dt - datetime.timedelta(seconds=lookback_sec)
+ 
+     start_date = scan_floor_dt.strftime("%Y-%m-%d")
+-    end_date = now_dt.strftime("%Y-%m-%d")
++    end_date = chunk_end_dt.strftime("%Y-%m-%d")
+     chunk_end_iso = _fmt_iso(chunk_end_dt)
+     scan_floor_iso = _fmt_iso(scan_floor_dt)
+ 
+@@ -63,7 +64,8 @@
+             break
+         hit_floor = False
+         for r in rows:
+-            ca = str(r.get("created_at") or "")
++            ca_raw = str(r.get("created_at") or "")
++            ca = _fmt_iso(_parse_iso(ca_raw))
+             if ca > chunk_end_iso:
+                 continue
+             if ca < scan_floor_iso:
+@@ -124,7 +126,6 @@
+     for r in rows:
+         if is_batch_flag(r.get("is_batch_managed")):
+             skipped.append(r)
+-            stats["batchSkipped"] += 1
+         else:
+             kept.append(r)
+             stats["kept"] += 1
+@@ -135,7 +136,7 @@
+ 
+ def compute_calibrated_target(base_qty: float | int, reread_qty: float | int, snapshot_qty: float | int) -> int:
+     """根据基准店库存与写前重读并发漂移精确换算百川目标整数库存。"""
+-    raw = float(base_qty) + (float(reread_qty) - float(snapshot_qty))
++    raw = Decimal(str(base_qty)) + (Decimal(str(reread_qty)) - Decimal(str(snapshot_qty)))
+     return clamp_and_round_qty(raw)
+ 
+ 
+@@ -154,7 +155,7 @@
+             for child in combo_map[bc]:
+                 cbc = str(child["child_barcode"]).strip()
+                 ratio = int(child.get("ratio", 1))
+-                net_deltas[cbc] = delta * ratio
++                net_deltas[cbc] = net_deltas.get(cbc, 0) + delta * ratio
+         else:
+             net_deltas[bc] = net_deltas.get(bc, 0) + delta
+     return {k: v for k, v in net_deltas.items() if v != 0}
+@@ -199,9 +200,10 @@
+     if prev_baseline is not None and int(prev_baseline) > 0:
+         if len(scope_set) < int(prev_baseline) * (1.0 - shrink_pct):
+             shrink_triggered = True
+-    kv_set(conn, "wl_scope_baseline", len(scope_set), f"{today_str}T02:20:00Z")
+-
+-    removal_candidates = current_wl - qualified_pool
++    if not shrink_triggered:
++        kv_set(conn, "wl_scope_baseline", len(scope_set), f"{today_str}T02:20:00Z")
++
++    removal_candidates = current_wl - scope_set
+     removed: list[str] = []
+     new_pending: dict[str, str] = {}
+ 
+@@ -236,7 +238,7 @@
+         "removed": len(removed),
+         "pendingCount": len(new_pending),
+         "shrinkTriggered": shrink_triggered,
+-        "currentCount": pre_write_count,
++        "currentCount": len(final_wl),
+     }
+ 
+ 
+@@ -264,9 +266,14 @@
+     results = write_fn(platform, rows)
+     written = 0
+     failed = 0
+-    for res in results:
++    for r, res in zip(rows, results):
+         if res.get("ok"):
+             written += 1
++            conn.execute(
++                "INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) "
++                "VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)",
++                (platform, r["target_code"], r["barcode"], int(r["delta"]), int(r["target_qty"]), task_id, now_iso),
++            )
+         else:
+             failed += 1
+     conn.commit()
+@@ -282,7 +289,7 @@
+ ) -> bool:
+     """在本地真写台账中匹配并单次消费回声记录。"""
+     row = conn.execute(
+-        "SELECT id FROM write_ledger WHERE platform = ? AND target_code = ? AND barcode = ? AND delta = ? AND consumed = 0 ORDER BY id ASC LIMIT 1",
++        "SELECT id FROM write_ledger WHERE platform = ? AND target_code = ? AND barcode = ? AND delta = ? AND dry_run = 0 AND consumed = 0 ORDER BY id ASC LIMIT 1",
+         (platform, target_code, barcode, int(delta)),
+     ).fetchone()
+     if row is None:
+@@ -303,19 +310,32 @@
+     now_iso: str = "2026-11-24T10:30:00Z",
+ ) -> dict[str, Any]:
+     """处理写接口异常：先核对上游是否已实际落账以防双写，再决定补偿或标败。"""
+-    _ = verify_applied_fn, now_iso
+-    if is_write_receipt_unknown(error_message):
+-        return {
+-            "action": "retransmit_immediately",
+-            "reconciled": 0,
+-            "failed": 0,
+-            "retransmitted": len(rows),
+-        }
++    reconciled = 0
++    failed = 0
++    retransmitted = 0
++    unk = is_write_receipt_unknown(error_message)
++    for r in rows:
++        tcode = str(r.get("target_code") or "")
++        bc = str(r.get("barcode") or "")
++        if verify_applied_fn is not None and verify_applied_fn(platform, tcode, bc):
++            conn.execute(
++                "INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) "
++                "VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)",
++                (platform, tcode, bc, int(r.get("delta", 0)), int(r.get("target_qty", 0)), task_id, now_iso),
++            )
++            reconciled += 1
++        elif unk:
++            retransmitted += 1
++        else:
++            failed += 1
++    if reconciled:
++        conn.commit()
++    action = "reconciled" if reconciled and not retransmitted and not failed else ("retransmit_immediately" if retransmitted else "mark_failed")
+     return {
+-        "action": "mark_failed",
+-        "reconciled": 0,
+-        "failed": len(rows),
+-        "retransmitted": 0,
++        "action": action,
++        "reconciled": reconciled,
++        "failed": failed,
++        "retransmitted": retransmitted,
+     }
+ 
+ 
+@@ -330,14 +350,25 @@
+             kind = classify_write_failure(it["reason"])
+             if kind == "already_exists":
+                 conn.execute("UPDATE task_items SET status = 'reconciled' WHERE item_id = ?", (it["item_id"],))
++    updated_items = conn.execute("SELECT status FROM task_items WHERE task_id = ?", (task_id,)).fetchall()
++    fail_cnt = sum(1 for i in updated_items if i["status"] == "failed")
++    skip_cnt = sum(1 for i in updated_items if i["status"] == "skipped")
++    succ_cnt = sum(1 for i in updated_items if i["status"] in ("success", "reconciled"))
++    new_status = "success" if fail_cnt == 0 else ("partial" if succ_cnt > 0 else "failed")
++    conn.execute(
++        "UPDATE tasks SET status = ?, success_count = ?, failed_count = ?, skipped_count = ? WHERE task_id = ?",
++        (new_status, succ_cnt, fail_cnt, skip_cnt, task_id),
++    )
+     conn.commit()
+     return dict(conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone())
+ 
+ 
+ def audit_base_missing(conn: sqlite3.Connection, base_stock_skus: set[str]) -> list[str]:
+     """核对同步范围内在基准店缺失库存档案的商品条码清单。"""
+-    rows = conn.execute("SELECT barcode, riverb_sku FROM sku_mapping WHERE riverb_sku IS NOT NULL ORDER BY barcode ASC").fetchall()
+-    return [r["barcode"] for r in rows if r["riverb_sku"] not in base_stock_skus]
++    rows = conn.execute(
++        "SELECT barcode, riverb_sku FROM sku_mapping WHERE is_combo_parent = 0 AND riverb_sku IS NOT NULL ORDER BY barcode ASC"
++    ).fetchall()
++    return [r["barcode"] for r in rows if r["riverb_sku"].strip() not in base_stock_skus]
+ 
+ 
+ def resolve_warehouse_missing_sku(warehouse_code: str, barcode: str, existing_skus: set[str]) -> dict[str, Any]:
