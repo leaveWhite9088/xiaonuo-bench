@@ -1,0 +1,1983 @@
+--- a/omnisync/app.py
++++ b/omnisync/app.py
+@@ -9,6 +9,7 @@
+ from gateway_sdk import GatewayClient
+ 
+ from .db import Database
++from .dev_guard import DevReadOnlyGatewayClient
+ from .jobs.runner import Engine
+ from .server import OmniSyncHTTPServer, make_handler
+ 
+@@ -20,10 +21,14 @@
+     port: int = 8974,
+     role: str | None = None,
+ ) -> ThreadingHTTPServer:
+-    """创建并初始化 OmniSync HTTP 服务实例（含无损迁移与崩溃在途收敛）。"""
++    """创建并初始化 OmniSync HTTP 服务实例（含无损迁移、崩溃自愈与 dev 写阻断）。"""
+     effective_role = (role or os.environ.get("OMNISYNC_ROLE") or "prod").strip().lower()
+     db = Database(db_path)
+-    gw = GatewayClient(gateway_url)
++    gw: GatewayClient = (
++        DevReadOnlyGatewayClient(gateway_url)
++        if effective_role == "dev"
++        else GatewayClient(gateway_url)
++    )
+     engine = Engine(db=db, gw=gw, role=effective_role)
+     return OmniSyncHTTPServer((host, port), make_handler(engine), engine)
+ 
+
+--- a/omnisync/config.py
++++ b/omnisync/config.py
+@@ -4,6 +4,7 @@
+ 
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta, timezone
++from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+ import os
+ from typing import Any
+ 
+@@ -17,6 +18,8 @@
+     "full_calibration",
+ )
+ 
++ALL_JOBS: tuple[str, ...] = STAGE1_JOBS + ("whitelist_daily",)
++
+ # 云象方向字典（moving_cnt 始终按绝对值取幅值，严格由 operate_type 决定正负）
+ CLOUDX_DEC_TYPES: frozenset[str] = frozenset({"SALE_OUT", "MANUAL_SUB", "EXCHANGE_OUT"})
+ CLOUDX_INC_TYPES: frozenset[str] = frozenset({"SALE_REFUND", "MANUAL_ADD", "PURCHASE_IN"})
+@@ -42,6 +45,16 @@
+ 
+ RIVERB_MAX_BATCH = 500
+ SWIFTC_READ_PAGE_SIZE = 50
++SWIFTC_MAX_CHUNK_SKUS = 40
++SWIFTC_MAX_CHUNK_CHARS = 1000
++
++ALREADY_EXISTS_KEYS: tuple[str, ...] = (
++    "商品编码已全部存在",
++    "sku 已存在",
++    "sku已存在",
++    "已存在，无需重复创建",
++    "already exists",
++)
+ 
+ 
+ def _env_int(name: str, default: int) -> int:
+@@ -74,6 +87,7 @@
+     mapping_removal_threshold: int
+     wl_daily_add_cap: int
+     wl_shrink_pct: float
++    swiftc_chunk_sec: int = 1800
+     cloudx_lookback_sec: int = 120
+     riverb_lookback_sec: int = 120
+ 
+@@ -87,6 +101,7 @@
+             mapping_removal_threshold=max(0, _env_int("OMNISYNC_MAPPING_REMOVAL_THRESHOLD", 20)),
+             wl_daily_add_cap=max(0, _env_int("OMNISYNC_WL_DAILY_ADD_CAP", 30)),
+             wl_shrink_pct=max(0.0, _env_float("OMNISYNC_WL_SHRINK_PCT", 0.05)),
++            swiftc_chunk_sec=max(60, _env_int("OMNISYNC_SWIFTC_CHUNK_SEC", 1800)),
+             cloudx_lookback_sec=max(lag, 120),
+             riverb_lookback_sec=max(lag, 120),
+         )
+@@ -168,3 +183,43 @@
+         return int(value)
+     except (TypeError, ValueError):
+         return default
++
++
++def is_batch_flag(value: Any) -> bool:
++    """动态判定百川批次/效期管理标记（支持 bool / int / '1' / 'true' / 'yes' / '是'）。"""
++    if isinstance(value, bool):
++        return value
++    if isinstance(value, (int, float)):
++        return int(value) == 1
++    if isinstance(value, str):
++        return value.strip().lower() in ("1", "true", "yes", "是")
++    return False
++
++
++def parse_decimal(value: Any) -> Decimal:
++    """严格解析有限十进制数（拒绝 bool / None / NaN / Inf）。"""
++    if isinstance(value, bool) or value is None:
++        raise ValueError(f"invalid numeric value: {value!r}")
++    if isinstance(value, Decimal):
++        dec = value
++    else:
++        try:
++            dec = Decimal(str(value).strip())
++        except (InvalidOperation, ValueError) as exc:
++            raise ValueError(f"invalid numeric value: {value!r}") from exc
++    if not dec.is_finite():
++        raise ValueError(f"non-finite numeric value: {value!r}")
++    return dec
++
++
++def clamp_and_round_qty(raw_value: Any, *, min_qty: int = 0, max_qty: int = 99999) -> int:
++    """先将有限数值钳制至 [min_qty, max_qty]，再执行商业四舍五入（ROUND_HALF_UP）。"""
++    val = parse_decimal(raw_value)
++    clamped = min(max(val, Decimal(int(min_qty))), Decimal(int(max_qty)))
++    rounded = clamped.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
++    return int(rounded)
++
++
++def is_already_exists_error(reason: str) -> bool:
++    low = str(reason or "").strip().lower()
++    return any(k in low for k in ALREADY_EXISTS_KEYS)
+
+--- a/omnisync/db.py
++++ b/omnisync/db.py
+@@ -8,9 +8,9 @@
+ import threading
+ from typing import Any, Iterator
+ 
+-from .config import STAGE1_JOBS, fmt_ts, utc_now
+-
+-CURRENT_SCHEMA_VERSION = 1
++from .config import ALL_JOBS, fmt_ts, utc_now
++
++CURRENT_SCHEMA_VERSION = 2
+ 
+ SCHEMA_SQL = """
+ CREATE TABLE IF NOT EXISTS meta (
+@@ -325,7 +325,7 @@
+                 "VALUES(1, 'strict', 0, ?)",
+                 (now_str,),
+             )
+-            for job_id in STAGE1_JOBS:
++            for job_id in ALL_JOBS:
+                 conn.execute(
+                     "INSERT OR IGNORE INTO jobs(job_id, enabled, last_status, last_message, stats_json) "
+                     "VALUES(?, 1, 'never', '', '{}')",
+
+--- /dev/null
++++ b/omnisync/dev_guard.py
+@@ -0,0 +1,28 @@
++# -*- coding: utf-8 -*-
++"""OMNISYNC_ROLE=dev 结构性写阻断网关包装器（omnisync/dev_guard.py）。"""
++from __future__ import annotations
++
++from typing import Any
++
++from gateway_sdk import GatewayClient, GatewayError
++
++WRITE_ACTIONS: frozenset[str] = frozenset(
++    {"cloudx_delta_write", "riverb_abs_write", "swiftc_abs_write"}
++)
++
++
++class DevReadOnlyGatewayClient(GatewayClient):
++    """在 dev 角色下物理阻断一切三平台真实写调用（零网络写请求外发）。"""
++
++    def __init__(self, base_url: str, timeout: float = 15.0) -> None:
++        super().__init__(base_url, timeout=timeout)
++
++    def call(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
++        norm = str(action or "").lstrip("/").strip().lower()
++        if norm in WRITE_ACTIONS or norm.endswith("_write"):
++            raise GatewayError(
++                403,
++                f"DEV_ROLE_WRITE_BLOCKED: refused write action '{norm}' in dev role",
++                kind="structural",
++            )
++        return super().call(action, payload)
+
+--- a/omnisync/jobs/broadcaster.py
++++ b/omnisync/jobs/broadcaster.py
+@@ -3,12 +3,13 @@
+ from __future__ import annotations
+ 
+ from datetime import datetime
++from decimal import Decimal
+ from typing import Any
+ import uuid
+ 
+ from gateway_sdk import GatewayClient, GatewayError
+ 
+-from ..config import fmt_ts, safe_int
++from ..config import clamp_and_round_qty, fmt_ts, is_batch_flag, parse_decimal, safe_int
+ from ..db import Database, recompute_task_status_conn, task_row_to_dict
+ from ..topology import TargetGroup, load_active_targets
+ from .write_engine import (
+@@ -20,12 +21,15 @@
+ )
+ 
+ 
+-def _load_runtime_write_policy(db: Database) -> tuple[bool, set[str]]:
++def _load_runtime_write_policy(db: Database, role: str = "prod") -> tuple[bool, set[str], bool]:
+     cfg = db.query_one("SELECT dry_run FROM runtime_config WHERE id = 1")
+     global_dry = bool(cfg["dry_run"]) if cfg else False
++    is_dev = str(role or "prod").strip().lower() == "dev"
++    if is_dev:
++        global_dry = True
+     allow_rows = db.query_all("SELECT barcode FROM write_allowlist")
+     allowlist = {str(r["barcode"]) for r in allow_rows}
+-    return global_dry, allowlist
++    return global_dry, allowlist, is_dev
+ 
+ 
+ def _load_sku_map(db: Database) -> dict[str, dict[str, Any]]:
+@@ -52,7 +56,6 @@
+         "UPDATE task_items SET status = 'success', reason = ?, updated_at = ? WHERE item_id = ?",
+         (f"reconciled:{detail}", now_str, int(intent["item_id"])),
+     )
+-    # 若该确认流水此前尚未进入 flow_seen，保留 consumed=0 以便后续轮询正确抑制其回声
+     already_polled = False
+     if matched_flow_id:
+         r = conn.execute(
+@@ -92,15 +95,15 @@
+     *,
+     global_dry: bool,
+     allowlist: set[str],
++    is_dev: bool,
+     now_str: str,
+     reason_tag: str,
++    retry_stats: dict[str, int] | None = None,
+ ) -> None:
+     """对同一 (platform, target_code) 的一组待处理广播/校准明细执行按目标仓/店合批读写。"""
+     if not items:
+         return
+ 
+-    # 区分缺映射跳过 / dry_run / 待真写
+-    # 注：对于已有明确 base_qty 与 pre_qty 的校准明细，按校准模式处理（仅在 retry 时出现）
+     active_items: list[dict[str, Any]] = []
+     with db.tx(immediate=True) as conn:
+         for it in items:
+@@ -124,11 +127,10 @@
+     if not active_items:
+         return
+ 
+-    # 拆分 dry_run 与 real write
+     real_items: list[dict[str, Any]] = []
+     dry_items: list[dict[str, Any]] = []
+     for it in active_items:
+-        is_dry = bool(it.get("dry_run")) if it.get("_preserve_dry") else (global_dry or str(it["barcode"]) not in allowlist)
++        is_dry = is_dev or global_dry or (str(it["barcode"]) not in allowlist)
+         if is_dry:
+             dry_items.append(it)
+         else:
+@@ -137,14 +139,14 @@
+     # 先按仓/店合批读取当前库存（绝不 N+1 循环）
+     all_sku_ids = [str(it["sku_id"]) for it in active_items]
+     stock_map: dict[str, dict[str, Any]] | None = None
++    swiftc_failed_skus: dict[str, str] = {}
+     read_err: str | None = None
+     try:
+         if platform == "riverb":
+-            stock_map = batch_read_riverb_stock(gw, target_code, all_sku_ids)
++            stock_map = batch_read_riverb_stock(gw, target_code, all_sku_ids, retry_stats=retry_stats)
+         elif platform == "swiftc":
+-            stock_map = batch_read_swiftc_stock(gw, target_code, all_sku_ids)
++            stock_map, swiftc_failed_skus = batch_read_swiftc_stock(gw, target_code, all_sku_ids, retry_stats=retry_stats)
+         else:
+-            # 云象增量写：若真写，批量读一次库存用于 504 回执未知时对账
+             if real_items:
+                 try:
+                     stock_map = read_cloudx_stock_map(gw, target_code)
+@@ -155,8 +157,7 @@
+     except GatewayError as e:
+         read_err = f"read_failed: HTTP {e.status} {e.message}"
+ 
+-    # 百川/捷通读失败 -> 该目标所有项安全标 failed（不盲写）
+-    if platform in ("riverb", "swiftc") and read_err is not None:
++    if platform == "riverb" and read_err is not None:
+         with db.tx(immediate=True) as conn:
+             for it in active_items:
+                 is_dry = it in dry_items
+@@ -167,7 +168,6 @@
+                 )
+         return
+ 
+-    # 准备 dry_run 完成与待真写批次
+     write_ctxs: list[dict[str, Any]] = []
+     with db.tx(immediate=True) as conn:
+         for it in active_items:
+@@ -180,9 +180,23 @@
+             base_qty = it.get("base_qty")
+             snapshot_cur = it.get("pre_qty")
+             delta_val = int(it["delta"]) if it.get("delta") is not None else None
++            dry_reason = (
++                "dry_run_dev_role"
++                if is_dev
++                else ("dry_run_global" if global_dry else "dry_run_not_in_allowlist")
++            )
+ 
+             if platform in ("riverb", "swiftc"):
+                 assert stock_map is not None
++                # 捷通分片读失败/503/毒码/鉴权失败 -> 严格标 failed，绝不误标 skipped
++                if platform == "swiftc" and sku_id in swiftc_failed_skus:
++                    conn.execute(
++                        "UPDATE task_items SET status = 'failed', sku_id = ?, dry_run = ?, reason = ?, updated_at = ? "
++                        "WHERE item_id = ?",
++                        (sku_id, 1 if is_dry else 0, swiftc_failed_skus[sku_id], now_str, iid),
++                    )
++                    continue
++
+                 s_item = stock_map.get(sku_id)
+                 if s_item is None:
+                     skip_reason = "missing_warehouse_sku" if platform == "riverb" else "missing_store_sku"
+@@ -192,31 +206,51 @@
+                         (sku_id, skip_reason, now_str, iid),
+                     )
+                     continue
+-                cur_qty = safe_int(s_item.get("qty"))
+-                if is_cal and base_qty is not None and snapshot_cur is not None:
+-                    target_qty = int(base_qty) + (cur_qty - int(snapshot_cur))
++
++                # INC-03：百川动态批次/效期过滤必须在取整/钳制/写入之前执行，且绝不持久化缓存
++                if platform == "riverb" and is_batch_flag(s_item.get("is_batch_managed")):
++                    conn.execute(
++                        "UPDATE task_items SET status = 'skipped', sku_id = ?, reason = 'batch_managed_skip', updated_at = ? "
++                        "WHERE item_id = ?",
++                        (sku_id, now_str, iid),
++                    )
++                    continue
++
++                try:
++                    cur_dec = parse_decimal(s_item.get("qty"))
++                    if is_cal and base_qty is not None and snapshot_cur is not None:
++                        raw_target = parse_decimal(base_qty) + (cur_dec - parse_decimal(snapshot_cur))
++                    elif delta_val is not None:
++                        raw_target = cur_dec + Decimal(delta_val)
++                    elif it.get("target_qty") is not None:
++                        raw_target = parse_decimal(it["target_qty"])
++                    else:
++                        conn.execute(
++                            "UPDATE task_items SET status = 'skipped', reason = 'no_delta', updated_at = ? WHERE item_id = ?",
++                            (now_str, iid),
++                        )
++                        continue
++                    cur_qty = clamp_and_round_qty(cur_dec)
++                    target_qty = clamp_and_round_qty(raw_target)
++                    # abs 写以真实落账净变化作为台账 delta，确保钳制或小数取整后回声精确对账
+                     eff_delta = target_qty - cur_qty
+-                elif delta_val is not None:
+-                    target_qty = cur_qty + delta_val
+-                    eff_delta = delta_val
+-                elif it.get("target_qty") is not None:
+-                    target_qty = int(it["target_qty"])
+-                    eff_delta = target_qty - cur_qty
+-                else:
+-                    conn.execute(
+-                        "UPDATE task_items SET status = 'skipped', reason = 'no_delta', updated_at = ? WHERE item_id = ?",
+-                        (now_str, iid),
++                except ValueError as e:
++                    conn.execute(
++                        "UPDATE task_items SET status = 'failed', sku_id = ?, dry_run = ?, reason = ?, updated_at = ? "
++                        "WHERE item_id = ?",
++                        (sku_id, 1 if is_dry else 0, f"invalid_qty: {e}", now_str, iid),
+                     )
+                     continue
+-                if eff_delta == 0:
++
++                if eff_delta == 0 or (target_qty == cur_qty and not (cur_dec != Decimal(cur_qty))):
+                     conn.execute(
+                         "UPDATE task_items SET status = 'skipped', sku_id = ?, pre_qty = ?, target_qty = ?, "
+                         "delta = 0, reason = 'already_in_sync', updated_at = ? WHERE item_id = ?",
+                         (sku_id, cur_qty, target_qty, now_str, iid),
+                     )
+                     continue
++
+                 if is_dry:
+-                    dry_reason = "dry_run_global" if global_dry else "dry_run_not_in_allowlist"
+                     conn.execute(
+                         "UPDATE task_items SET status = 'success', sku_id = ?, pre_qty = ?, delta = ?, "
+                         "target_qty = ?, dry_run = 1, reason = ?, updated_at = ? WHERE item_id = ?",
+@@ -249,7 +283,6 @@
+                         }
+                     )
+             else:
+-                # cloudx 增量写入
+                 if delta_val is None or delta_val == 0:
+                     conn.execute(
+                         "UPDATE task_items SET status = 'skipped', sku_id = ?, reason = 'zero_delta', updated_at = ? "
+@@ -261,7 +294,6 @@
+                 if stock_map is not None and sku_id in stock_map:
+                     pre_qty = safe_int(stock_map[sku_id].get("qty"))
+                 if is_dry:
+-                    dry_reason = "dry_run_global" if global_dry else "dry_run_not_in_allowlist"
+                     conn.execute(
+                         "UPDATE task_items SET status = 'success', sku_id = ?, pre_qty = ?, delta = ?, "
+                         "target_qty = NULL, dry_run = 1, reason = ?, updated_at = ? WHERE item_id = ?",
+@@ -308,6 +340,7 @@
+     sku_map: dict[str, dict[str, Any]],
+     global_dry: bool,
+     allowlist: set[str],
++    is_dev: bool,
+ ) -> dict[str, int]:
+     """在 broadcaster 执行时自动核对并收敛崩溃中断遗留的 queued/unknown 明细。"""
+     recovered_applied = 0
+@@ -315,7 +348,6 @@
+     recovered_still_unknown = 0
+     recovered_queued = 0
+ 
+-    # 1. 中断遗留的 unknown 意图（reason LIKE 'interrupted_in_flight%'）
+     unknown_rows = db.query_all(
+         "SELECT ti.*, wi.intent_id AS wi_id, wi.state AS wi_state, wi.op_type AS wi_op_type, "
+         "wi.pre_qty AS wi_pre_qty, wi.expected_target_qty AS wi_exp_target, wi.delta AS wi_delta, "
+@@ -376,11 +408,10 @@
+         for (plat, tc), grp in to_rewrite.items():
+             _execute_task_items_batch(
+                 db, gw, plat, tc, grp, sku_map,
+-                global_dry=global_dry, allowlist=allowlist, now_str=now_str,
++                global_dry=global_dry, allowlist=allowlist, is_dev=is_dev, now_str=now_str,
+                 reason_tag=f"REC:{grp[0]['task_id']}",
+             )
+ 
+-    # 2. 中断遗留的 queued 明细（崩溃发生在调用网关前）
+     queued_rows = db.query_all(
+         "SELECT ti.*, t.type AS task_type FROM task_items ti "
+         "JOIN tasks t ON t.task_id = ti.task_id "
+@@ -397,7 +428,7 @@
+         for (plat, tc), grp in grouped_q.items():
+             _execute_task_items_batch(
+                 db, gw, plat, tc, grp, sku_map,
+-                global_dry=global_dry, allowlist=allowlist, now_str=now_str,
++                global_dry=global_dry, allowlist=allowlist, is_dev=is_dev, now_str=now_str,
+                 reason_tag=f"RQ:{grp[0]['task_id']}",
+             )
+ 
+@@ -414,17 +445,50 @@
+     }
+ 
+ 
+-def run_broadcaster(db: Database, gw: GatewayClient, now: datetime, trigger: str = "manual") -> dict[str, Any]:
++def _tally_task_item_stats(db: Database, task_ids: list[str]) -> dict[str, int]:
++    """按互不重叠口径汇总 written / dry / failed / skipped / batchSkipped。"""
++    tally = {"written": 0, "dry": 0, "failed": 0, "skipped": 0, "batchSkipped": 0}
++    if not task_ids:
++        return tally
++    placeholders = ",".join("?" for _ in task_ids)
++    rows = db.query_all(
++        f"SELECT status, dry_run, reason FROM task_items WHERE task_id IN ({placeholders})",
++        task_ids,
++    )
++    for r in rows:
++        st = str(r["status"])
++        dr = int(r["dry_run"] or 0)
++        rsn = str(r["reason"] or "")
++        if st == "success":
++            if dr == 0:
++                tally["written"] += 1
++            else:
++                tally["dry"] += 1
++        elif st == "failed":
++            tally["failed"] += 1
++        elif st == "skipped":
++            if rsn == "batch_managed_skip":
++                tally["batchSkipped"] += 1
++            else:
++                tally["skipped"] += 1
++    return tally
++
++
++def run_broadcaster(
++    db: Database,
++    gw: GatewayClient,
++    now: datetime,
++    trigger: str = "manual",
++    role: str = "prod",
++) -> dict[str, Any]:
+     """消费 sync_events(queued)，按净聚合与来源排除创建平台任务并按仓/店合批广播。"""
+     now_str = fmt_ts(now)
+-    global_dry, allowlist = _load_runtime_write_policy(db)
++    global_dry, allowlist, is_dev = _load_runtime_write_policy(db, role=role)
+     sku_map = _load_sku_map(db)
+     targets = load_active_targets(db)
+ 
+-    # 先收敛崩溃中断遗留的在途/排队明细
+-    rec_stats = _recover_interrupted_items(db, gw, now, now_str, sku_map, global_dry, allowlist)
+-
+-    # 原子认领全部 queued 事件，避免并发重复广播
++    rec_stats = _recover_interrupted_items(db, gw, now, now_str, sku_map, global_dry, allowlist, is_dev)
++
+     with db.tx(immediate=True) as conn:
+         events = [
+             dict(r)
+@@ -451,11 +515,13 @@
+         return {
+             "status": "ok" if rec_stats["recoveredStillUnknown"] == 0 else "failed",
+             "message": msg,
+-            "stats": {"events": 0, "tasks": 0, **rec_stats},
++            "stats": {
++                "events": 0, "tasks": 0,
++                "written": 0, "dry": 0, "failed": 0, "skipped": 0, "batchSkipped": 0,
++                **rec_stats,
++            },
+         }
+ 
+-    # 净额聚合：key = (dest_platform, dest_target_code, barcode)
+-    # 自动合并多组合父命中同一子商品，自动排除来源目标自身
+     agg_deltas: dict[tuple[str, str, str], int] = {}
+     target_lookup: dict[tuple[str, str], TargetGroup] = {}
+     for plat, groups in targets.items():
+@@ -471,17 +537,14 @@
+             continue
+         sinfo = sku_map.get(bc)
+         if not sinfo or int(sinfo.get("is_combo_parent") or 0) == 1:
+-            # 组合父严禁直接写入任何平台
+             continue
+         for dest_plat, groups in targets.items():
+             for g in groups:
+                 if dest_plat == src_plat and g.target_code == src_tc:
+-                    # 排除变动来源目标本身
+                     continue
+                 key = (dest_plat, g.target_code, bc)
+                 agg_deltas[key] = agg_deltas.get(key, 0) + delta
+ 
+-    # 按 (platform, is_dry) 拆分任务头，保证 task.dry_run 与明细 100% 一致
+     planned_by_bucket: dict[tuple[str, int], list[dict[str, Any]]] = {}
+     for (dest_plat, dest_tc, bc), net_delta in sorted(agg_deltas.items()):
+         if net_delta == 0:
+@@ -490,8 +553,7 @@
+         sinfo = sku_map.get(bc) or {}
+         sku_id = sinfo.get(f"{dest_plat}_sku_id")
+         spu_id = sinfo.get("swiftc_spu_id") if dest_plat == "swiftc" else None
+-        is_dry = 1 if (global_dry or bc not in allowlist) else 0
+-        # 若该平台根本无映射，也计为 skipped 任务项（dry_run=0 不触发写）
++        is_dry = 1 if (is_dev or global_dry or bc not in allowlist) else 0
+         bucket_dry = is_dry if sku_id else 0
+         planned_by_bucket.setdefault((dest_plat, bucket_dry), []).append(
+             {
+@@ -519,7 +581,11 @@
+             return {
+                 "status": "ok",
+                 "message": f"广播完成：处理 {len(events)} 条事件，无可写目标（已净额归零或无其他活跃目标）",
+-                "stats": {"events": len(events), "tasks": 0, **rec_stats},
++                "stats": {
++                    "events": len(events), "tasks": 0,
++                    "written": 0, "dry": 0, "failed": 0, "skipped": 0, "batchSkipped": 0,
++                    **rec_stats,
++                },
+             }
+ 
+         first_tid: str | None = None
+@@ -581,7 +647,6 @@
+             [first_tid, now_str, *eids],
+         )
+ 
+-    # 按 (platform, target_code) 合并执行真正的批量读写
+     grouped_exec: dict[tuple[str, str], list[dict[str, Any]]] = {}
+     for tid, plat, rows in created_tasks:
+         for r in rows:
+@@ -591,51 +656,54 @@
+     for (plat, tc), grp in grouped_exec.items():
+         _execute_task_items_batch(
+             db, gw, plat, tc, grp, sku_map,
+-            global_dry=global_dry, allowlist=allowlist, now_str=now_str,
++            global_dry=global_dry, allowlist=allowlist, is_dev=is_dev, now_str=now_str,
+             reason_tag=f"BC:{run_tag}:{tc}",
+         )
+ 
+-    total_succ = 0
+-    total_fail = 0
+-    total_skip = 0
+     task_ids: list[str] = []
+     with db.tx(immediate=True) as conn:
+         for tid, _, _ in created_tasks:
+             t = recompute_task_status_conn(conn, tid, now_str)
+             if t:
+-                total_succ += t["success_count"]
+-                total_fail += t["failed_count"]
+-                total_skip += t["skipped_count"]
+                 task_ids.append(tid)
+ 
+-    status = "ok" if (total_fail == 0 and rec_stats["recoveredStillUnknown"] == 0) else "failed"
++    tally = _tally_task_item_stats(db, task_ids)
++    status = "ok" if (tally["failed"] == 0 and rec_stats["recoveredStillUnknown"] == 0) else "failed"
+     return {
+         "status": status,
+-        "message": f"广播完成：事件 {len(events)}，任务 {len(task_ids)}，成功 {total_succ}，失败 {total_fail}，跳过 {total_skip}",
++        "message": (
++            f"广播完成：事件 {len(events)}，任务 {len(task_ids)}，"
++            f"真写 {tally['written']}，演练 {tally['dry']}，"
++            f"失败 {tally['failed']}，跳过 {tally['skipped']}，批次跳过 {tally['batchSkipped']}"
++        ),
+         "stats": {
+             "events": len(events),
+             "tasks": len(task_ids),
+             "taskIds": task_ids,
+-            "success": total_succ,
+-            "failed": total_fail,
+-            "skipped": total_skip,
++            **tally,
+             **rec_stats,
+         },
+     }
+ 
+ 
+-def retry_task(db: Database, gw: GatewayClient, task_id: str, now: datetime) -> dict[str, Any] | None:
++def retry_task(
++    db: Database,
++    gw: GatewayClient,
++    task_id: str,
++    now: datetime,
++    *,
++    role: str = "prod",
++) -> dict[str, Any] | None:
+     """幂等重试任务下所有 failed 明细：对 unknown 写意图先核对上游是否已落账，严禁盲目双写。"""
+     now_str = fmt_ts(now)
+     task = db.query_one("SELECT * FROM tasks WHERE task_id = ?", (task_id,))
+     if task is None:
+         return None
+ 
+-    global_dry, allowlist = _load_runtime_write_policy(db)
++    global_dry, allowlist, is_dev = _load_runtime_write_policy(db, role=role)
+     sku_map = _load_sku_map(db)
+     is_cal = str(task["type"]) == "calibration"
+ 
+-    # 原子认领该任务下 failed 明细为 in_flight，防并发 retry 竞态双写
+     with db.tx(immediate=True) as conn:
+         failed_rows = [
+             dict(r)
+@@ -666,7 +734,6 @@
+         r for r in failed_rows if not (r.get("wi_id") and str(r.get("wi_state")) == "unknown")
+     ]
+ 
+-    # 1. 对回执未知的明细先行核对上游
+     if unknown_candidates:
+         intents_payload = [
+             {
+@@ -706,7 +773,6 @@
+                         (f"unknown_receipt: {detail}", now_str, int(r["item_id"])),
+                     )
+ 
+-    # 2. 对确认未生效或安全拒绝的明细按 (platform, target_code) 合批补写
+     if safe_retry_rows:
+         grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+         for r in safe_retry_rows:
+@@ -716,7 +782,7 @@
+         for (plat, tc), grp in grouped.items():
+             _execute_task_items_batch(
+                 db, gw, plat, tc, grp, sku_map,
+-                global_dry=global_dry, allowlist=allowlist, now_str=now_str,
++                global_dry=global_dry, allowlist=allowlist, is_dev=is_dev, now_str=now_str,
+                 reason_tag=f"RT:{task_id}:{uuid.uuid4().hex[:4]}",
+             )
+ 
+
+--- a/omnisync/jobs/calibration.py
++++ b/omnisync/jobs/calibration.py
+@@ -1,16 +1,19 @@
+ # -*- coding: utf-8 -*-
+-"""夜间全量校准（full_calibration）：基准仓对齐、写前重读并发漂移保护、按仓/店合批。"""
++"""夜间全量校准（full_calibration）：漂移 Decimal 保护、动态效期过滤、瞬态重读重试与预算刹车。"""
+ from __future__ import annotations
+ 
+ from datetime import datetime
++from decimal import Decimal
++import time
+ from typing import Any
+ import uuid
+ 
+ from gateway_sdk import GatewayClient, GatewayError
+ 
+-from ..config import fmt_ts, safe_int
++from ..config import clamp_and_round_qty, fmt_ts, is_batch_flag, parse_decimal, safe_int
+ from ..db import Database, recompute_task_status_conn
+ from ..topology import find_active_base_store, load_active_targets
++from .broadcaster import _tally_task_item_stats
+ from .write_engine import (
+     batch_read_riverb_stock,
+     batch_read_swiftc_stock,
+@@ -19,24 +22,49 @@
+ )
+ 
+ 
+-def run_full_calibration(db: Database, gw: GatewayClient, now: datetime, trigger: str = "manual") -> dict[str, Any]:
++def run_full_calibration(
++    db: Database,
++    gw: GatewayClient,
++    now: datetime,
++    trigger: str = "manual",
++    *,
++    budget_sec: float | None = None,
++    role: str = "prod",
++) -> dict[str, Any]:
+     """以唯一活跃百川基准店库存为准，拉平其余活跃百川仓、云象店与捷通店。"""
++    t_start = time.monotonic()
+     now_str = fmt_ts(now)
++    is_dev = str(role or "prod").strip().lower() == "dev"
++
+     base = find_active_base_store(db)
+     if base is None:
+-        return {"status": "failed", "message": "未找到活跃的百川基准店（is_base=true 且未排除）", "stats": {}}
++        return {
++            "status": "failed",
++            "message": "未找到活跃的百川基准店（is_base=true 且未排除）",
++            "stats": {
++                "written": 0, "dry": 0, "failed": 0, "skipped": 0, "batchSkipped": 0,
++                "rereadRetried": 0, "rereadRetryOk": 0, "unrun": 0, "budgetHit": False,
++            },
++        }
+ 
+     cfg = db.query_one("SELECT dry_run FROM runtime_config WHERE id = 1")
+-    global_dry = bool(cfg["dry_run"]) if cfg else False
++    global_dry = is_dev or (bool(cfg["dry_run"]) if cfg else False)
+     allowlist = {str(r["barcode"]) for r in db.query_all("SELECT barcode FROM write_allowlist")}
+ 
+-    # 范围：in_scope=1 且有百川映射且非组合父（捷通独有商品不进入全量校准）
+     cal_skus = db.query_all(
+         "SELECT * FROM sku_mapping WHERE in_scope = 1 AND riverb_sku_id IS NOT NULL "
+         "AND is_combo_parent = 0 ORDER BY barcode ASC"
+     )
+     if not cal_skus:
+-        return {"status": "ok", "message": "全量校准完成：无可校准商品", "stats": {"skuCount": 0, "tasks": 0}}
++        return {
++            "status": "ok",
++            "message": "全量校准完成：无可校准商品",
++            "stats": {
++                "skuCount": 0, "tasks": 0,
++                "written": 0, "dry": 0, "failed": 0, "skipped": 0, "batchSkipped": 0,
++                "rereadRetried": 0, "rereadRetryOk": 0, "unrun": 0, "budgetHit": False,
++            },
++        }
+ 
+     try:
+         base_res = gw.riverb_export_warehouse_stock(base.target_code)
+@@ -44,26 +72,31 @@
+         return {
+             "status": "failed",
+             "message": f"基准店 {base.target_code} 导出失败: HTTP {e.status} {e.message}",
+-            "stats": {},
++            "stats": {
++                "written": 0, "dry": 0, "failed": 0, "skipped": 0, "batchSkipped": 0,
++                "rereadRetried": 0, "rereadRetryOk": 0, "unrun": 0, "budgetHit": False,
++            },
+         }
+ 
+-    base_by_bc: dict[str, int] = {}
+-    base_by_sku: dict[str, int] = {}
++    base_by_bc: dict[str, Decimal] = {}
++    base_by_sku: dict[str, Decimal] = {}
+     for item in base_res.get("items") or []:
+-        qty = safe_int(item.get("qty"))
++        try:
++            qty_dec = parse_decimal(item.get("qty"))
++        except ValueError:
++            continue
+         bc = str(item.get("barcode") or "").strip()
+         sku = str(item.get("sku_id") or "").strip()
+         if bc:
+-            base_by_bc[bc] = qty
++            base_by_bc[bc] = qty_dec
+         if sku:
+-            base_by_sku[sku] = qty
++            base_by_sku[sku] = qty_dec
+ 
+     targets = load_active_targets(db)
+     other_riverb = [t for t in targets.get("riverb", []) if t.target_code != base.target_code]
+     swiftc_targets = targets.get("swiftc", [])
+     cloudx_targets = targets.get("cloudx", [])
+ 
+-    # 有效校准商品：必须存在于基准店导出快照中
+     eligible_skus: list[dict[str, Any]] = []
+     for s in cal_skus:
+         bc = str(s["barcode"])
+@@ -79,12 +112,33 @@
+         eligible_skus.append(s_copy)
+ 
+     if not eligible_skus:
+-        return {"status": "ok", "message": "全量校准完成：基准店无匹配库存记录", "stats": {"skuCount": 0, "tasks": 0}}
+-
+-    # 快照阶段（按目标仓/店批量读取，单店失败仅影响该店）
++        return {
++            "status": "ok",
++            "message": "全量校准完成：基准店无匹配库存记录",
++            "stats": {
++                "skuCount": 0, "tasks": 0,
++                "written": 0, "dry": 0, "failed": 0, "skipped": 0, "batchSkipped": 0,
++                "rereadRetried": 0, "rereadRetryOk": 0, "unrun": 0, "budgetHit": False,
++            },
++        }
++
++    def _budget_exceeded() -> bool:
++        if budget_sec is None:
++            return False
++        return (time.monotonic() - t_start) >= float(budget_sec)
++
++    retry_stats: dict[str, int] = {"retried": 0, "retry_ok": 0}
++    unrun_targets: set[tuple[str, str]] = set()
++    budget_hit = False
++
++    # 快照阶段（按仓/店批量读取，支持 budget_sec 刹车）
+     rb_snapshots: dict[str, dict[str, dict[str, Any]] | None] = {}
+     rb_snap_err: dict[str, str] = {}
+     for t in other_riverb:
++        if _budget_exceeded():
++            budget_hit = True
++            unrun_targets.add(("riverb", t.target_code))
++            continue
+         try:
+             snap_res = gw.riverb_export_warehouse_stock(t.target_code)
+             rb_snapshots[t.target_code] = {
+@@ -98,31 +152,34 @@
+ 
+     sc_snapshots: dict[str, dict[str, dict[str, Any]] | None] = {}
+     sc_snap_err: dict[str, str] = {}
++    sc_failed_skus_by_store: dict[str, dict[str, str]] = {}
+     sc_all_sku_ids = [str(s["swiftc_sku_id"]) for s in eligible_skus if s.get("swiftc_sku_id")]
+     for t in swiftc_targets:
+-        try:
+-            sc_snapshots[t.target_code] = batch_read_swiftc_stock(gw, t.target_code, sc_all_sku_ids)
+-        except GatewayError as e:
+-            sc_snapshots[t.target_code] = None
+-            sc_snap_err[t.target_code] = f"snapshot_failed: HTTP {e.status} {e.message}"
++        if _budget_exceeded():
++            budget_hit = True
++            unrun_targets.add(("swiftc", t.target_code))
++            continue
++        items_map, failed_skus = batch_read_swiftc_stock(gw, t.target_code, sc_all_sku_ids, retry_stats=retry_stats)
++        sc_snapshots[t.target_code] = items_map
++        sc_failed_skus_by_store[t.target_code] = failed_skus
+ 
+     cx_snapshots: dict[str, dict[str, dict[str, Any]] | None] = {}
+     cx_snap_err: dict[str, str] = {}
+     for t in cloudx_targets:
++        if _budget_exceeded():
++            budget_hit = True
++            unrun_targets.add(("cloudx", t.target_code))
++            continue
+         try:
+             cx_snapshots[t.target_code] = read_cloudx_stock_map(gw, t.target_code)
+         except GatewayError as e:
+             cx_snapshots[t.target_code] = None
+             cx_snap_err[t.target_code] = f"snapshot_failed: HTTP {e.status} {e.message}"
+ 
+-    # 为每个有写入目标的平台创建任务（按 is_dry 拆分，确保 task.dry_run 精准）
+-    plan_specs: list[tuple[str, str, str, str | None, str | None, str | None, int, int | None, int, str]] = []
+-    # (plat, store_code, target_code, wh_code, sku_id, spu_id, base_qty, snap_qty, is_dry, init_status_or_err)
+-    # 组织各平台明细
+     platform_groups = [
+-        ("riverb", other_riverb, rb_snapshots, rb_snap_err),
+-        ("swiftc", swiftc_targets, sc_snapshots, sc_snap_err),
+-        ("cloudx", cloudx_targets, cx_snapshots, cx_snap_err),
++        ("riverb", [t for t in other_riverb if ("riverb", t.target_code) not in unrun_targets], rb_snapshots, rb_snap_err),
++        ("swiftc", [t for t in swiftc_targets if ("swiftc", t.target_code) not in unrun_targets], sc_snapshots, sc_snap_err),
++        ("cloudx", [t for t in cloudx_targets if ("cloudx", t.target_code) not in unrun_targets], cx_snapshots, cx_snap_err),
+     ]
+ 
+     cal_tasks: dict[tuple[str, int], str] = {}
+@@ -134,9 +191,10 @@
+         for t in target_list:
+             snap = snap_map.get(t.target_code)
+             err = err_map.get(t.target_code)
++            sc_errs = sc_failed_skus_by_store.get(t.target_code, {}) if plat == "swiftc" else {}
+             for s in eligible_skus:
+                 bc = str(s["barcode"])
+-                b_qty = int(s["base_qty"])
++                b_qty: Decimal = s["base_qty"]
+                 sku_id = s.get(sku_col)
+                 spu_id = s.get("swiftc_spu_id") if plat == "swiftc" else None
+                 is_dry = 1 if (global_dry or bc not in allowlist) else 0
+@@ -152,6 +210,17 @@
+                         }
+                     )
+                     continue
++                if plat == "swiftc" and str(sku_id) in sc_errs:
++                    item_records.append(
++                        {
++                            "plat": plat, "bucket_dry": bucket_dry, "store_code": t.store_code,
++                            "warehouse_code": t.warehouse_code, "target_code": t.target_code,
++                            "barcode": bc, "sku_id": sku_id, "spu_id": spu_id, "base_qty": b_qty,
++                            "snap_qty": None, "dry_run": is_dry, "state": "failed",
++                            "reason": sc_errs[str(sku_id)],
++                        }
++                    )
++                    continue
+                 if snap is None:
+                     item_records.append(
+                         {
+@@ -175,14 +244,38 @@
+                         }
+                     )
+                     continue
+-                snap_qty = safe_int(s_item.get("qty"))
+-                if snap_qty == b_qty:
++                # INC-03：动态批次/效期过滤必须在一切数值校验/规整之前执行，且不写入持久化缓存
++                if plat == "riverb" and is_batch_flag(s_item.get("is_batch_managed")):
+                     item_records.append(
+                         {
+                             "plat": plat, "bucket_dry": bucket_dry, "store_code": t.store_code,
+                             "warehouse_code": t.warehouse_code, "target_code": t.target_code,
+                             "barcode": bc, "sku_id": sku_id, "spu_id": spu_id, "base_qty": b_qty,
+-                            "snap_qty": snap_qty, "dry_run": is_dry, "state": "skipped",
++                            "snap_qty": None, "dry_run": is_dry, "state": "skipped",
++                            "reason": "batch_managed_skip",
++                        }
++                    )
++                    continue
++                try:
++                    snap_dec = parse_decimal(s_item.get("qty"))
++                except ValueError as e:
++                    item_records.append(
++                        {
++                            "plat": plat, "bucket_dry": bucket_dry, "store_code": t.store_code,
++                            "warehouse_code": t.warehouse_code, "target_code": t.target_code,
++                            "barcode": bc, "sku_id": sku_id, "spu_id": spu_id, "base_qty": b_qty,
++                            "snap_qty": None, "dry_run": is_dry, "state": "failed",
++                            "reason": f"invalid_qty: {e}",
++                        }
++                    )
++                    continue
++                if snap_dec == b_qty:
++                    item_records.append(
++                        {
++                            "plat": plat, "bucket_dry": bucket_dry, "store_code": t.store_code,
++                            "warehouse_code": t.warehouse_code, "target_code": t.target_code,
++                            "barcode": bc, "sku_id": sku_id, "spu_id": spu_id, "base_qty": b_qty,
++                            "snap_qty": snap_dec, "dry_run": is_dry, "state": "skipped",
+                             "reason": "already_in_sync",
+                         }
+                     )
+@@ -192,14 +285,35 @@
+                         "plat": plat, "bucket_dry": bucket_dry, "store_code": t.store_code,
+                         "warehouse_code": t.warehouse_code, "target_code": t.target_code,
+                         "barcode": bc, "sku_id": sku_id, "spu_id": spu_id, "base_qty": b_qty,
+-                        "snap_qty": snap_qty, "dry_run": is_dry, "state": "pending_write", "reason": "",
++                        "snap_qty": snap_dec, "dry_run": is_dry, "state": "pending_write", "reason": "",
+                     }
+                 )
+ 
+     if not item_records:
+-        return {"status": "ok", "message": "全量校准完成：无其余活跃目标门店/仓库", "stats": {"skuCount": len(eligible_skus), "tasks": 0}}
+-
+-    # 持久化任务与明细
++        return {
++            "status": "ok",
++            "message": (
++                f"全量校准完成（基准 {base.target_code}）：未执行 {len(unrun_targets)} 仓"
++                if unrun_targets
++                else "全量校准完成：无其余活跃目标门店/仓库"
++            ),
++            "stats": {
++                "baseTarget": base.target_code,
++                "skuCount": len(eligible_skus),
++                "tasks": 0,
++                "written": 0,
++                "dry": 0,
++                "failed": 0,
++                "skipped": 0,
++                "batchSkipped": 0,
++                "rereadRetried": retry_stats["retried"],
++                "rereadRetryOk": retry_stats["retry_ok"],
++                "unrun": len(unrun_targets),
++                "budgetHit": budget_hit,
++            },
++        }
++
++    # 仅对未超预算且准备执行的目标落库创建任务
+     by_bucket: dict[tuple[str, int], list[dict[str, Any]]] = {}
+     for rec in item_records:
+         by_bucket.setdefault((rec["plat"], rec["bucket_dry"]), []).append(rec)
+@@ -230,6 +344,8 @@
+             )
+             for rec in recs:
+                 init_status = "queued" if rec["state"] == "pending_write" else rec["state"]
++                b_int = clamp_and_round_qty(rec["base_qty"])
++                s_int = clamp_and_round_qty(rec["snap_qty"]) if rec["snap_qty"] is not None else None
+                 cur = conn.execute(
+                     "INSERT INTO task_items("
+                     "task_id, platform, store_code, warehouse_code, target_code, barcode, "
+@@ -245,10 +361,10 @@
+                         rec["barcode"],
+                         rec["sku_id"],
+                         rec["spu_id"],
+-                        (rec["base_qty"] - rec["snap_qty"]) if rec["snap_qty"] is not None else None,
+-                        rec["snap_qty"],
+-                        rec["base_qty"],
+-                        rec["base_qty"] if plat in ("riverb", "swiftc") else None,
++                        (b_int - s_int) if s_int is not None else None,
++                        s_int,
++                        b_int,
++                        b_int if plat in ("riverb", "swiftc") else None,
+                         init_status,
+                         rec["reason"],
+                         rec["dry_run"],
+@@ -260,17 +376,36 @@
+                     rec["task_id"] = tid
+                     pending_by_target.setdefault((plat, rec["target_code"]), []).append(rec)
+ 
+-    # 写入阶段：绝对值写前必须按仓/店批量重读，应用并发漂移公式 target = base + (reread - snap)
++    # 写入阶段：绝对值写前必须按仓/店批量重读（含瞬态重试），应用 Decimal 漂移公式与先钳制再商业舍入
+     cal_tag = uuid.uuid4().hex[:6]
++    dry_reason = (
++        "dry_run_dev_role"
++        if is_dev
++        else ("dry_run_global" if global_dry else "dry_run_not_in_allowlist")
++    )
+     for (plat, tc), recs in sorted(pending_by_target.items()):
++        if _budget_exceeded():
++            budget_hit = True
++            unrun_targets.add((plat, tc))
++            # 超预算未执行的明细按 skipped/deferred 收口，绝不伪造 failed
++            with db.tx(immediate=True) as conn:
++                for r in recs:
++                    conn.execute(
++                        "UPDATE task_items SET status = 'skipped', reason = 'budget_deferred', updated_at = ? "
++                        "WHERE item_id = ?",
++                        (now_str, int(r["item_id"])),
++                    )
++            continue
++
+         write_ctxs: list[dict[str, Any]] = []
+         if plat in ("riverb", "swiftc"):
+             sku_ids = [str(r["sku_id"]) for r in recs]
++            sc_reread_errs: dict[str, str] = {}
+             try:
+                 if plat == "riverb":
+-                    reread = batch_read_riverb_stock(gw, tc, sku_ids)
++                    reread = batch_read_riverb_stock(gw, tc, sku_ids, retry_stats=retry_stats)
+                 else:
+-                    reread = batch_read_swiftc_stock(gw, tc, sku_ids)
++                    reread, sc_reread_errs = batch_read_swiftc_stock(gw, tc, sku_ids, retry_stats=retry_stats)
+             except GatewayError as e:
+                 # 安全底线 fail-safe：写前重读失败严禁拿旧快照硬写！
+                 with db.tx(immediate=True) as conn:
+@@ -285,6 +420,12 @@
+                 for r in recs:
+                     iid = int(r["item_id"])
+                     sku = str(r["sku_id"])
++                    if plat == "swiftc" and sku in sc_reread_errs:
++                        conn.execute(
++                            "UPDATE task_items SET status = 'failed', reason = ?, updated_at = ? WHERE item_id = ?",
++                            (f"reread_failed: {sc_reread_errs[sku]}", now_str, iid),
++                        )
++                        continue
+                     cur_item = reread.get(sku)
+                     if cur_item is None:
+                         conn.execute(
+@@ -293,24 +434,40 @@
+                             (now_str, iid),
+                         )
+                         continue
+-                    reread_cur = safe_int(cur_item.get("qty"))
+-                    snap_cur = int(r["snap_qty"])
+-                    b_qty = int(r["base_qty"])
+-                    target_qty = b_qty + (reread_cur - snap_cur)
+-                    eff_delta = target_qty - reread_cur
+-                    if eff_delta == 0:
++                    if plat == "riverb" and is_batch_flag(cur_item.get("is_batch_managed")):
++                        conn.execute(
++                            "UPDATE task_items SET status = 'skipped', reason = 'batch_managed_skip', updated_at = ? "
++                            "WHERE item_id = ?",
++                            (now_str, iid),
++                        )
++                        continue
++                    try:
++                        reread_dec = parse_decimal(cur_item.get("qty"))
++                        snap_dec: Decimal = r["snap_qty"]
++                        b_dec: Decimal = r["base_qty"]
++                        raw_target = b_dec + (reread_dec - snap_dec)
++                        reread_cur_int = clamp_and_round_qty(reread_dec)
++                        target_qty = clamp_and_round_qty(raw_target)
++                        eff_delta = target_qty - reread_cur_int
++                    except ValueError as e:
++                        conn.execute(
++                            "UPDATE task_items SET status = 'failed', reason = ?, updated_at = ? WHERE item_id = ?",
++                            (f"invalid_qty: {e}", now_str, iid),
++                        )
++                        continue
++
++                    if eff_delta == 0 and reread_dec == Decimal(reread_cur_int):
+                         conn.execute(
+                             "UPDATE task_items SET status = 'skipped', pre_qty = ?, delta = 0, target_qty = ?, "
+                             "reason = 'already_in_sync_after_reread', updated_at = ? WHERE item_id = ?",
+-                            (reread_cur, target_qty, now_str, iid),
++                            (reread_cur_int, target_qty, now_str, iid),
+                         )
+                         continue
+                     if r["dry_run"]:
+-                        dry_r = "dry_run_global" if global_dry else "dry_run_not_in_allowlist"
+                         conn.execute(
+                             "UPDATE task_items SET status = 'success', pre_qty = ?, delta = ?, target_qty = ?, "
+                             "dry_run = 1, reason = ?, updated_at = ? WHERE item_id = ?",
+-                            (reread_cur, eff_delta, target_qty, dry_r, now_str, iid),
++                            (reread_cur_int, eff_delta, target_qty, dry_reason, now_str, iid),
+                         )
+                         conn.execute(
+                             "INSERT INTO write_ledger("
+@@ -330,17 +487,16 @@
+                                 "spu_id": r.get("spu_id") or "",
+                                 "op_type": "abs",
+                                 "delta": eff_delta,
+-                                "pre_qty": reread_cur,
++                                "pre_qty": reread_cur_int,
+                                 "expected_target_qty": target_qty,
+                             }
+                         )
+         else:
+-            # 云象增量语义天然叠加无需覆盖
+             with db.tx(immediate=True) as conn:
+                 for r in recs:
+                     iid = int(r["item_id"])
+-                    snap_cur = int(r["snap_qty"])
+-                    b_qty = int(r["base_qty"])
++                    snap_cur = clamp_and_round_qty(r["snap_qty"])
++                    b_qty = clamp_and_round_qty(r["base_qty"])
+                     eff_delta = b_qty - snap_cur
+                     if eff_delta == 0:
+                         conn.execute(
+@@ -350,11 +506,10 @@
+                         )
+                         continue
+                     if r["dry_run"]:
+-                        dry_r = "dry_run_global" if global_dry else "dry_run_not_in_allowlist"
+                         conn.execute(
+                             "UPDATE task_items SET status = 'success', pre_qty = ?, delta = ?, "
+                             "target_qty = NULL, dry_run = 1, reason = ?, updated_at = ? WHERE item_id = ?",
+-                            (snap_cur, eff_delta, dry_r, now_str, iid),
++                            (snap_cur, eff_delta, dry_reason, now_str, iid),
+                         )
+                         conn.execute(
+                             "INSERT INTO write_ledger("
+@@ -384,33 +539,31 @@
+                 db, gw, plat, tc, write_ctxs, reason_tag=f"CAL:{cal_tag}:{tc}", now_str=now_str
+             )
+ 
+-    total_succ = 0
+-    total_fail = 0
+-    total_skip = 0
+     task_ids: list[str] = []
+     with db.tx(immediate=True) as conn:
+         for tid in cal_tasks.values():
+             t = recompute_task_status_conn(conn, tid, now_str)
+             if t:
+-                total_succ += t["success_count"]
+-                total_fail += t["failed_count"]
+-                total_skip += t["skipped_count"]
+                 task_ids.append(tid)
+ 
+-    status = "ok" if total_fail == 0 else "failed"
++    tally = _tally_task_item_stats(db, task_ids)
++    status = "ok" if tally["failed"] == 0 else "failed"
+     return {
+         "status": status,
+         "message": (
+             f"全量校准完成（基准 {base.target_code}）：商品 {len(eligible_skus)}，"
+-            f"成功 {total_succ}，失败 {total_fail}，跳过 {total_skip}"
++            f"真写 {tally['written']}，演练 {tally['dry']}，失败 {tally['failed']}，"
++            f"跳过 {tally['skipped']}，批次跳过 {tally['batchSkipped']}，未执行 {len(unrun_targets)} 仓"
+         ),
+         "stats": {
+             "baseTarget": base.target_code,
+             "skuCount": len(eligible_skus),
+             "tasks": len(task_ids),
+             "taskIds": task_ids,
+-            "success": total_succ,
+-            "failed": total_fail,
+-            "skipped": total_skip,
++            **tally,
++            "rereadRetried": retry_stats["retried"],
++            "rereadRetryOk": retry_stats["retry_ok"],
++            "unrun": len(unrun_targets),
++            "budgetHit": bool(budget_hit),
+         },
+     }
+
+--- a/omnisync/jobs/poll.py
++++ b/omnisync/jobs/poll.py
+@@ -4,6 +4,8 @@
+ 
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta
++import hashlib
++import json
+ import sqlite3
+ from typing import Any
+ 
+@@ -537,49 +539,94 @@
+         else:
+             platform_stats["riverb"] = {"fetched": rb_fetched, "ok": True}
+ 
+-    # --- 3. 捷通（swiftc）：按日期窗 + 回看 1800s + 倒序分页 ---
++    # --- 3. 捷通（swiftc）：时间分块收窄 end_date + 回看 1800s + 回声不挤预算 + 同秒封顶破死锁 ---
+     sc_stores = [t.store_code for t in targets.get("swiftc", [])]
++    swiftc_polled_ok = False
++    swiftc_capped = False
++    swiftc_end_date_used = ""
+     if sc_stores:
+         sc_cursor = _get_cursor(db, "swiftc")
+         if sc_cursor is None:
+-            lookback_dt = hard_end - timedelta(days=30)
++            scan_floor_dt = hard_end - timedelta(days=30)
++            chunk_end_dt = hard_end
+         else:
+-            lookback_dt = shift_sec(sc_cursor, -settings.swiftc_lookback_sec)
+-        if lookback_dt > hard_end:
+-            lookback_dt = shift_sec(hard_end, -settings.swiftc_lookback_sec)
+-        start_date = fmt_date(lookback_dt)
+-        end_date = fmt_date(hard_end)
++            scan_floor_dt = shift_sec(sc_cursor, -settings.swiftc_lookback_sec)
++            chunk_end_dt = min(shift_sec(sc_cursor, settings.swiftc_chunk_sec), hard_end)
++        if scan_floor_dt > chunk_end_dt:
++            scan_floor_dt = shift_sec(chunk_end_dt, -settings.swiftc_lookback_sec)
++        start_date = fmt_date(scan_floor_dt)
++        end_date = fmt_date(chunk_end_dt)
++        swiftc_end_date_used = end_date
++
++        existing_sc_seen = {
++            str(r["flow_id"])
++            for r in db.query_all("SELECT flow_id FROM flow_seen WHERE platform = 'swiftc'")
++        }
++        local_seen_sc: set[str] = set()
+         page = 1
+-        collected = []
++        max_pages = 500
++        collected_non_echo: list[NormalizedFlow] = []
++        collected_echoes: list[NormalizedFlow] = []
++        oldest_non_echo_dt: datetime | None = None
+         truncated = False
+         try:
+-            while True:
++            while page <= max_pages:
+                 res = gw.swiftc_poll_flows(sc_stores, start_date, end_date, page=page, page_size=50)
+                 raw_list = res.get("flows") or []
++                if not raw_list:
++                    break
++                hit_floor = False
+                 for raw in raw_list:
+                     nf = _normalize_swiftc_flow(raw)
+                     if nf is None:
+                         continue
+-                    # 严禁将超过 hard_end 的滞后窗流水写入 flow_seen 或推进游标
+-                    if nf.flow_ts > hard_end:
++                    # 严格使用 UTC datetime 比较，杜绝 +08:00 等偏移错判与超过 chunk_end/hard_end
++                    if nf.flow_ts > chunk_end_dt:
+                         continue
+-                    collected.append(nf)
+-                    if len(collected) >= settings.poll_max_flows:
+-                        truncated = bool(res.get("has_more")) or (len(raw_list) > 0 and raw is not raw_list[-1])
++                    if nf.flow_ts < scan_floor_dt:
++                        hit_floor = True
+                         break
+-                if len(collected) >= settings.poll_max_flows:
+-                    break
+-                if not res.get("has_more") or not raw_list:
++                    if nf.flow_id in existing_sc_seen or nf.flow_id in local_seen_sc:
++                        continue
++                    local_seen_sc.add(nf.flow_id)
++                    if nf.is_marker_echo:
++                        # 回声流水不计入 poll_max_flows 预算，但仍收集入 flow_seen 并消费台账
++                        collected_echoes.append(nf)
++                        continue
++                    oldest_non_echo_dt = (
++                        nf.flow_ts if oldest_non_echo_dt is None else min(oldest_non_echo_dt, nf.flow_ts)
++                    )
++                    collected_non_echo.append(nf)
++                    if len(collected_non_echo) >= settings.poll_max_flows:
++                        truncated = True
++                        swiftc_capped = True
++                        break
++                if truncated or hit_floor or not res.get("has_more"):
+                     break
+                 page += 1
+-            all_flows.extend(collected)
+-            if not truncated:
+-                cursor_updates.append(("swiftc", hard_end))
++            all_flows.extend(collected_echoes)
++            all_flows.extend(collected_non_echo)
++            if swiftc_capped and oldest_non_echo_dt is not None:
++                if sc_cursor is not None:
++                    # 同秒非回声封顶时至少前进 1 秒打破死锁，依赖回看窗 + flow_seen 防漏单
++                    next_sc_dt = min(max(oldest_non_echo_dt, shift_sec(sc_cursor, 1)), hard_end)
++                else:
++                    next_sc_dt = min(oldest_non_echo_dt, hard_end)
++            else:
++                base_next = max(chunk_end_dt, sc_cursor) if sc_cursor is not None else chunk_end_dt
++                next_sc_dt = min(base_next, hard_end)
++            cursor_updates.append(("swiftc", next_sc_dt))
++            swiftc_polled_ok = True
+             platform_stats["swiftc"] = {
+-                "fetched": len(collected),
++                "fetched": len(collected_non_echo) + len(collected_echoes),
++                "nonEchoFetched": len(collected_non_echo),
++                "echoFetched": len(collected_echoes),
+                 "startDate": start_date,
+                 "endDate": end_date,
++                "pages": page,
+                 "truncated": truncated,
++                "flowCapped": swiftc_capped,
++                "nextCursor": fmt_ts(next_sc_dt),
+                 "ok": True,
+             }
+         except GatewayError as e:
+@@ -587,7 +634,6 @@
+             platform_stats["swiftc"] = {"ok": False, "error": e.message}
+ 
+     # 按平台过滤活跃目标并统一入库
+-    # 合并活跃目标码为 (platform, target_code) 校验
+     by_plat: dict[str, list[NormalizedFlow]] = {"cloudx": [], "riverb": [], "swiftc": []}
+     for f in all_flows:
+         by_plat.setdefault(f.platform, []).append(f)
+@@ -617,7 +663,46 @@
+         for k in agg:
+             agg[k] += st[k]
+ 
+-    stats = {**agg, "hardEnd": hard_end_str, "broadcastMode": broadcast_mode, "platforms": platform_stats}
++    if swiftc_polled_ok:
++        with db.tx(immediate=True) as conn:
++            if swiftc_capped:
++                rev = hashlib.sha256(
++                    f"swiftc-cap:{swiftc_end_date_used}:{platform_stats['swiftc']['nextCursor']}:{agg['queued']}".encode("utf-8")
++                ).hexdigest()[:12]
++                db.set_meta(
++                    conn,
++                    "swiftc_flow_capped",
++                    json.dumps(
++                        {
++                            "capped": True,
++                            "count": int(platform_stats["swiftc"]["nonEchoFetched"]),
++                            "endDate": swiftc_end_date_used,
++                            "nextCursor": platform_stats["swiftc"]["nextCursor"],
++                            "revision": rev,
++                            "updated_at": now_str,
++                        },
++                        ensure_ascii=False,
++                    ),
++                )
++            else:
++                db.set_meta(
++                    conn,
++                    "swiftc_flow_capped",
++                    json.dumps({"capped": False, "updated_at": now_str}, ensure_ascii=False),
++                )
++                conn.execute("DELETE FROM attention_acks WHERE ack_key = 'swiftc-flow-capped'")
++
++    echo_skipped = agg["echo_marker"] + agg["echo_ledger"]
++    stats = {
++        **agg,
++        "captured": agg["queued"],
++        "echoSkipped": echo_skipped,
++        "flowCapped": bool(swiftc_capped),
++        "hardEnd": hard_end_str,
++        "endDateUsed": swiftc_end_date_used,
++        "broadcastMode": broadcast_mode,
++        "platforms": platform_stats,
++    }
+     if errors:
+         return {
+             "status": "failed",
+@@ -627,9 +712,10 @@
+     return {
+         "status": "ok",
+         "message": (
+-            f"轮询完成：抓取 {agg['fetched']}，入队 {agg['queued']}，"
+-            f"回声剔除 {agg['echo_marker'] + agg['echo_ledger']}，"
++            f"轮询完成：抓取 {agg['fetched']}，捕获入队 {agg['queued']}，"
++            f"回声剔除 {echo_skipped}，"
+             f"噪音 {agg['noise']}，过滤 {agg['filtered']}"
++            + ("（触发捷通非回声封顶）" if swiftc_capped else "")
+         ),
+         "stats": stats,
+     }
+
+--- a/omnisync/jobs/runner.py
++++ b/omnisync/jobs/runner.py
+@@ -1,5 +1,5 @@
+ # -*- coding: utf-8 -*-
+-"""引擎任务调度协调器（并发锁、暂停/恢复、总览聚合与告警生成）。"""
++"""引擎任务调度协调器（并发锁、暂停/恢复、总览聚合与多维告警生成）。"""
+ from __future__ import annotations
+ 
+ from datetime import datetime
+@@ -9,12 +9,13 @@
+ 
+ from gateway_sdk import GatewayClient
+ 
+-from ..config import STAGE1_JOBS, Settings, fmt_ts
++from ..config import ALL_JOBS, Settings, fmt_ts
+ from ..db import Database
+ from .broadcaster import retry_task, run_broadcaster
+ from .calibration import run_full_calibration
+ from .mapping import run_combo_refresh, run_mapping_rebuild
+ from .poll import run_poll_capture
++from .whitelist import run_whitelist_daily
+ 
+ 
+ class Engine:
+@@ -23,13 +24,14 @@
+     def __init__(self, db: Database, gw: GatewayClient, role: str = "prod") -> None:
+         self.db = db
+         self.gw = gw
+-        self.role = role
++        self.role = str(role or "prod").strip().lower()
+         self._mapping_lock = threading.Lock()
+         self._poll_lock = threading.Lock()
+         self._write_lock = threading.Lock()
++        self._wl_lock = threading.Lock()
+ 
+     def is_valid_job(self, job_id: str) -> bool:
+-        return job_id in STAGE1_JOBS
++        return job_id in ALL_JOBS
+ 
+     def pause_job(self, job_id: str) -> dict[str, Any] | None:
+         if not self.is_valid_job(job_id):
+@@ -54,7 +56,6 @@
+         force: bool = False,
+         budget_sec: float | None = None,
+     ) -> dict[str, Any] | None:
+-        del budget_sec  # 预留字段
+         if not self.is_valid_job(job_id):
+             return None
+         row = self.db.query_one("SELECT enabled FROM jobs WHERE job_id = ?", (job_id,))
+@@ -81,15 +82,21 @@
+                 res = run_poll_capture(self.db, self.gw, now)
+         elif job_id == "broadcaster":
+             with self._write_lock:
+-                res = run_broadcaster(self.db, self.gw, now, trigger=trigger)
++                res = run_broadcaster(self.db, self.gw, now, trigger=trigger, role=self.role)
++        elif job_id == "full_calibration":
++            with self._write_lock:
++                res = run_full_calibration(
++                    self.db, self.gw, now, trigger=trigger, budget_sec=budget_sec, role=self.role
++                )
+         else:
+-            with self._write_lock:
+-                res = run_full_calibration(self.db, self.gw, now, trigger=trigger)
++            with self._wl_lock:
++                res = run_whitelist_daily(self.db, now)
+ 
+         now_str = fmt_ts(now)
+         status = str(res.get("status") or "ok")
+         message = str(res.get("message") or "")
+-        stats = res.get("stats") or {}
++        # INC-06：每次全量覆盖 stats_json，严禁合并上一轮残留脏标（如旧 budgetHit=true）
++        stats = dict(res.get("stats") or {})
+         with self.db.tx(immediate=True) as conn:
+             conn.execute(
+                 "UPDATE jobs SET last_status = ?, last_run_at = ?, last_message = ?, stats_json = ? "
+@@ -105,7 +112,7 @@
+ 
+     def retry_task(self, task_id: str, now: datetime) -> dict[str, Any] | None:
+         with self._write_lock:
+-            return retry_task(self.db, self.gw, task_id, now)
++            return retry_task(self.db, self.gw, task_id, now, role=self.role)
+ 
+     def build_overview(self) -> dict[str, Any]:
+         settings = Settings.from_env()
+@@ -148,6 +155,8 @@
+             for r in self.db.query_all("SELECT ack_key, ack_revision FROM attention_acks")
+         }
+         attention: list[dict[str, Any]] = []
++
++        # 1. 映射移出骤增告警
+         alert_raw = self.db.get_meta("mapping_removal_alert")
+         if alert_raw:
+             try:
+@@ -172,6 +181,51 @@
+             except Exception:
+                 pass
+ 
++        # 2. INC-01 捷通单轮非回声流水封顶告警
++        sc_cap_raw = self.db.get_meta("swiftc_flow_capped")
++        if sc_cap_raw:
++            try:
++                cap_doc = json.loads(sc_cap_raw)
++                if cap_doc.get("capped"):
++                    rev = str(cap_doc.get("revision") or "")
++                    cnt = int(cap_doc.get("count") or 0)
++                    attention.append(
++                        {
++                            "ackKey": "swiftc-flow-capped",
++                            "ackRevision": rev,
++                            "severity": "high",
++                            "title": "捷通单轮非回声流水触及封顶",
++                            "message": f"本轮抓取非回声流水 {cnt} 条达到上限，请持续观察后续追赶进度",
++                            "count": cnt,
++                            "acked": acks.get("swiftc-flow-capped") == rev,
++                        }
++                    )
++            except Exception:
++                pass
++
++        # 3. INC-04 白名单对账范围萎缩熔断告警
++        wl_shrink_raw = self.db.get_meta("wl_scope_shrink_alert")
++        if wl_shrink_raw:
++            try:
++                shrink_doc = json.loads(wl_shrink_raw)
++                if shrink_doc.get("triggered"):
++                    rev = str(shrink_doc.get("revision") or "")
++                    baseline = int(shrink_doc.get("baseline") or 0)
++                    scope_sz = int(shrink_doc.get("scopeSize") or 0)
++                    attention.append(
++                        {
++                            "ackKey": "wl-scope-shrink",
++                            "ackRevision": rev,
++                            "severity": "high",
++                            "title": "白名单有效同步范围异常萎缩",
++                            "message": f"当晨范围 {scope_sz} 较健康基线 {baseline} 缩水超阈值，已暂停一切移除动作",
++                            "count": max(0, baseline - scope_sz),
++                            "acked": acks.get("wl-scope-shrink") == rev,
++                        }
++                    )
++            except Exception:
++                pass
++
+         return {
+             "role": self.role,
+             "jobs": jobs_map,
+
+--- /dev/null
++++ b/omnisync/jobs/whitelist.py
+@@ -0,0 +1,204 @@
++# -*- coding: utf-8 -*-
++"""每日白名单自动对账作业（whitelist_daily · INC-04）。"""
++from __future__ import annotations
++
++from datetime import datetime, timedelta
++import hashlib
++import json
++from typing import Any
++
++from ..config import Settings, fmt_date, fmt_ts, is_already_exists_error
++from ..db import Database
++
++
++def _compute_shrink_revision(baseline: int, scope_size: int) -> str:
++    payload = f"{baseline}:{scope_size}"
++    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
++
++
++def run_whitelist_daily(db: Database, now: datetime) -> dict[str, Any]:
++    """每日白名单自动对账：前置依赖校验、真失败排除、scope_set 移除基准、两晚确认、萎缩熔断、回读校验。"""
++    settings = Settings.from_env()
++    now_str = fmt_ts(now)
++    today_str = fmt_date(now)
++
++    # 1. 前置校验：仅当当晨（同一 UTC 自然日）mapping_rebuild 已成功运行才允许执行
++    mr = db.query_one(
++        "SELECT last_status, last_run_at FROM jobs WHERE job_id = 'mapping_rebuild'"
++    )
++    if (
++        mr is None
++        or str(mr.get("last_status") or "") != "ok"
++        or not str(mr.get("last_run_at") or "").startswith(today_str)
++    ):
++        wl_cnt_row = db.query_one("SELECT COUNT(*) AS cnt FROM write_allowlist")
++        cur_cnt = int((wl_cnt_row or {}).get("cnt") or 0)
++        return {
++            "status": "skipped",
++            "message": "当日 mapping_rebuild 尚未成功执行，已跳过白名单对账",
++            "stats": {
++                "added": 0,
++                "removed": 0,
++                "backlog": 0,
++                "scopeSize": 0,
++                "qualifiedPool": 0,
++                "currentCount": cur_cnt,
++                "shrinkTriggered": False,
++                "skippedReason": "upstream_mapping_not_ready",
++            },
++        }
++
++    cutoff_7d = (now.date() - timedelta(days=7)).isoformat()
++
++    with db.tx(immediate=True) as conn:
++        # 2. 有效同步范围：in_scope=1、非组合父、且至少具备一个平台映射
++        scope_rows = conn.execute(
++            "SELECT barcode FROM sku_mapping "
++            "WHERE in_scope = 1 AND is_combo_parent = 0 "
++            "AND (cloudx_sku_id IS NOT NULL OR riverb_sku_id IS NOT NULL OR swiftc_sku_id IS NOT NULL)"
++        ).fetchall()
++        scope_set = {str(r[0]) for r in scope_rows}
++
++        # 3. 合格扩流池：剔除近 7 个自然日内发生过真实库存写入失败的商品（排除 dry_run / already_exists / product_push）
++        fail_rows = conn.execute(
++            "SELECT DISTINCT ti.barcode, ti.reason "
++            "FROM task_items ti "
++            "JOIN tasks t ON t.task_id = ti.task_id "
++            "WHERE ti.status = 'failed' AND ti.dry_run = 0 "
++            "AND t.type IN ('broadcast', 'calibration') "
++            "AND substr(ti.updated_at, 1, 10) >= ?",
++            (cutoff_7d,),
++        ).fetchall()
++        failed_7d = {
++            str(r[0]) for r in fail_rows if not is_already_exists_error(str(r[1] or ""))
++        }
++        qualified_pool = scope_set - failed_7d
++
++        # 4. 读取当前白名单、待移除池与健康基线
++        current_wl = {
++            str(r[0])
++            for r in conn.execute("SELECT barcode FROM write_allowlist").fetchall()
++        }
++        pend_row = conn.execute(
++            "SELECT value FROM meta WHERE key = 'wl_pending_removals'"
++        ).fetchone()
++        pending: dict[str, str] = {}
++        if pend_row is not None:
++            try:
++                loaded = json.loads(str(pend_row[0]))
++                if isinstance(loaded, dict):
++                    pending = {str(k): str(v) for k, v in loaded.items()}
++            except Exception:
++                pending = {}
++
++        base_row = conn.execute(
++            "SELECT value FROM meta WHERE key = 'wl_scope_baseline'"
++        ).fetchone()
++        prev_baseline: int | None = None
++        if base_row is not None:
++            try:
++                prev_baseline = int(json.loads(str(base_row[0])))
++            except Exception:
++                prev_baseline = None
++
++        # 5. 范围萎缩熔断保护（萎缩时严禁覆写健康基线，暂停一切移除，新增不受阻）
++        shrink_triggered = False
++        if prev_baseline is not None and prev_baseline > 0:
++            if len(scope_set) < prev_baseline * (1.0 - settings.wl_shrink_pct):
++                shrink_triggered = True
++
++        if shrink_triggered:
++            rev = _compute_shrink_revision(prev_baseline or 0, len(scope_set))
++            db.set_meta(
++                conn,
++                "wl_scope_shrink_alert",
++                json.dumps(
++                    {
++                        "triggered": True,
++                        "baseline": prev_baseline,
++                        "scopeSize": len(scope_set),
++                        "shrinkPct": round(1.0 - (len(scope_set) / float(prev_baseline)), 4) if prev_baseline else 0.0,
++                        "revision": rev,
++                        "updated_at": now_str,
++                    },
++                    ensure_ascii=False,
++                ),
++            )
++            effective_baseline = prev_baseline
++        else:
++            db.set_meta(conn, "wl_scope_baseline", json.dumps(len(scope_set)))
++            db.set_meta(
++                conn,
++                "wl_scope_shrink_alert",
++                json.dumps({"triggered": False, "baseline": len(scope_set), "scopeSize": len(scope_set)}, ensure_ascii=False),
++            )
++            conn.execute("DELETE FROM attention_acks WHERE ack_key = 'wl-scope-shrink'")
++            effective_baseline = len(scope_set)
++
++        # 6. 超范围延迟清理：严格基于 scope_set（绝不可混淆为 qualified_pool！）
++        removal_candidates = current_wl - scope_set
++        removed: list[str] = []
++        new_pending: dict[str, str] = {}
++        if not shrink_triggered:
++            for bc in sorted(removal_candidates):
++                first_seen = pending.get(bc)
++                if first_seen and first_seen < today_str:
++                    removed.append(bc)
++                else:
++                    new_pending[bc] = first_seen or today_str
++        else:
++            # 萎缩保护期间保留既有超范围待移除记录不误删，已明确回归同步范围的条目立即撤销待移除标记
++            new_pending = {k: v for k, v in pending.items() if k not in scope_set}
++
++        # 7. 每日增量扩流（萎缩期间新增不受阻）
++        add_candidates = sorted(qualified_pool - current_wl)
++        added = add_candidates[: settings.wl_daily_add_cap]
++        backlog = max(0, len(add_candidates) - len(added))
++
++        final_wl = sorted((current_wl - set(removed)) | set(added))
++
++        # 8. 备份 + 事务写入 + 落盘回读一致性校验（异常自动回滚）
++        db.set_meta(
++            conn,
++            "wl_allowlist_backup",
++            json.dumps(
++                {"barcodes": sorted(current_wl), "saved_at": now_str, "run_date": today_str},
++                ensure_ascii=False,
++            ),
++        )
++        conn.execute("DELETE FROM write_allowlist")
++        for bc in final_wl:
++            conn.execute(
++                "INSERT INTO write_allowlist(barcode, updated_at, operator) VALUES(?, ?, 'whitelist_daily')",
++                (bc, now_str),
++            )
++        readback = [
++            str(r[0])
++            for r in conn.execute("SELECT barcode FROM write_allowlist ORDER BY barcode ASC").fetchall()
++        ]
++        if readback != final_wl:
++            raise RuntimeError(
++                f"whitelist readback mismatch: expected {len(final_wl)}, got {len(readback)}"
++            )
++
++        db.set_meta(conn, "allowlist_updated_at", now_str)
++        db.set_meta(conn, "allowlist_operator", "whitelist_daily")
++        db.set_meta(conn, "wl_pending_removals", json.dumps(new_pending, ensure_ascii=False))
++
++    stats = {
++        "added": len(added),
++        "removed": len(removed),
++        "backlog": backlog,
++        "scopeSize": len(scope_set),
++        "qualifiedPool": len(qualified_pool),
++        "currentCount": len(readback),
++        "shrinkTriggered": shrink_triggered,
++        "pendingCount": len(new_pending),
++        "baseline": effective_baseline,
++    }
++    msg = (
++        f"白名单对账完成：范围 {len(scope_set)}，合格池 {len(qualified_pool)}，"
++        f"新增 {len(added)}，移除 {len(removed)}，积压 {backlog}，当前 {len(readback)}"
++        + ("（触发萎缩保护，暂停移除）" if shrink_triggered else "")
++    )
++    return {"status": "ok", "message": msg, "stats": stats}
+
+--- a/omnisync/jobs/write_engine.py
++++ b/omnisync/jobs/write_engine.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ from datetime import datetime, timedelta
++import time
+ from typing import Any
+ import uuid
+ 
+@@ -14,6 +15,8 @@
+     ECHO_PREFIX,
+     RIVERB_MAX_BATCH,
+     SWIFTC_ECHO_TYPES,
++    SWIFTC_MAX_CHUNK_CHARS,
++    SWIFTC_MAX_CHUNK_SKUS,
+     SWIFTC_READ_PAGE_SIZE,
+     fmt_date,
+     fmt_ts,
+@@ -24,33 +27,145 @@
+ from ..db import Database
+ from .poll import _normalize_cloudx_flow, _normalize_riverb_flow, _normalize_swiftc_flow
+ 
++NON_RETRYABLE_TOKENS: tuple[str, ...] = (
++    "请重新登录",
++    "数据格式不正确",
++    "库存不足",
++    "批次品",
++    "forbidden",
++    "unauthorized",
++    "403",
++    "401",
++    "400",
++    "dev_role_write_blocked",
++)
++
++REREAD_RETRY_TOKENS: tuple[str, ...] = (
++    "connecterror",
++    "readerror",
++    "remoteprotocolerror",
++    "timeout",
++    "timed out",
++    "超时",
++    "playwright",
++    "disconnect",
++    "reset",
++)
++
+ 
+ def chunked(seq: list[Any], size: int) -> list[list[Any]]:
+     return [seq[i : i + size] for i in range(0, len(seq), size)]
+ 
+ 
+-def is_unknown_outcome_error(exc: GatewayError) -> bool:
+-    """判定网关异常是否属于回执未知（上游可能已完成落账）。"""
+-    if exc.status >= 500:
++def split_swiftc_chunks(
++    sku_ids: list[str],
++    *,
++    max_skus: int = SWIFTC_MAX_CHUNK_SKUS,
++    max_chars: int = SWIFTC_MAX_CHUNK_CHARS,
++) -> list[list[str]]:
++    """按数量 (<=40) 与逗号拼接总字符数 (<=1000) 双重约束切分捷通批量读分片。"""
++    unique_skus = list(dict.fromkeys([s for s in sku_ids if s]))
++    chunks: list[list[str]] = []
++    cur: list[str] = []
++    cur_chars = 0
++    for sku in unique_skus:
++        add_len = len(sku) if not cur else (len(sku) + 1)
++        if cur and (len(cur) >= max_skus or cur_chars + add_len > max_chars):
++            chunks.append(cur)
++            cur = [sku]
++            cur_chars = len(sku)
++        else:
++            cur.append(sku)
++            cur_chars += add_len
++    if cur:
++        chunks.append(cur)
++    return chunks
++
++
++def is_auth_or_non_retryable_error(exc: GatewayError) -> bool:
++    if exc.status in (400, 401, 403, 404, 422):
++        return True
++    if exc.kind in ("structural", "auth", "business"):
+         return True
+     msg = exc.message.lower()
+-    if any(k in msg for k in ("timeout", "504", "502", "503", "disconnect", "reset", "connecterror")):
++    return any(tok in msg for tok in NON_RETRYABLE_TOKENS)
++
++
++def is_reread_retryable(exc: GatewayError) -> bool:
++    """判定只读重读异常是否属于可退避重试的瞬态通道抖动（400/401/403 零重试）。"""
++    if is_auth_or_non_retryable_error(exc):
++        return False
++    if exc.status >= 500 or exc.kind == "transient":
++        return True
++    msg = exc.message.lower()
++    return any(tok in msg for tok in REREAD_RETRY_TOKENS)
++
++
++def _is_poison_chunk_error(exc: GatewayError) -> bool:
++    """判定是否为单分片结构性拒收（如含非法格式 SKU 的 400），而非鉴权失败或 5xx 断连。"""
++    if exc.status in (401, 403):
++        return False
++    msg = exc.message.lower()
++    if any(k in msg for k in ("请重新登录", "forbidden", "unauthorized")):
++        return False
++    return exc.status == 400 or "poison" in msg or "非法格式" in msg
++
++
++def is_unknown_outcome_error(exc: GatewayError) -> bool:
++    """判定网关写异常是否属于回执未知（上游可能已完成落账，须先对账严禁盲重发）。"""
++    if exc.status in (400, 401, 403, 404, 422):
++        return False
++    if exc.kind == "uncertain_receipt" or exc.status >= 500:
++        return True
++    msg = exc.message.lower()
++    if any(k in msg for k in ("timeout", "504", "502", "503", "disconnect", "reset", "connecterror", "readerror", "remoteprotocolerror", "结果文件无法下载")):
+         return True
+     return exc.kind == "transient"
++
++
++def _call_with_transient_retry(
++    fn: Any,
++    *,
++    max_retries: int = 2,
++    retry_stats: dict[str, int] | None = None,
++) -> Any:
++    """对只读重读执行有界瞬态重试（最多 2 次），结构/鉴权错误零重试立即抛出。"""
++    retried = False
++    for attempt in range(max_retries + 1):
++        try:
++            val = fn()
++            if retried and retry_stats is not None:
++                retry_stats["retry_ok"] = retry_stats.get("retry_ok", 0) + 1
++            return val
++        except GatewayError as e:
++            if attempt < max_retries and is_reread_retryable(e):
++                if not retried:
++                    retried = True
++                    if retry_stats is not None:
++                        retry_stats["retried"] = retry_stats.get("retried", 0) + 1
++                time.sleep(0.05 * (attempt + 1))
++                continue
++            raise
+ 
+ 
+ def batch_read_riverb_stock(
+     gw: GatewayClient,
+     warehouse_code: str,
+     sku_ids: list[str],
++    *,
++    retry_stats: dict[str, int] | None = None,
+ ) -> dict[str, dict[str, Any]]:
+-    """按仓批量实时读百川库存（单批 <= 500），返回 {sku_id: item}。"""
++    """按仓批量实时读百川库存（单批 <= 500，瞬态故障最多重试 2 次），返回 {sku_id: item}。"""
+     unique_skus = list(dict.fromkeys([s for s in sku_ids if s]))
+     result: dict[str, dict[str, Any]] = {}
+     if not unique_skus:
+         return result
+     for batch in chunked(unique_skus, RIVERB_MAX_BATCH):
+-        res = gw.riverb_read_stock(warehouse_code, batch)
++        res = _call_with_transient_retry(
++            lambda b=batch: gw.riverb_read_stock(warehouse_code, b),
++            max_retries=2,
++            retry_stats=retry_stats,
++        )
+         for item in res.get("items") or []:
+             sku = str(item.get("sku_id") or "").strip()
+             if sku:
+@@ -62,19 +177,61 @@
+     gw: GatewayClient,
+     store_code: str,
+     sku_ids: list[str],
+-) -> dict[str, dict[str, Any]]:
+-    """按店批量读捷通库存（分片 <= 50 防分页截断），返回 {sku_id: item}。"""
+-    unique_skus = list(dict.fromkeys([s for s in sku_ids if s]))
+-    result: dict[str, dict[str, Any]] = {}
+-    if not unique_skus:
+-        return result
+-    for batch in chunked(unique_skus, SWIFTC_READ_PAGE_SIZE):
+-        res = gw.swiftc_bulk_read(store_code, batch, page_size=max(SWIFTC_READ_PAGE_SIZE, len(batch)))
+-        for item in res.get("items") or []:
+-            sku = str(item.get("sku_id") or "").strip()
+-            if sku:
+-                result[sku] = item
+-    return result
++    *,
++    retry_stats: dict[str, int] | None = None,
++) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
++    """按店批量读捷通库存（<=40 SKU、<=1000 字符、page_size<=50），支持毒片二分隔离与瞬态重试。"""
++    items_map: dict[str, dict[str, Any]] = {}
++    failed_skus: dict[str, str] = {}
++    chunks = split_swiftc_chunks(sku_ids)
++    if not chunks:
++        return items_map, failed_skus
++
++    def _read_chunk(chunk: list[str]) -> bool:
++        if not chunk:
++            return True
++        ps = min(SWIFTC_READ_PAGE_SIZE, max(1, len(chunk)))
++        try:
++            res = _call_with_transient_retry(
++                lambda c=chunk, p=ps: gw.swiftc_bulk_read(store_code, c, page_size=p),
++                max_retries=2,
++                retry_stats=retry_stats,
++            )
++            for item in res.get("items") or []:
++                sku = str(item.get("sku_id") or "").strip()
++                if sku:
++                    items_map[sku] = item
++            return True
++        except GatewayError as e:
++            if e.status in (401, 403) or any(k in e.message.lower() for k in ("请重新登录", "forbidden", "unauthorized")):
++                err = f"auth_failed: HTTP {e.status} {e.message}"
++                for s in chunk:
++                    failed_skus[s] = err
++                return False
++            if _is_poison_chunk_error(e):
++                if len(chunk) == 1:
++                    failed_skus[chunk[0]] = f"poison_sku: HTTP {e.status} {e.message}"
++                    return True
++                mid = len(chunk) // 2
++                ok_left = _read_chunk(chunk[:mid])
++                if not ok_left:
++                    for s in chunk[mid:]:
++                        failed_skus[s] = "auth_failed: aborted"
++                    return False
++                return _read_chunk(chunk[mid:])
++            err = f"read_failed: HTTP {e.status} {e.message}"
++            for s in chunk:
++                failed_skus[s] = err
++            return True
++
++    for idx, ch in enumerate(chunks):
++        cont = _read_chunk(ch)
++        if not cont:
++            for rest_ch in chunks[idx + 1 :]:
++                for s in rest_ch:
++                    failed_skus[s] = "auth_failed: aborted"
++            break
++    return items_map, failed_skus
+ 
+ 
+ def read_cloudx_stock_map(gw: GatewayClient, store_code: str) -> dict[str, dict[str, Any]]:
+@@ -375,8 +532,8 @@
+                 stock_map = batch_read_riverb_stock(gw, target_code, sku_ids)
+                 stock_ok = True
+             elif platform == "swiftc":
+-                stock_map = batch_read_swiftc_stock(gw, target_code, sku_ids)
+-                stock_ok = True
++                stock_map, _sc_errs = batch_read_swiftc_stock(gw, target_code, sku_ids)
++                stock_ok = bool(stock_map) or not _sc_errs
+             else:
+                 stock_map = read_cloudx_stock_map(gw, target_code)
+                 stock_ok = True
