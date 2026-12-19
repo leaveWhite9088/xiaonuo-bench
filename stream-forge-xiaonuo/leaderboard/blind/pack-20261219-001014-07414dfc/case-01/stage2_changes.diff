@@ -1,0 +1,933 @@
+--- a/cli/sfctl.ts
++++ b/cli/sfctl.ts
+@@ -144,17 +144,26 @@
+   }
+ }
+ 
++function getTenantHeaders(flags: Map<string, string | boolean>): Record<string, string> {
++  const tenant = getOptionalStringFlag(flags, "tenant") ?? "default";
++  if (!/^[A-Za-z0-9._-]{1,64}$/.test(tenant)) {
++    throw new CliError(`非法 --tenant 参数: ${tenant}`, EXIT_BAD_ARGS);
++  }
++  return { "X-Tenant-ID": tenant };
++}
++
+ async function cmdStatus(argv: string[]): Promise<number> {
+   const { flags } = parseFlags(argv);
+   const hubUrl = trimSlash(requireStringFlag(flags, "hub"));
+   const fmt = getOptionalStringFlag(flags, "format") ?? "json";
++  const tenantHeaders = getTenantHeaders(flags);
+   if (fmt !== "json" && fmt !== "text") {
+     throw new CliError(`不支持的 --format: ${fmt}`, EXIT_BAD_ARGS);
+   }
+ 
+   const [{ data: health }, { data: metrics }] = await Promise.all([
+-    fetchJson(`${hubUrl}/health`),
+-    fetchJson(`${hubUrl}/api/v1/metrics`),
++    fetchJson(`${hubUrl}/health`, { headers: tenantHeaders }),
++    fetchJson(`${hubUrl}/api/v1/metrics`, { headers: tenantHeaders }),
+   ]);
+ 
+   if (fmt === "json") {
+@@ -185,6 +194,7 @@
+   const stage = getOptionalStringFlag(flags, "stage");
+   const dryRun = flags.get("dry-run") === true;
+   const fixStr = getOptionalStringFlag(flags, "fix");
++  const tenantHeaders = getTenantHeaders(flags);
+   const fmt = getOptionalStringFlag(flags, "format") ?? "json";
+   if (fmt !== "json" && fmt !== "text") {
+     throw new CliError(`不支持的 --format: ${fmt}`, EXIT_BAD_ARGS);
+@@ -208,7 +218,7 @@
+ 
+   const { data } = await fetchJson(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}/dlq/replay`, {
+     method: "POST",
+-    headers: { "Content-Type": "application/json" },
++    headers: { "Content-Type": "application/json", ...tenantHeaders },
+     body: JSON.stringify(body),
+   });
+ 
+@@ -230,6 +240,7 @@
+   const bucket = getOptionalStringFlag(flags, "bucket") ?? "streamforge";
+   const fullMode = flags.get("full") === true;
+   const sampleStr = getOptionalStringFlag(flags, "sample");
++  const tenantHeaders = getTenantHeaders(flags);
+   const fmt = getOptionalStringFlag(flags, "format") ?? "json";
+   if (fmt !== "json" && fmt !== "text") {
+     throw new CliError(`不支持的 --format: ${fmt}`, EXIT_BAD_ARGS);
+@@ -245,8 +256,8 @@
+   }
+ 
+   const [{ data: job }, { data: summary }] = await Promise.all([
+-    fetchJson(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`),
+-    fetchJson(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}/summary`),
++    fetchJson(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`, { headers: tenantHeaders }),
++    fetchJson(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}/summary`, { headers: tenantHeaders }),
+   ]);
+ 
+   const totalR = Number(job.total_records ?? 0);
+@@ -410,15 +421,16 @@
+   const jobId = requireStringFlag(flags, "job");
+   const bucket = getOptionalStringFlag(flags, "bucket") ?? "streamforge";
+   const outTarget = requireStringFlag(flags, "out");
++  const tenantHeaders = getTenantHeaders(flags);
+   const fmt = getOptionalStringFlag(flags, "format") ?? "ndjson";
+   if (fmt !== "ndjson") {
+     throw new CliError(`不支持的 --format: ${fmt}`, EXIT_BAD_ARGS);
+   }
+ 
+   const [{ data: health }, { data: job }, { data: summary }] = await Promise.all([
+-    fetchJson(`${hubUrl}/health`),
+-    fetchJson(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`),
+-    fetchJson(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}/summary`),
++    fetchJson(`${hubUrl}/health`, { headers: tenantHeaders }),
++    fetchJson(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`, { headers: tenantHeaders }),
++    fetchJson(`${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}/summary`, { headers: tenantHeaders }),
+   ]);
+ 
+   let outStream: Writable;
+@@ -469,7 +481,7 @@
+     const limit = 200;
+     while (true) {
+       const url = `${hubUrl}/api/v1/jobs/${encodeURIComponent(jobId)}/dlq?limit=${limit}&offset=${offset}`;
+-      const { data: dlqPage } = await fetchJson(url);
++      const { data: dlqPage } = await fetchJson(url, { headers: tenantHeaders });
+       const items = Array.isArray(dlqPage?.items) ? dlqPage.items : [];
+       for (const item of items) {
+         await writeLine(
+
+--- a/streamforge/parser.py
++++ b/streamforge/parser.py
+@@ -4,11 +4,15 @@
+ 
+ import json
+ from pathlib import Path
++import re
+ import struct
+ from typing import BinaryIO, Iterator
+ import zlib
+ 
+-MAGIC = b"SFB1"
++MAGIC_V1 = b"SFB1"
++MAGIC_V2 = b"SFB2"
++MAGIC = MAGIC_V1
++TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+ HEADER_STRUCT = struct.Struct(">4sBBHHII")
+ HEADER_SIZE = HEADER_STRUCT.size  # 18
+ CRC_SIZE = 4
+@@ -195,12 +199,30 @@
+     return None, raw_preview, "ERR_BAD_PAYLOAD", False
+ 
+ 
++def _find_next_magic(buf: bytearray, start: int) -> int:
++    idx1 = buf.find(MAGIC_V1, start)
++    idx2 = buf.find(MAGIC_V2, start)
++    if idx1 == -1:
++        return idx2
++    if idx2 == -1:
++        return idx1
++    return idx1 if idx1 < idx2 else idx2
++
++
++def _has_short_magic_prefix(data: bytes) -> bool:
++    for k in range(min(3, len(data)), 0, -1):
++        tail = data[-k:]
++        if MAGIC_V1.startswith(tail) or MAGIC_V2.startswith(tail):
++            return True
++    return False
++
++
+ def iter_binary_frames(
+     source: str | Path | BinaryIO,
+     chunk_size: int = 65536,
+     stats: dict | None = None,
+ ) -> Iterator[dict]:
+-    """流式解析自定义二进制帧（.sfb）。"""
++    """流式解析自定义二进制帧（同时支持 SFB1 与 SFB2 混合流）。"""
+     _init_binary_stats(stats)
+     should_close = False
+     if isinstance(source, (str, Path)):
+@@ -235,24 +257,18 @@
+             if avail == 0:
+                 break
+ 
+-            if avail < len(MAGIC):
+-                # EOF 处的短魔数前缀视为截断损坏帧
++            if avail < 4:
+                 rem = bytes(buf[pos:])
+-                for k in range(len(rem), 0, -1):
+-                    if MAGIC.startswith(rem[-k:]):
+-                        _inc(stats, "corrupt_frames")
+-                        break
++                if _has_short_magic_prefix(rem):
++                    _inc(stats, "corrupt_frames")
+                 break
+ 
+-            idx = buf.find(MAGIC, pos)
++            idx = _find_next_magic(buf, pos)
+             if idx == -1:
+                 if eof:
+-                    # 检查流尾是否存在短魔数前缀（1..3 字节）
+                     tail = bytes(buf[max(pos, len(buf) - 3) :])
+-                    for k in (3, 2, 1):
+-                        if len(tail) >= k and MAGIC.startswith(tail[-k:]):
+-                            _inc(stats, "corrupt_frames")
+-                            break
++                    if _has_short_magic_prefix(tail):
++                        _inc(stats, "corrupt_frames")
+                     break
+                 # 保留末尾 3 字节以防魔数跨 chunk 边界
+                 keep_from = max(pos, len(buf) - 3)
+@@ -276,22 +292,35 @@
+                 avail = len(buf) - pos
+ 
+             if avail < HEADER_SIZE:
+-                # 遇到魔数但不足帧头长度 -> 截断损坏帧
+                 _inc(stats, "corrupt_frames")
+                 break
+ 
+-            magic, version, msg_type, flags, _reserved, seq, payload_len = HEADER_STRUCT.unpack_from(buf, pos)
+-            if (
+-                magic != MAGIC
+-                or version != 1
+-                or msg_type not in (1, 2, 3)
+-                or payload_len > MAX_PAYLOAD_LEN
+-            ):
++            magic, version, msg_type, flags, ext_field, seq, payload_len = HEADER_STRUCT.unpack_from(buf, pos)
++            if magic == MAGIC_V1:
++                if version != 1 or msg_type not in (1, 2, 3) or payload_len > MAX_PAYLOAD_LEN:
++                    _inc(stats, "corrupt_frames")
++                    pos += 1
++                    continue
++                tenant_len = 0
++                proto_ver = 1
++            elif magic == MAGIC_V2:
++                tenant_len = ext_field
++                if (
++                    version != 2
++                    or msg_type not in (1, 2, 3)
++                    or not (1 <= tenant_len <= 64)
++                    or payload_len > MAX_PAYLOAD_LEN
++                ):
++                    _inc(stats, "corrupt_frames")
++                    pos += 1
++                    continue
++                proto_ver = 2
++            else:
+                 _inc(stats, "corrupt_frames")
+                 pos += 1
+                 continue
+ 
+-            frame_len = HEADER_SIZE + payload_len + CRC_SIZE
++            frame_len = HEADER_SIZE + tenant_len + payload_len + CRC_SIZE
+             while not eof and (len(buf) - pos) < frame_len:
+                 need = frame_len - (len(buf) - pos)
+                 chunk = fh.read(max(eff_chunk, need))
+@@ -302,12 +331,12 @@
+ 
+             if (len(buf) - pos) < frame_len:
+                 _inc(stats, "corrupt_frames")
+-                # 仍尝试向后重同步下一处合法魔数
+                 pos += 1
+                 continue
+ 
+             frame_offset = base_offset + pos
+-            payload_start = pos + HEADER_SIZE
++            tenant_start = pos + HEADER_SIZE
++            payload_start = tenant_start + tenant_len
+             payload_end = payload_start + payload_len
+             expected_crc = struct.unpack_from(">I", buf, payload_end)[0]
+             actual_crc = zlib.crc32(memoryview(buf)[pos:payload_end]) & 0xFFFFFFFF
+@@ -316,6 +345,20 @@
+                 _inc(stats, "corrupt_frames")
+                 pos += 1
+                 continue
++
++            if proto_ver == 2:
++                try:
++                    tenant_id = bytes(buf[tenant_start:payload_start]).decode("utf-8")
++                except UnicodeDecodeError:
++                    _inc(stats, "corrupt_frames")
++                    pos += 1
++                    continue
++                if not TENANT_ID_RE.match(tenant_id):
++                    _inc(stats, "corrupt_frames")
++                    pos += 1
++                    continue
++            else:
++                tenant_id = "default"
+ 
+             payload_bytes = bytes(buf[payload_start:payload_end])
+             pos += frame_len
+@@ -341,6 +384,9 @@
+                 "seq": seq,
+                 "msg_type": msg_type,
+                 "parse_error": parse_error,
++                "protocol_version": proto_ver,
++                "tenant_id": tenant_id,
++                "flags": flags,
+             }
+     finally:
+         if should_close:
+
+--- a/streamforge/server.py
++++ b/streamforge/server.py
+@@ -6,9 +6,11 @@
+ import argparse
+ import asyncio
+ import hashlib
++import itertools
+ import json
+ import os
+ from pathlib import Path
++import re
+ import sys
+ import time
+ from typing import Any
+@@ -25,11 +27,24 @@
+     iter_text_records,
+ )
+ from streamforge.pipeline import clean_record, make_dlq_id, utc_now_iso
+-from streamforge.storage import JobConflictError, StateStore
++from streamforge.storage import JobConflictError, StateStore, TenantForbiddenError
+ 
+ BATCH_SIZE = 500
+ VALID_PRIORITIES = {"low", "normal", "high"}
++PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
+ VALID_STATUSES = {"queued", "running", "completed", "failed"}
++TENANT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
++
++
++def _extract_tenant_header(request: web.Request) -> tuple[str | None, bool, str | None]:
++    """返回 (tenant_id, explicitly_provided, error_message)。"""
++    raw = request.headers.get("X-Tenant-ID")
++    if raw is None:
++        return "default", False, None
++    tid = raw.strip()
++    if not TENANT_ID_RE.match(tid):
++        return None, True, f"非法 X-Tenant-ID: {raw!r}"
++    return tid, True, None
+ 
+ 
+ def _error_response(status: int, code: str, message: str, headers: dict[str, str] | None = None) -> web.Response:
+@@ -49,7 +64,9 @@
+ def _public_job_view(job: dict[str, Any], *, degraded_cache: bool) -> dict[str, Any]:
+     return {
+         "job_id": job["job_id"],
++        "tenant_id": job.get("tenant_id", "default"),
+         "status": job["status"],
++        "priority": job.get("priority", "normal"),
+         "sources": job["sources"],
+         "total_frames": job["total_frames"],
+         "control_frames": job["control_frames"],
+@@ -85,7 +102,10 @@
+         self.queue_capacity = max(1, int(queue_capacity))
+         self.start_time = time.monotonic()
+ 
+-        self._job_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=self.queue_capacity)
++        self._job_queue: asyncio.PriorityQueue[tuple[int, int, str]] = asyncio.PriorityQueue(
++            maxsize=self.queue_capacity
++        )
++        self._queue_seq = itertools.count()
+         self._enqueued_or_running: set[str] = set()
+         self._job_locks: dict[str, asyncio.Lock] = {}
+         self._workers: list[asyncio.Task[None]] = []
+@@ -112,13 +132,14 @@
+         for i in range(self.max_concurrency):
+             task = asyncio.create_task(self._worker_loop(i), name=f"sf-worker-{i}")
+             self._workers.append(task)
+-        # 自动扫描并恢复 state_dir 中未完成的作业
++        # 自动扫描并恢复 state_dir 中未完成的作业（含 Stage 1 老库在途作业）
+         unfinished = self.store.list_unfinished_jobs()
+         for job in unfinished:
+             jid = job["job_id"]
+             if jid not in self._enqueued_or_running:
+                 self._enqueued_or_running.add(jid)
+-                await self._job_queue.put(jid)
++                rank = PRIORITY_RANK.get(job.get("priority", "normal"), 1)
++                await self._job_queue.put((rank, next(self._queue_seq), jid))
+ 
+     async def stop(self) -> None:
+         self._stopping = True
+@@ -133,7 +154,7 @@
+     async def _worker_loop(self, worker_idx: int) -> None:
+         while not self._stopping:
+             try:
+-                job_id = await self._job_queue.get()
++                _rank, _seq, job_id = await self._job_queue.get()
+             except asyncio.CancelledError:
+                 break
+             try:
+@@ -189,6 +210,7 @@
+     async def _process_single_file(
+         self,
+         job_id: str,
++        job_tenant_id: str,
+         abs_path: Path,
+         source_file: str,
+     ) -> None:
+@@ -292,6 +314,17 @@
+                                 dup_in_batch += 1
+                                 continue
+                             batch_seen.add(eid)
++                            # 落盘携带 tenant_id：SFB2 帧头优先，其次原始记录合法 tenant_id，否则取作业 tenant_id
++                            rec_tenant = job_tenant_id
++                            proto_ver = rec.get("protocol_version")
++                            frame_tenant = rec.get("tenant_id")
++                            if proto_ver == 2 and isinstance(frame_tenant, str) and TENANT_ID_RE.match(frame_tenant):
++                                rec_tenant = frame_tenant
++                            elif isinstance(raw_record, dict):
++                                raw_t = raw_record.get("tenant_id")
++                                if isinstance(raw_t, str) and TENANT_ID_RE.match(raw_t.strip()):
++                                    rec_tenant = raw_t.strip()
++                            norm["tenant_id"] = rec_tenant
+                             candidate_clean.append(norm)
+ 
+                         owned_ids = self.store.claim_event_ids(
+@@ -377,6 +410,7 @@
+             if job["status"] == "completed":
+                 return
+ 
++            job_tenant_id = job.get("tenant_id", "default")
+             self.store.set_job_status(job_id, "running")
+             files = expand_sources(job["sources"])
+             self.store.ensure_file_progress(job_id, [(str(p), label) for p, label in files])
+@@ -387,7 +421,7 @@
+ 
+             async def _run_one(p: Path, label: str) -> None:
+                 async with sem:
+-                    await self._process_single_file(job_id, p, label)
++                    await self._process_single_file(job_id, job_tenant_id, p, label)
+ 
+             await asyncio.gather(*(_run_one(p, label) for p, label in files))
+             await self._publish_pending_dlq(job_id)
+@@ -413,12 +447,27 @@
+         )
+ 
+     async def handle_submit_job(self, request: web.Request) -> web.Response:
++        hdr_tenant, hdr_explicit, hdr_err = _extract_tenant_header(request)
++        if hdr_err or hdr_tenant is None:
++            return _error_response(400, "INVALID_TENANT", hdr_err or "非法 X-Tenant-ID")
++
+         try:
+             body = await request.json()
+         except Exception:
+             return _error_response(400, "INVALID_JSON", "请求体必须是合法 JSON")
+         if not isinstance(body, dict):
+             return _error_response(400, "INVALID_BODY", "请求体必须是 JSON 对象")
++
++        body_tenant_raw = body.get("tenant_id")
++        if body_tenant_raw is not None:
++            if not isinstance(body_tenant_raw, str) or not TENANT_ID_RE.match(body_tenant_raw.strip()):
++                return _error_response(422, "INVALID_TENANT", f"非法 tenant_id: {body_tenant_raw!r}")
++            body_tenant = body_tenant_raw.strip()
++            if hdr_explicit and hdr_tenant != body_tenant:
++                return _error_response(422, "TENANT_MISMATCH", "X-Tenant-ID 与请求体 tenant_id 不一致")
++            tenant_id = body_tenant
++        else:
++            tenant_id = hdr_tenant
+ 
+         raw_sources = body.get("sources")
+         if not isinstance(raw_sources, list) or len(raw_sources) == 0:
+@@ -450,25 +499,22 @@
+ 
+         norm_sources, sources_norm = _normalize_sources(raw_sources)
+ 
+-        # 先检查幂等已存在（避免队列满时误拒幂等重试）
+-        existing_by_idem = None
++        # 按 (tenant_id, idempotency_key) 检查幂等
+         if idem_key:
+-            with self.store._lock:
+-                r = self.store._conn.execute(
+-                    "SELECT * FROM jobs WHERE idempotency_key = ?", (idem_key,)
+-                ).fetchone()
+-                if r is not None:
+-                    existing_by_idem = r
+-        if existing_by_idem is not None:
+-            if existing_by_idem["sources_norm"] != sources_norm:
+-                return _error_response(409, "IDEMPOTENCY_CONFLICT", "相同 Idempotency-Key 绑定了不同 sources")
+-            return web.json_response(
+-                _public_job_view(self.store._row_to_job(existing_by_idem), degraded_cache=False),
+-                status=200,
+-            )
++            existing_by_idem = self.store.get_job_by_tenant_and_idem(tenant_id, idem_key)
++            if existing_by_idem is not None:
++                _, ex_norm = _normalize_sources(existing_by_idem["sources"])
++                if ex_norm != sources_norm:
++                    return _error_response(409, "IDEMPOTENCY_CONFLICT", "相同 Idempotency-Key 绑定了不同 sources")
++                return web.json_response(
++                    _public_job_view(existing_by_idem, degraded_cache=False),
++                    status=200,
++                )
+ 
+         existing_by_id = self.store.get_job(job_id)
+         if existing_by_id is not None:
++            if existing_by_id.get("tenant_id", "default") != tenant_id:
++                return _error_response(403, "FORBIDDEN", f"job_id '{job_id}' 已被其他租户占用")
+             _, existing_norm = _normalize_sources(existing_by_id["sources"])
+             if existing_norm != sources_norm:
+                 return _error_response(409, "JOB_ID_CONFLICT", "相同 job_id 绑定了不同 sources")
+@@ -487,22 +533,26 @@
+         try:
+             job, created = self.store.create_or_get_job(
+                 job_id=job_id,
++                tenant_id=tenant_id,
+                 idempotency_key=idem_key,
+                 sources=norm_sources,
+                 sources_norm=sources_norm,
+                 max_concurrency=max_conc,
+                 priority=priority,
+             )
++        except TenantForbiddenError as exc:
++            return _error_response(403, "FORBIDDEN", str(exc))
+         except JobConflictError as exc:
+             return _error_response(409, "CONFLICT", str(exc))
+ 
+         if not created:
+             return web.json_response(_public_job_view(job, degraded_cache=False), status=200)
+ 
+-        # 尝试入队
++        # 按优先级入队 (high=0 < normal=1 < low=2, FIFO within same priority)
++        rank = PRIORITY_RANK.get(priority, 1)
+         try:
+             self._enqueued_or_running.add(job["job_id"])
+-            self._job_queue.put_nowait(job["job_id"])
++            self._job_queue.put_nowait((rank, next(self._queue_seq), job["job_id"]))
+         except asyncio.QueueFull:
+             self._enqueued_or_running.discard(job["job_id"])
+             return _error_response(
+@@ -515,6 +565,9 @@
+         return web.json_response(_public_job_view(job, degraded_cache=False), status=202)
+ 
+     async def handle_list_jobs(self, request: web.Request) -> web.Response:
++        tenant_id, _explicit, err = _extract_tenant_header(request)
++        if err or tenant_id is None:
++            return _error_response(400, "INVALID_TENANT", err or "非法 X-Tenant-ID")
+         status = request.query.get("status")
+         if status and status not in VALID_STATUSES:
+             return _error_response(400, "INVALID_STATUS", f"不支持的状态筛选: {status}")
+@@ -525,9 +578,10 @@
+             return _error_response(400, "INVALID_PAGINATION", "limit/offset 必须为整数")
+         limit = max(1, min(1000, limit))
+         offset = max(0, offset)
+-        total, items = self.store.list_jobs(status=status, limit=limit, offset=offset)
++        total, items = self.store.list_jobs(tenant_id=tenant_id, status=status, limit=limit, offset=offset)
+         return web.json_response(
+             {
++                "tenant_id": tenant_id,
+                 "total": total,
+                 "offset": offset,
+                 "limit": limit,
+@@ -536,14 +590,19 @@
+         )
+ 
+     async def handle_get_job(self, request: web.Request) -> web.Response:
++        tenant_id, _explicit, err = _extract_tenant_header(request)
++        if err or tenant_id is None:
++            return _error_response(400, "INVALID_TENANT", err or "非法 X-Tenant-ID")
+         job_id = request.match_info["job_id"]
+         job = self.store.get_job(job_id)
+         if job is None:
+             return _error_response(404, "JOB_NOT_FOUND", f"作业不存在: {job_id}")
+-
+-        cache_key = f"job:{job_id}:v:{job['version']}"
++        if job.get("tenant_id", "default") != tenant_id:
++            return _error_response(403, "FORBIDDEN", "无权访问其他租户的作业")
++
++        cache_key = f"job:{tenant_id}:{job_id}:v:{job['version']}"
+         hit, cached, degraded = await self.clients.cache_get(cache_key)
+-        if hit and isinstance(cached, dict) and cached.get("_ver") == job["version"]:
++        if hit and isinstance(cached, dict) and cached.get("_ver") == job["version"] and cached.get("_tenant") == tenant_id:
+             data = cached.get("data")
+             if isinstance(data, dict):
+                 out = dict(data)
+@@ -553,7 +612,7 @@
+         view = _public_job_view(job, degraded_cache=degraded)
+         if not degraded:
+             put_degraded = await self.clients.cache_put(
+-                cache_key, {"_ver": job["version"], "data": view}, ttl_sec=60
++                cache_key, {"_ver": job["version"], "_tenant": tenant_id, "data": view}, ttl_sec=60
+             )
+             if put_degraded:
+                 view["degraded_cache"] = True
+@@ -562,14 +621,19 @@
+         return web.json_response(view, status=200)
+ 
+     async def handle_get_summary(self, request: web.Request) -> web.Response:
++        tenant_id, _explicit, err = _extract_tenant_header(request)
++        if err or tenant_id is None:
++            return _error_response(400, "INVALID_TENANT", err or "非法 X-Tenant-ID")
+         job_id = request.match_info["job_id"]
+         job = self.store.get_job(job_id)
+         if job is None:
+             return _error_response(404, "JOB_NOT_FOUND", f"作业不存在: {job_id}")
+-
+-        cache_key = f"summary:{job_id}:v:{job['version']}"
++        if job.get("tenant_id", "default") != tenant_id:
++            return _error_response(403, "FORBIDDEN", "无权访问其他租户的作业汇总")
++
++        cache_key = f"summary:{tenant_id}:{job_id}:v:{job['version']}"
+         hit, cached, degraded = await self.clients.cache_get(cache_key)
+-        if hit and isinstance(cached, dict) and cached.get("_ver") == job["version"]:
++        if hit and isinstance(cached, dict) and cached.get("_ver") == job["version"] and cached.get("_tenant") == tenant_id:
+             data = cached.get("data")
+             if isinstance(data, dict):
+                 out = dict(data)
+@@ -582,7 +646,7 @@
+         summary["degraded_cache"] = degraded
+         if not degraded:
+             put_degraded = await self.clients.cache_put(
+-                cache_key, {"_ver": job["version"], "data": summary}, ttl_sec=60
++                cache_key, {"_ver": job["version"], "_tenant": tenant_id, "data": summary}, ttl_sec=60
+             )
+             if put_degraded:
+                 summary["degraded_cache"] = True
+@@ -591,9 +655,15 @@
+         return web.json_response(summary, status=200)
+ 
+     async def handle_get_dlq(self, request: web.Request) -> web.Response:
++        tenant_id, _explicit, err = _extract_tenant_header(request)
++        if err or tenant_id is None:
++            return _error_response(400, "INVALID_TENANT", err or "非法 X-Tenant-ID")
+         job_id = request.match_info["job_id"]
+-        if self.store.get_job(job_id) is None:
++        job = self.store.get_job(job_id)
++        if job is None:
+             return _error_response(404, "JOB_NOT_FOUND", f"作业不存在: {job_id}")
++        if job.get("tenant_id", "default") != tenant_id:
++            return _error_response(403, "FORBIDDEN", "无权访问其他租户的死信")
+         error_code = request.query.get("error_code") or None
+         stage = request.query.get("stage") or None
+         try:
+@@ -609,9 +679,15 @@
+         )
+ 
+     async def handle_dlq_replay(self, request: web.Request) -> web.Response:
++        tenant_id, _explicit, err = _extract_tenant_header(request)
++        if err or tenant_id is None:
++            return _error_response(400, "INVALID_TENANT", err or "非法 X-Tenant-ID")
+         job_id = request.match_info["job_id"]
+-        if self.store.get_job(job_id) is None:
++        job = self.store.get_job(job_id)
++        if job is None:
+             return _error_response(404, "JOB_NOT_FOUND", f"作业不存在: {job_id}")
++        if job.get("tenant_id", "default") != tenant_id:
++            return _error_response(403, "FORBIDDEN", "无权重放其他租户的死信")
+         try:
+             body = await request.json() if request.can_read_body else {}
+         except Exception:
+@@ -672,6 +748,12 @@
+                     duplicate_dlq_ids.append(item["dlq_id"])
+                     continue
+                 seen_batch.add(eid)
++                raw_t = raw_rec.get("tenant_id")
++                norm["tenant_id"] = (
++                    raw_t.strip()
++                    if isinstance(raw_t, str) and TENANT_ID_RE.match(raw_t.strip())
++                    else tenant_id
++                )
+                 resolved_records.append((item["dlq_id"], norm))
+ 
+             new_ids = self.store.filter_new_event_ids(
+@@ -740,10 +822,15 @@
+             )
+ 
+     async def handle_resume_job(self, request: web.Request) -> web.Response:
++        tenant_id, _explicit, err = _extract_tenant_header(request)
++        if err or tenant_id is None:
++            return _error_response(400, "INVALID_TENANT", err or "非法 X-Tenant-ID")
+         job_id = request.match_info["job_id"]
+         job = self.store.get_job(job_id)
+         if job is None:
+             return _error_response(404, "JOB_NOT_FOUND", f"作业不存在: {job_id}")
++        if job.get("tenant_id", "default") != tenant_id:
++            return _error_response(403, "FORBIDDEN", "无权恢复其他租户的作业")
+         if job["status"] == "completed":
+             return web.json_response(_public_job_view(job, degraded_cache=False), status=200)
+         if job_id not in self._enqueued_or_running:
+@@ -752,7 +839,8 @@
+                     429, "QUEUE_FULL", "本地作业队列已满，请稍后重试", headers={"Retry-After": "2"}
+                 )
+             self._enqueued_or_running.add(job_id)
+-            self._job_queue.put_nowait(job_id)
++            rank = PRIORITY_RANK.get(job.get("priority", "normal"), 1)
++            self._job_queue.put_nowait((rank, next(self._queue_seq), job_id))
+         return web.json_response(_public_job_view(job, degraded_cache=False), status=202)
+ 
+     async def handle_metrics(self, request: web.Request) -> web.Response:
+
+--- a/streamforge/storage.py
++++ b/streamforge/storage.py
+@@ -12,6 +12,11 @@
+ 
+ 
+ class JobConflictError(Exception):
++    def __init__(self, message: str):
++        super().__init__(message)
++
++
++class TenantForbiddenError(Exception):
+     def __init__(self, message: str):
+         super().__init__(message)
+ 
+@@ -46,7 +51,8 @@
+                 """
+                 CREATE TABLE IF NOT EXISTS jobs (
+                     job_id TEXT PRIMARY KEY,
+-                    idempotency_key TEXT UNIQUE,
++                    tenant_id TEXT NOT NULL DEFAULT 'default',
++                    idempotency_key TEXT,
+                     status TEXT NOT NULL,
+                     sources_json TEXT NOT NULL,
+                     sources_norm TEXT NOT NULL,
+@@ -66,7 +72,8 @@
+                     version INTEGER NOT NULL DEFAULT 1,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+-                    completed_at TEXT
++                    completed_at TEXT,
++                    UNIQUE (tenant_id, idempotency_key)
+                 );
+ 
+                 CREATE TABLE IF NOT EXISTS dedup (
+@@ -143,11 +150,95 @@
+                 );
+                 """
+             )
++            self._migrate_stage1_to_stage2()
++
++    def _migrate_stage1_to_stage2(self) -> None:
++        """原地无损升级 Stage 1 老库至 Stage 2 多租户 schema（绝不删库、不丢历史记录）。"""
++        cur = self._conn.cursor()
++        cols = {
++            row["name"]
++            for row in cur.execute("PRAGMA table_info(jobs)").fetchall()
++        }
++        table_sql_row = cur.execute(
++            "SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs'"
++        ).fetchone()
++        table_sql = str(table_sql_row["sql"]) if table_sql_row and table_sql_row["sql"] else ""
++
++        needs_tenant_col = "tenant_id" not in cols
++        needs_idem_composite = "idempotency_key TEXT UNIQUE" in table_sql
++
++        if needs_tenant_col or needs_idem_composite:
++            cur.execute("BEGIN IMMEDIATE")
++            try:
++                cur.execute(
++                    """
++                    CREATE TABLE IF NOT EXISTS jobs_v2 (
++                        job_id TEXT PRIMARY KEY,
++                        tenant_id TEXT NOT NULL DEFAULT 'default',
++                        idempotency_key TEXT,
++                        status TEXT NOT NULL,
++                        sources_json TEXT NOT NULL,
++                        sources_norm TEXT NOT NULL,
++                        max_concurrency INTEGER NOT NULL DEFAULT 4,
++                        priority TEXT NOT NULL DEFAULT 'normal',
++                        total_frames INTEGER NOT NULL DEFAULT 0,
++                        control_frames INTEGER NOT NULL DEFAULT 0,
++                        corrupt_frames INTEGER NOT NULL DEFAULT 0,
++                        encoding_fallbacks INTEGER NOT NULL DEFAULT 0,
++                        total_records INTEGER NOT NULL DEFAULT 0,
++                        valid_records INTEGER NOT NULL DEFAULT 0,
++                        duplicate_records INTEGER NOT NULL DEFAULT 0,
++                        dlq_records INTEGER NOT NULL DEFAULT 0,
++                        degraded_cache INTEGER NOT NULL DEFAULT 0,
++                        error_message TEXT,
++                        next_part_seq INTEGER NOT NULL DEFAULT 1,
++                        version INTEGER NOT NULL DEFAULT 1,
++                        created_at TEXT NOT NULL,
++                        updated_at TEXT NOT NULL,
++                        completed_at TEXT,
++                        UNIQUE (tenant_id, idempotency_key)
++                    )
++                    """
++                )
++                tenant_expr = "COALESCE(NULLIF(tenant_id, ''), 'default')" if not needs_tenant_col else "'default'"
++                cur.execute(
++                    f"""
++                    INSERT INTO jobs_v2 (
++                        job_id, tenant_id, idempotency_key, status, sources_json, sources_norm,
++                        max_concurrency, priority, total_frames, control_frames, corrupt_frames,
++                        encoding_fallbacks, total_records, valid_records, duplicate_records,
++                        dlq_records, degraded_cache, error_message, next_part_seq, version,
++                        created_at, updated_at, completed_at
++                    )
++                    SELECT
++                        job_id, {tenant_expr}, idempotency_key, status, sources_json, sources_norm,
++                        max_concurrency, priority, total_frames, control_frames, corrupt_frames,
++                        encoding_fallbacks, total_records, valid_records, duplicate_records,
++                        dlq_records, degraded_cache, error_message, next_part_seq, version,
++                        created_at, updated_at, completed_at
++                    FROM jobs
++                    """
++                )
++                cur.execute("DROP TABLE jobs")
++                cur.execute("ALTER TABLE jobs_v2 RENAME TO jobs")
++                cur.execute("COMMIT")
++            except Exception:
++                try:
++                    cur.execute("ROLLBACK")
++                except Exception:
++                    pass
++                raise
++
++        cur.execute("CREATE INDEX IF NOT EXISTS idx_jobs_tenant ON jobs(tenant_id, status, created_at)")
+ 
+     @staticmethod
+     def _row_to_job(row: sqlite3.Row) -> dict[str, Any]:
++        tenant_id = "default"
++        if "tenant_id" in row.keys() and row["tenant_id"]:
++            tenant_id = str(row["tenant_id"])
+         return {
+             "job_id": row["job_id"],
++            "tenant_id": tenant_id,
+             "idempotency_key": row["idempotency_key"],
+             "status": row["status"],
+             "sources": json.loads(row["sources_json"]),
+@@ -173,15 +264,17 @@
+         self,
+         *,
+         job_id: str,
++        tenant_id: str = "default",
+         idempotency_key: str | None,
+         sources: list[str],
+         sources_norm: str,
+         max_concurrency: int,
+         priority: str,
+     ) -> tuple[dict[str, Any], bool]:
+-        """原子创建或返回幂等作业。
+-
+-        返回 (job_dict, created)。若冲突抛出 JobConflictError。
++        """原子创建或返回幂等作业（按租户隔离）。
++
++        返回 (job_dict, created)。若跨租户占用 job_id 抛出 TenantForbiddenError；
++        若同租户冲突抛出 JobConflictError。
+         """
+         now = utc_now_iso()
+         sources_json = json.dumps(sources, ensure_ascii=False)
+@@ -191,8 +284,8 @@
+             try:
+                 if idempotency_key:
+                     row_idem = cur.execute(
+-                        "SELECT * FROM jobs WHERE idempotency_key = ?",
+-                        (idempotency_key,),
++                        "SELECT * FROM jobs WHERE tenant_id = ? AND idempotency_key = ?",
++                        (tenant_id, idempotency_key),
+                     ).fetchone()
+                     if row_idem is not None:
+                         if row_idem["sources_norm"] != sources_norm:
+@@ -208,6 +301,10 @@
+                     (job_id,),
+                 ).fetchone()
+                 if row_id is not None:
++                    existing_tenant = str(row_id["tenant_id"] or "default")
++                    if existing_tenant != tenant_id:
++                        cur.execute("ROLLBACK")
++                        raise TenantForbiddenError(f"job_id '{job_id}' 已被其他租户占用")
+                     if row_id["sources_norm"] != sources_norm:
+                         cur.execute("ROLLBACK")
+                         raise JobConflictError(f"job_id '{job_id}' 已存在且 sources 不一致")
+@@ -217,16 +314,26 @@
+                 cur.execute(
+                     """
+                     INSERT INTO jobs (
+-                        job_id, idempotency_key, status, sources_json, sources_norm,
++                        job_id, tenant_id, idempotency_key, status, sources_json, sources_norm,
+                         max_concurrency, priority, created_at, updated_at
+-                    ) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?)
+-                    """,
+-                    (job_id, idempotency_key, sources_json, sources_norm, max_concurrency, priority, now, now),
++                    ) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)
++                    """,
++                    (
++                        job_id,
++                        tenant_id,
++                        idempotency_key,
++                        sources_json,
++                        sources_norm,
++                        max_concurrency,
++                        priority,
++                        now,
++                        now,
++                    ),
+                 )
+                 row = cur.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+                 cur.execute("COMMIT")
+                 return self._row_to_job(row), True
+-            except JobConflictError:
++            except (JobConflictError, TenantForbiddenError):
+                 raise
+             except Exception:
+                 try:
+@@ -240,9 +347,18 @@
+             row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+             return self._row_to_job(row) if row else None
+ 
++    def get_job_by_tenant_and_idem(self, tenant_id: str, idempotency_key: str) -> dict[str, Any] | None:
++        with self._lock:
++            row = self._conn.execute(
++                "SELECT * FROM jobs WHERE tenant_id = ? AND idempotency_key = ?",
++                (tenant_id, idempotency_key),
++            ).fetchone()
++            return self._row_to_job(row) if row else None
++
+     def list_jobs(
+         self,
+         *,
++        tenant_id: str = "default",
+         status: str | None = None,
+         limit: int = 100,
+         offset: int = 0,
+@@ -250,24 +366,44 @@
+         with self._lock:
+             if status:
+                 total = self._conn.execute(
+-                    "SELECT COUNT(*) FROM jobs WHERE status = ?", (status,)
++                    "SELECT COUNT(*) FROM jobs WHERE tenant_id = ? AND status = ?",
++                    (tenant_id, status),
+                 ).fetchone()[0]
+                 rows = self._conn.execute(
+-                    "SELECT * FROM jobs WHERE status = ? ORDER BY created_at DESC, job_id ASC LIMIT ? OFFSET ?",
+-                    (status, limit, offset),
++                    """
++                    SELECT * FROM jobs
++                    WHERE tenant_id = ? AND status = ?
++                    ORDER BY created_at DESC, job_id ASC
++                    LIMIT ? OFFSET ?
++                    """,
++                    (tenant_id, status, limit, offset),
+                 ).fetchall()
+             else:
+-                total = self._conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
++                total = self._conn.execute(
++                    "SELECT COUNT(*) FROM jobs WHERE tenant_id = ?",
++                    (tenant_id,),
++                ).fetchone()[0]
+                 rows = self._conn.execute(
+-                    "SELECT * FROM jobs ORDER BY created_at DESC, job_id ASC LIMIT ? OFFSET ?",
+-                    (limit, offset),
++                    """
++                    SELECT * FROM jobs
++                    WHERE tenant_id = ?
++                    ORDER BY created_at DESC, job_id ASC
++                    LIMIT ? OFFSET ?
++                    """,
++                    (tenant_id, limit, offset),
+                 ).fetchall()
+             return int(total), [self._row_to_job(r) for r in rows]
+ 
+     def list_unfinished_jobs(self) -> list[dict[str, Any]]:
+         with self._lock:
+             rows = self._conn.execute(
+-                "SELECT * FROM jobs WHERE status IN ('queued', 'running') ORDER BY created_at ASC"
++                """
++                SELECT * FROM jobs
++                WHERE status IN ('queued', 'running')
++                ORDER BY
++                    CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC,
++                    created_at ASC
++                """
+             ).fetchall()
+             return [self._row_to_job(r) for r in rows]
+ 
