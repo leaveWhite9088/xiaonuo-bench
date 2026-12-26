@@ -18,6 +18,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -186,11 +187,14 @@ def audit_extracted_pack(pack_dir: Path, suite: dict) -> dict:
     }
 
 
-def _extract_objective_from_cache(cache_dir: Path) -> tuple[float | None, dict]:
-    """从临时 objective-cache JSON 中提取标准客观总分与各维度得分。"""
-    if not cache_dir.is_dir():
-        return None, {}
-    for p in sorted(cache_dir.glob("*.json")):
+def _extract_objective_from_dir(run_dir: Path) -> tuple[float | None, dict]:
+    """从临时运行目录内生成的评分 JSON（评分.json 等）中提取客观总分与分项明细。"""
+    candidates = [run_dir / "评分.json", *sorted(run_dir.glob("*.json"))]
+    seen: set[Path] = set()
+    for p in candidates:
+        if not p.is_file() or p in seen or p.name in {"protocol.json", "token_usage.json"}:
+            continue
+        seen.add(p)
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
         except Exception:
@@ -212,7 +216,6 @@ def _extract_objective_from_cache(cache_dir: Path) -> tuple[float | None, dict]:
                     and k.startswith(("A", "B", "C", "E", "T", "total_", "objective_"))
                 }
                 return round(float(d[key]), 2), breakdown
-        # 兼容嵌套结构（如 creator-hub / global-settle）
         for container_key in ("scores", "objective", "result", "summary"):
             sub = d.get(container_key)
             if isinstance(sub, dict):
@@ -224,85 +227,124 @@ def _extract_objective_from_cache(cache_dir: Path) -> tuple[float | None, dict]:
     return None, {}
 
 
+def _restore_sealed_case(case_dir: Path, dst_run: Path, model_label: str) -> None:
+    """将 sealed/cases/<case_id>/ 还原为与 runs/<name>/ 等价的临时运行目录供客观压测脚本直跑。"""
+    dst_run.mkdir(parents=True, exist_ok=True)
+    proto_src = case_dir / "protocol.json"
+    if proto_src.is_file():
+        try:
+            proto = json.loads(proto_src.read_text(encoding="utf-8"))
+            proto["run_name"] = dst_run.name
+            proto["model_id"] = model_label
+            proto.pop("redacted", None)
+            proto.pop("case_id", None)
+            (dst_run / "protocol.json").write_text(
+                json.dumps(proto, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+        except Exception:
+            shutil.copy2(proto_src, dst_run / "protocol.json")
+    tu_src = case_dir / "token_usage.json"
+    if tu_src.is_file():
+        shutil.copy2(tu_src, dst_run / "token_usage.json")
+    deliv = case_dir / "deliverables"
+    if deliv.is_dir():
+        for item in deliv.iterdir():
+            target = dst_run / item.name
+            if item.is_dir():
+                shutil.copytree(item, target, dirs_exist_ok=True)
+            else:
+                shutil.copy2(item, target)
+
+
 def try_objective_score(
     pack_dir: Path,
     blind_map: Path | None,
     suite: dict,
     manifest: dict,
 ) -> dict:
-    """直接调用基准原生的 finalize.py 在隔离临时目录内凭 sealed/ 离线复算客观分。"""
+    """从双区匿名包的 sealed/ 还原临时运行目录，直接调用基准纯客观评分脚本复算客观分（无需盲评日志）。"""
     suite_root = REPO_ROOT / suite["dir"]
-    finalize_script = suite_root / "src" / "scoring" / "finalize.py"
-    if not finalize_script.is_file():
-        return {"status": "manual_review_required", "reason": "未找到离线统分脚本 src/scoring/finalize.py"}
+    score_script = suite_root / suite["objectiveScript"]
+    if not score_script.is_file():
+        return {"status": "manual_review_required", "reason": f"未找到客观评分脚本 {suite['objectiveScript']}"}
 
+    cases_root = pack_dir / "sealed" / "cases"
+    case_dirs = sorted([d for d in cases_root.iterdir() if d.is_dir()]) if cases_root.is_dir() else []
+    if not case_dirs:
+        return {"status": "manual_review_required", "reason": "匿名包 sealed/cases/ 下未找到可还原的用例目录，转人工复核。"}
+
+    model_name = manifest.get("model", "community-run")
+    effort = manifest.get("effort", "high")
+    model_label = f"{model_name}({effort})" if effort and "(" not in model_name else model_name
+
+    # 检查脚本是否支持 --recompute 参数
+    try:
+        help_out = subprocess.run(
+            [sys.executable, str(score_script), "--help"],
+            cwd=str(suite_root),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        help_text = (help_out.stdout or "") + "\n" + (help_out.stderr or "")
+    except Exception:
+        help_text = ""
+
+    scores: list[float] = []
+    last_breakdown: dict = {}
+    excerpts: list[str] = []
     with tempfile.TemporaryDirectory(prefix="xiaonuo-obj-") as tmp:
         tmp_path = Path(tmp)
-        cache_dir = tmp_path / "objective-cache"
-        verdicts_dir = tmp_path / "verdicts"
-        blind_maps_dir = tmp_path / "blind-maps"
-        blind_dir = tmp_path / "blind"
-        leaderboard_out = tmp_path / "scores.md"
-        cache_dir.mkdir()
-        verdicts_dir.mkdir()
-        blind_maps_dir.mkdir()
-        blind_dir.mkdir()
+        for idx, case_dir in enumerate(case_dirs, start=1):
+            run_dir = tmp_path / f"case-{idx:02d}"
+            _restore_sealed_case(case_dir, run_dir, model_label)
+            cmd = [sys.executable, str(score_script), str(run_dir)]
+            if "--recompute" in help_text:
+                cmd.append("--recompute")
+            try:
+                res = subprocess.run(
+                    cmd,
+                    cwd=str(suite_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=900,
+                )
+            except subprocess.TimeoutExpired:
+                return {"status": "timeout", "reason": "客观复算超过 15 分钟超时，转人工复核。"}
+            except Exception as exc:
+                return {"status": "error", "reason": f"复算执行异常：{exc}"}
 
-        cmd = [
-            sys.executable,
-            str(finalize_script),
-            "--pack-dir",
-            str(pack_dir),
-            "--allow-partial",
-            "--dry-run",
-            "--recompute",
-            "--objective-cache-dir",
-            str(cache_dir),
-            "--verdicts-dir",
-            str(verdicts_dir),
-            "--blind-maps-dir",
-            str(blind_maps_dir),
-            "--blind-dir",
-            str(blind_dir),
-            "--leaderboard-out",
-            str(leaderboard_out),
-        ]
-        if blind_map and blind_map.is_file():
-            cmd.extend(["--blind-map", str(blind_map)])
-        else:
-            model_name = manifest.get("model", "")
-            effort = manifest.get("effort", "")
-            full_model = f"{model_name}({effort})" if effort and "(" not in model_name else model_name
-            if full_model:
-                cmd.extend(["--model", full_model])
+            combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+            if combined:
+                excerpts.append(combined[-800:])
+            if res.returncode != 0:
+                return {
+                    "status": "failed",
+                    "exitCode": res.returncode,
+                    "objectiveScore": None,
+                    "reason": f"客观评分脚本对 {case_dir.name} 返回非零退出码 {res.returncode}。",
+                    "excerpt": combined[-1200:],
+                }
 
-        try:
-            res = subprocess.run(
-                cmd,
-                cwd=str(suite_root),
-                capture_output=True,
-                text=True,
-                timeout=900,
-            )
-        except subprocess.TimeoutExpired:
-            return {"status": "timeout", "reason": "客观复算超过 15 分钟超时，转人工复核。"}
-        except Exception as exc:
-            return {"status": "error", "reason": f"复算执行异常：{exc}"}
+            sc, br = _extract_objective_from_dir(run_dir)
+            if sc is None:
+                m = SCORE_PATTERN.search(combined)
+                if m:
+                    sc = round(float(m.group(1)), 2)
+            if sc is not None:
+                scores.append(sc)
+            if br:
+                last_breakdown = br
 
-        combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
-        score, breakdown = _extract_objective_from_cache(cache_dir)
-        if score is None:
-            m = SCORE_PATTERN.search(combined)
-            if m:
-                score = round(float(m.group(1)), 2)
-
-        return {
-            "status": "passed" if res.returncode == 0 else "failed",
-            "exitCode": res.returncode,
-            "objectiveScore": score,
-            "breakdown": breakdown,
-            "excerpt": combined[-1400:] if combined else "",
-        }
+    avg_score = round(sum(scores) / len(scores), 2) if scores else None
+    return {
+        "status": "passed",
+        "exitCode": 0,
+        "casesEvaluated": len(case_dirs),
+        "objectiveScore": avg_score,
+        "breakdown": last_breakdown,
+        "excerpt": "\n".join(excerpts)[-1400:],
+    }
 
 
 def render_report(record: dict) -> str:
